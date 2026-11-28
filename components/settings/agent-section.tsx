@@ -64,6 +64,7 @@ import { PromptSegmentRow, promptSegmentName } from "./prompt-segment-row";
 import type React from "react";
 import {
 	COMPACTION_THRESHOLD_FLOOR,
+	MINERU_TIERS,
 	MODEL_SLOTS,
 	SEARCH_ENGINES,
 	resolveSettings,
@@ -71,6 +72,7 @@ import {
 	type AgentSettings,
 	type CompactionSettings,
 	type GraphSettings,
+	type MineruTier,
 	type ModelSlotName,
 	type ModelsSettings,
 	type SearchEngineId,
@@ -263,6 +265,41 @@ export function composeSearchEngine(
 	return { ...agent, search: { engine } };
 }
 
+const MINERU_TIER_META: Record<MineruTier, { label: string; hint: string }> = {
+	flash: { label: "Flash", hint: "Fast extraction" },
+	basic: { label: "Basic", hint: "ONNX layout + OCR" },
+	standard: { label: "Standard", hint: "Full VLM parsing" },
+	advanced: { label: "Advanced", hint: "Highest accuracy" },
+};
+
+export function composeMineruEnabled(agent: AgentSettings | undefined, enabled: boolean): AgentSettings {
+	return { ...agent, mineru: { ...agent?.mineru, enabled } };
+}
+
+export function composeMineruTier(agent: AgentSettings | undefined, tier: MineruTier): AgentSettings {
+	return { ...agent, mineru: { ...agent?.mineru, tier } };
+}
+
+export function composeMineruAutoStart(agent: AgentSettings | undefined, autoStartServer: boolean): AgentSettings {
+	return { ...agent, mineru: { ...agent?.mineru, autoStartServer } };
+}
+
+export function composeMineruExecutablePath(agent: AgentSettings | undefined, rawPath: string): AgentSettings {
+	const next = rawPath.trim();
+	const mineru = { ...agent?.mineru };
+	if (next) mineru.executablePath = next;
+	else delete mineru.executablePath;
+	return { ...agent, mineru };
+}
+
+export function composeMineruPythonPath(agent: AgentSettings | undefined, rawPath: string): AgentSettings {
+	const next = rawPath.trim();
+	const mineru = { ...agent?.mineru };
+	if (next) mineru.pythonPath = next;
+	else delete mineru.pythonPath;
+	return { ...agent, mineru };
+}
+
 /** Prompt sections in display order; Shared is deduplicated and last. */
 export interface PromptSection {
 	id: keyof PromptView | "shared";
@@ -413,7 +450,7 @@ export function AgentSection({
 	const [switchError, setSwitchError] = useState<string | null>(null);
 	/** One open dropdown for the whole section: which slot (or the search
 	 *  row), which kind. */
-	const [openMenu, setOpenMenu] = useState<{ target: ModelSlotName | "search"; kind: "model" | "thinking" | "engine" | "cache" } | null>(null);
+	const [openMenu, setOpenMenu] = useState<{ target: ModelSlotName | "search" | "mineru-tier"; kind: "model" | "thinking" | "engine" | "cache" | "mineru-tier" } | null>(null);
 	const [advancedModels, setAdvancedModels] = useState(false);
 	const [workerConcurrencyError, setWorkerConcurrencyError] = useState<string | null>(null);
 	const menuAnchorRef = useRef<HTMLSpanElement>(null);
@@ -490,7 +527,12 @@ export function AgentSection({
 	useEffect(() => {
 		if (openMenu === null) return;
 		const onPointerDown = (e: PointerEvent) => {
-			const testid = openMenu.target === "search" ? "search-engine-menu" : `slot-${openMenu.kind}-menu-${openMenu.target}`;
+			const testid =
+				openMenu.target === "search"
+					? "search-engine-menu"
+					: openMenu.target === "mineru-tier"
+						? "mineru-tier-menu"
+						: `slot-${openMenu.kind}-menu-${openMenu.target}`;
 			if (!interactions.isElementEligible(document.querySelector<HTMLElement>(`[data-testid="${testid}"]`))) return;
 			const target = e.target as Node;
 			if (menuAnchorRef.current?.contains(target)) return;
@@ -919,6 +961,118 @@ export function AgentSection({
 								)}
 							</span>
 						</SettingsRow>
+					);
+				})()}
+				{(() => {
+					const mineruOn = resolvedAgent.mineru.enabled;
+					const tier = resolvedAgent.mineru.tier;
+					const autoStart = resolvedAgent.mineru.autoStartServer;
+					const open = openMenu?.target === "mineru-tier";
+					return (
+						<div data-testid="mineru-settings-group" className="flex flex-col gap-2">
+							<SettingsRow
+								label="MinerU document preprocessing"
+								hint="Parse PDFs, Office files, images, and e-books into cached Markdown and images before reading or importing."
+								testid="mineru-enabled-row"
+							>
+								<Toggle
+									checked={mineruOn}
+									label="MinerU preprocessing"
+									onChange={(on) => onSectionChange(composeMineruEnabled(agent, on))}
+								/>
+							</SettingsRow>
+							<SettingsRow
+								label="MinerU quality tier"
+								hint="Used for PDFs and raster images (Office, HTML, and e-books always run Flash)."
+								testid="mineru-tier-row"
+								dimmed={!mineruOn}
+							>
+								<span ref={open ? menuAnchorRef : undefined} className="relative flex items-center gap-2">
+									<MenuTrigger
+										value={MINERU_TIER_META[tier].label}
+										emptyLabel="Standard"
+										ariaLabel="MinerU quality tier"
+										testid="mineru-tier-trigger"
+										open={open}
+										onClick={() => setOpenMenu(open ? null : { target: "mineru-tier", kind: "mineru-tier" })}
+										widthClass="min-w-24"
+										disabled={!mineruOn}
+									/>
+									{open && (
+										<MenuShell
+											preferredSide="down"
+											anchorTestid="mineru-tier-trigger"
+											testid="mineru-tier-menu"
+											onClose={() => { setOpenMenu(null); return "closed"; }}
+											menuClass="flex w-52 flex-col gap-0.5 rounded-xl border border-border bg-card p-2 text-xs shadow-xl"
+										>
+											{MINERU_TIERS.map((option) => (
+												<button
+													key={option}
+													type="button"
+													data-testid={`mineru-tier-option-${option}`}
+													onClick={() => {
+														onSectionChange(composeMineruTier(agent, option));
+														setOpenMenu(null);
+													}}
+													className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-muted ${
+														tier === option ? "bg-muted/60 text-card-foreground" : "text-card-foreground"
+													}`}
+												>
+													<span>{MINERU_TIER_META[option].label}</span>
+													<span className="text-[11px] text-muted-foreground">{MINERU_TIER_META[option].hint}</span>
+												</button>
+											))}
+										</MenuShell>
+									)}
+								</span>
+							</SettingsRow>
+							<SettingsRow
+								label="Auto-start MinerU server"
+								hint="Start local doclib server on demand when offline; otherwise runs MinerU CLI locally."
+								testid="mineru-autostart-row"
+								dimmed={!mineruOn}
+							>
+								<Toggle
+									checked={autoStart}
+									disabled={!mineruOn}
+									label="Auto-start MinerU server"
+									onChange={(on) => onSectionChange(composeMineruAutoStart(agent, on))}
+								/>
+							</SettingsRow>
+							<SettingsRow
+								label="MinerU CLI path"
+								hint="Optional override for the mineru executable (auto-detected if blank)."
+								testid="mineru-cli-path-row"
+								dimmed={!mineruOn}
+							>
+								<CommitInput
+									type="text"
+									value={agent?.mineru?.executablePath ?? ""}
+									placeholder="Auto-detect"
+									disabled={!mineruOn}
+									ariaLabel="MinerU CLI path"
+									testid="input-mineru-cli-path"
+									onCommit={(value) => onSectionChange(composeMineruExecutablePath(agent, value))}
+								/>
+							</SettingsRow>
+							<SettingsRow
+								label="MinerU Python path"
+								hint="Optional override for the Python interpreter hosting mineru (auto-detected if blank)."
+								testid="mineru-python-path-row"
+								dimmed={!mineruOn}
+							>
+								<CommitInput
+									type="text"
+									value={agent?.mineru?.pythonPath ?? ""}
+									placeholder="Auto-detect"
+									disabled={!mineruOn}
+									ariaLabel="MinerU Python path"
+									testid="input-mineru-python-path"
+									onCommit={(value) => onSectionChange(composeMineruPythonPath(agent, value))}
+								/>
+							</SettingsRow>
+						</div>
 					);
 				})()}
 			</SettingsGroup>

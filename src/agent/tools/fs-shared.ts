@@ -2,7 +2,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AUTH_FILE } from "../../../config.ts";
+import { AUTH_FILE, PATHS } from "../../../config.ts";
 import { comparisonPath, guardSourcePath, isWithin, realSourcePath as realOrMissing, resolvePolicy, type ResolvedFileAccessPolicy } from "./file-access.ts";
 
 /**
@@ -176,6 +176,79 @@ function checkedSourcePath(absolute: string, denied: (absolute: string) => boole
 	return real;
 }
 
+const MINERU_CACHE_KEY_RE = /^[0-9a-f]{64}_(?:flash|basic|standard|advanced)$/i;
+
+/**
+ * Controlled MinerU cache bypass for `fileAccess.restricted === true`:
+ * allows access ONLY inside `PATHS.mineruCache/<cacheKey>/...` (excluding the
+ * cache root itself and `.staging-*` directories) when at least one recorded
+ * `sourcePaths` entry in that cache entry's `meta.json` passes `resolveSourcePath`
+ * under the same active policy. Mandatory `checkedSourcePath` credential denials
+ * always run before this check and cannot be overridden.
+ */
+export function isAuthorizedMineruCachePath(
+	realTarget: string,
+	policy: ResolvedFileAccessPolicy,
+	cacheRoot: string = PATHS.mineruCache,
+	home: string = os.homedir(),
+): boolean {
+	if (!policy.restricted) return false;
+	const realCacheRoot = protectedRealPath(cacheRoot);
+	const ignoreCase = process.platform === "win32";
+	if (!isWithin(realTarget, realCacheRoot, ignoreCase)) return false;
+	const rel = path.relative(comparisonPath(realCacheRoot), comparisonPath(realTarget));
+	if (!rel) return false; // never open the whole cache root
+	const parts = rel.split(path.sep);
+	const cacheKey = parts[0];
+	if (!cacheKey || !MINERU_CACHE_KEY_RE.test(cacheKey)) return false;
+	const entrySubpath = parts.slice(1).join("/");
+	// Permit the entry dir itself, markdown.md, pages.json, or files/dirs under images/.
+	if (
+		entrySubpath !== "" &&
+		entrySubpath !== "markdown.md" &&
+		entrySubpath !== "pages.json" &&
+		entrySubpath !== "images" &&
+		!entrySubpath.startsWith("images/")
+	) {
+		return false;
+	}
+	try {
+		const metaPath = path.join(/* turbopackIgnore: true */ realCacheRoot, cacheKey, "meta.json");
+		const parsed = JSON.parse(fsSync.readFileSync(/* turbopackIgnore: true */ metaPath, "utf8")) as {
+			sourcePaths?: unknown;
+		};
+		if (!Array.isArray(parsed?.sourcePaths) || parsed.sourcePaths.length === 0) return false;
+		const denied = sourcePathCheck(home);
+		for (const candidate of parsed.sourcePaths) {
+			if (typeof candidate !== "string" || !candidate.trim() || candidate.includes("\0")) continue;
+			const resolved =
+				candidate === "~" || candidate.startsWith("~/") || candidate.startsWith(`~${path.sep}`)
+					? path.join(home, candidate.slice(1))
+					: path.resolve(home, candidate);
+			// Prevent recursive authorization via a source path pointing back into mineru-cache.
+			if (isWithin(resolved, realCacheRoot, ignoreCase)) continue;
+			try {
+				const realSource = checkedSourcePath(resolved, denied);
+				if (isWithin(realSource, realCacheRoot, ignoreCase)) continue;
+				guardSourcePath(realSource, policy);
+				return true;
+			} catch {
+				/* try next sourcePath */
+			}
+		}
+		return false;
+	} catch {
+		return false;
+	}
+}
+
+function guardLearnerOrCachedPath(real: string, policy: ResolvedFileAccessPolicy = resolvePolicy()): string {
+	if (policy.restricted && isAuthorizedMineruCachePath(real, policy)) {
+		return real;
+	}
+	return guardSourcePath(real, policy);
+}
+
 /** Relative/absent → home; leading ~ expands, ~user stays literal. Return
  *  the CHECKED canonical location for IO, not an unchecked symlink alias.
  *  These path checks are not protection against a hostile concurrent OS user. */
@@ -184,7 +257,7 @@ export function resolveSourcePath(p?: string, policy?: ResolvedFileAccessPolicy)
 	const resolved = !p ? home : p === "~" || p.startsWith("~/") || p.startsWith(`~${path.sep}`)
 		? path.join(home, p.slice(1))
 		: path.resolve(home, p);
-	return guardSourcePath(checkedSourcePath(resolved, sourcePathCheck(home)), policy);
+	return guardLearnerOrCachedPath(checkedSourcePath(resolved, sourcePathCheck(home)), policy);
 }
 
 /** Explicit paths retain their HOME meaning. Only an omitted directory in
@@ -306,7 +379,7 @@ export async function walkFiles(
 	const denied = sourcePathCheck();
 	// A caller may supply an alias of home as its root. Start from the real
 	// root and compare descendants against the same canonical protected roots.
-	const realRoot = guardSourcePath(checkedSourcePath(path.resolve(root), denied), options.policy);
+	const realRoot = guardLearnerOrCachedPath(checkedSourcePath(path.resolve(root), denied), options.policy);
 
 	const walkDir = async (dir: string): Promise<boolean> => {
 		if (Date.now() > deadline) {

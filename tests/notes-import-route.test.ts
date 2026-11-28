@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { after, it } from "node:test";
 import { POST } from "../app/api/graph/import/route.ts";
-import { extraction, sourceDirectory } from "../src/server/index.ts";
+import { extraction, mineruRunnerOverride, sourceDirectory } from "../src/server/index.ts";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { ModelsNotConfiguredError, ProviderKeyMissingError } from "../src/core/settings.ts";
 import { createExtractionPipeline, NotesImportError } from "../src/agent/subagents/extraction.ts";
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
@@ -156,14 +158,45 @@ it("an off-list type and a non-text file are refused with a short message before
 	try {
 		const pdf = tinyPdf([{ runs: [{ text: "Slide text", x: 72, y: 700 }] }]);
 		const zip = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00]);
-		const { results } = await (await POST(upload([{ name: "deck.pptx", bytes: "plain words" }, { name: "slides.pptx", bytes: pdf }, { name: "notes.txt", bytes: zip }]))).json();
+		const { results } = await (await POST(upload([{ name: "deck.key", bytes: "plain words" }, { name: "slides.exe", bytes: pdf }, { name: "notes.txt", bytes: zip }]))).json();
 		assert.deepEqual(results.map((r: { filePath: string; ok: boolean; outcome: string; error: string }) => [r.filePath, r.ok, r.outcome, r.error]).sort(), [
-			["deck.pptx", false, "failed", "This file type isn't supported. Use text, Markdown, or PDF."],
+			["deck.key", false, "failed", "This file type isn't supported. Use text, Markdown, CSV/TSV, PDF, Office, HTML, or e-book files."],
 			["notes.txt", false, "failed", "This file isn't plain text."],
-			["slides.pptx", false, "failed", "This file type isn't supported. Use text, Markdown, or PDF."],
+			["slides.exe", false, "failed", "This file type isn't supported. Use text, Markdown, CSV/TSV, PDF, Office, HTML, or e-book files."],
 		]);
 		assert.equal(imports, 0); assert.deepEqual(registered, []);
 	} finally { sourceDirectory.registerImport = realRegister; }
+});
+
+it("MinerU preprocesses PPTX/Office uploads with recordSourcePath disabled and falls back cleanly on PDFs when MinerU fails", async () => {
+	const received: { filePath: string; text: string }[] = [];
+	extraction.importNotes = async ({ filePath, text }) => { received.push({ filePath, text }); return { nodes: 1, chains: 0 }; };
+	const prevOverride = mineruRunnerOverride.current;
+	mineruRunnerOverride.current = async (req) => {
+		if (req.sourcePath.endsWith(".pptx")) {
+			await fs.mkdir(path.join(req.stagingDir, "images"), { recursive: true });
+			await fs.writeFile(path.join(req.stagingDir, "markdown.md"), "--- Page 1 ---\n\n# Lecture Deck\n\nMinerU extracted bullet.", "utf8");
+			await fs.writeFile(
+				path.join(req.stagingDir, "pages.json"),
+				JSON.stringify({ pageCount: 1, pages: [{ page: 1, markdown: "# Lecture Deck", textLength: 14, imageCount: 0, mathDensity: 0, images: [] }] }),
+				"utf8",
+			);
+			return { ok: true, backend: "local", tier: req.tier, pageCount: 1, imageFiles: [] };
+		}
+		return { ok: false, code: "failed", error: "synthetic mineru failure" };
+	};
+	try {
+		const pdf = tinyPdf([{ runs: [{ text: "Fallback PDF text", x: 72, y: 700 }] }]);
+		const pptx = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]);
+		const response = await POST(upload([{ name: "slides.pptx", bytes: pptx }, { name: "notes.pdf", bytes: pdf }]));
+		assert.equal(response.status, 200);
+		const { results } = await response.json();
+		assert.ok(results.every((r: { ok: boolean }) => r.ok));
+		assert.equal(received.find((r) => r.filePath === "slides.pptx")?.text, "--- Page 1 ---\n\n# Lecture Deck\n\nMinerU extracted bullet.");
+		assert.equal(received.find((r) => r.filePath === "notes.pdf")?.text, "--- Page 1 ---\n\nFallback PDF text");
+	} finally {
+		mineruRunnerOverride.current = prevOverride;
+	}
 });
 
 it("only a zero byte in the first 8 KiB makes a file not plain text", async () => {
@@ -192,12 +225,12 @@ it("PDFs with nothing to import are refused before any model call", async () => 
 	const response = await POST(upload([
 		{ name: "scan.pdf", bytes: tinyPdf([{ image: true }, {}]) },
 		{ name: "broken.pdf", bytes: "%PDF-1.4\nnot really a pdf" },
-		{ name: "huge.pdf", bytes: tinyPdf(Array.from({ length: 1001 }, () => ({}))) },
+		{ name: "huge.pdf", bytes: tinyPdf(Array.from({ length: 5001 }, () => ({}))) },
 	]));
 	const { results } = await response.json();
 	assert.equal(calls, 0);
 	const errorOf = (name: string) => results.find((r: { filePath: string }) => r.filePath === name);
-	for (const [name, error] of [["scan.pdf", "OCR not supported yet."], ["broken.pdf", "Could not open this PDF."], ["huge.pdf", "Too long. Max 1,000 pages."]] as const) {
+	for (const [name, error] of [["scan.pdf", "OCR not supported yet."], ["broken.pdf", "Could not open this PDF."], ["huge.pdf", "Too long. Max 5,000 pages."]] as const) {
 		assert.equal(errorOf(name).ok, false);
 		assert.equal(errorOf(name).outcome, "failed");
 		assert.equal(errorOf(name).error, error);
@@ -228,7 +261,7 @@ for (const image of ["mask", "inline"] as const) it(`mixed PDF notices include t
 	assert.equal(results[0].notice, "Scanned pages may have errors. Skipped 1 image-only page; OCR is not supported.");
 });
 
-for (const split of [false, true]) it(`server refuses actual file bytes over 25 MiB (${split ? "aggregate" : "single file"}) before the pipeline`, async () => {
+for (const split of [false, true]) it(`server refuses actual file bytes over 100 MiB (${split ? "aggregate" : "single file"}) before the pipeline`, async () => {
 	let calls = 0;
 	extraction.importNotes = async () => { calls++; return { nodes: 0, chains: 0 }; };
 	const files = split
@@ -238,11 +271,11 @@ for (const split of [false, true]) it(`server refuses actual file bytes over 25 
 	req.headers.set("content-length", "1"); // not a trustworthy bound
 	const response = await POST(req);
 	assert.equal(response.status, 413);
-	assert.deepEqual(await response.json(), { results: [], error: "Too big. Max 25 MB." });
+	assert.deepEqual(await response.json(), { results: [], error: "Too big. Max 100 MB." });
 	assert.equal(calls, 0);
 });
 
-it("server accepts exactly 25 MiB of files with multipart overhead below 26 MiB", async () => {
+it("server accepts exactly 100 MiB of files with multipart overhead below 104 MiB", async () => {
 	let received = 0;
 	extraction.importNotes = async ({ text }) => { received = text.length; return { nodes: 0, chains: 0 }; };
 	const response = await POST(upload([{ name: "boundary.txt", bytes: new Uint8Array(MAX_IMPORT_BYTES).fill(0x61) }]));

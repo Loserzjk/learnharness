@@ -37,6 +37,7 @@ import type { ChatSettings } from "./contracts/chat.ts";
 import { isSearchEngineId, type SearchEngineId } from "./search.ts";
 import { isDictationLanguage, type DictationLanguage } from "./dictation.ts";
 import { parseFileAccessSettings, type FileAccessSettings } from "./file-access.ts";
+import { sanitizeMineruSettings, type MineruSettings } from "./mineru.ts";
 import { COLOR_OVERRIDE_KEYS, isThemeId, type AppearanceColorOverrides } from "./themes.ts";
 
 /** The schema version this code understands. Bump ONLY for breaking shape
@@ -383,6 +384,8 @@ export interface AgentSettings {
 	 *  the current policy is read per new tool call/job start. Existing
 	 *  sensitive-location/credential denials always win, not a whole-data ban. */
 	fileAccess?: FileAccessSettings;
+	/** Local MinerU document preprocessing settings (absent = enabled, tier standard, autoStartServer true). */
+	mineru?: MineruSettings;
 }
 
 /** Markdown-rendering knobs — the bare-bones set (owner decision). */
@@ -796,6 +799,10 @@ function sanitizeAgent(raw: Record<string, unknown>): AgentSettings {
 	if (raw.fileAccess !== undefined) {
 		const parsed = parseFileAccessSettings(raw.fileAccess);
 		out.fileAccess = parsed.ok ? parsed.settings : { restricted: true, folders: [] };
+	}
+	if (raw.mineru !== undefined) {
+		const mineru = sanitizeMineruSettings(raw.mineru);
+		if (mineru !== undefined) out.mineru = mineru;
 	}
 	return out;
 }

@@ -25,6 +25,7 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ModelRole } from "../../config.ts";
 import type { ChatSettings } from "./contracts/chat.ts";
+import { DEFAULT_MINERU_SETTINGS, type EffectiveMineruSettings } from "./mineru.ts";
 import type { SearchEngineId } from "./search.ts";
 import {
 	BACKGROUND_MODEL_ROLES,
@@ -88,6 +89,8 @@ export interface EffectiveSettings {
 		/** Prober graph tools (wave 7): passthrough delta as stored —
 		 * absent/undefined enabled = ON; consumers use graphToolsEnabled. */
 		graphTools: { enabled?: boolean };
+		/** Resolved local MinerU document preprocessing preferences. */
+		mineru: EffectiveMineruSettings;
 	};
 	/** The resolved strong/cheap/vision slots: each tier's concrete model or
 	 *  NULL when the tier holds no model (no factory floor — BYOK all the
@@ -208,6 +211,13 @@ export function resolveSettings(record: UserSettings | null): EffectiveSettings 
 			prompts: agent.prompts ?? {},
 			search: agent.search ?? {},
 			graphTools: agent.graphTools ?? {},
+			mineru: {
+				enabled: agent.mineru?.enabled ?? DEFAULT_MINERU_SETTINGS.enabled,
+				tier: agent.mineru?.tier ?? DEFAULT_MINERU_SETTINGS.tier,
+				autoStartServer: agent.mineru?.autoStartServer ?? DEFAULT_MINERU_SETTINGS.autoStartServer,
+				...(agent.mineru?.executablePath ? { executablePath: agent.mineru.executablePath } : {}),
+				...(agent.mineru?.pythonPath ? { pythonPath: agent.mineru.pythonPath } : {}),
+			},
 		},
 		models: {
 			strong: resolveSlot(modelsSection.strong),

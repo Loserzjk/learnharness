@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import type { AssistantMessage, Message, ToolResultMessage, Usage, Tool } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai";
-import { processImage, type ProcessImageResult } from "../image-processing/index.ts";
+import {
+	detectSupportedImageMimeType,
+	processImage,
+	type ProcessImageResult,
+} from "../image-processing/index.ts";
 import { Type } from "typebox";
 import { resolveSourcePath } from "../tools/fs-shared.ts";
 import { piEngineFor, type PiEngine, type ThinkingLevel } from "../models.ts";
@@ -9,8 +15,29 @@ import { providerEventObserver, type ProviderEventObserver } from "../provider-e
 import { backgroundCaptureStream, createBackgroundCapture, type BackgroundCapture } from "../background-capture.ts";
 import { createWorkerRequestScope } from "../worker-request-admission.ts";
 import type { PdfResult, PdfToolInput } from "../../core/contracts.ts";
+import {
+	DEFAULT_MINERU_SETTINGS,
+	isMineruImagePath,
+	isMineruPdfPath,
+	isMineruSupportedPath,
+	type MineruSettings,
+} from "../../core/mineru.ts";
 import { getHeadless, type HeadlessApi } from "./headless.ts";
-import { pdfExtract, pdfInfo, pdfProbe, pdfSearch, type PdfSearchHit } from "./pdf-ops.ts";
+import {
+	prepareMineruDocument,
+	type MineruBridgeExecutor,
+	type MineruPrepareResult,
+} from "./mineru.ts";
+import {
+	mineruPdfExtract,
+	mineruPdfInfo,
+	mineruPdfSearch,
+	parsePageSpec,
+	pdfExtract,
+	pdfInfo,
+	pdfProbe,
+	pdfSearch,
+} from "./pdf-ops.ts";
 
 /**
  * The pdf-reader sub-agent (sources v0, 2026-09): reads a learner-provided
@@ -27,27 +54,30 @@ import { pdfExtract, pdfInfo, pdfProbe, pdfSearch, type PdfSearchHit } from "./p
  * runPdfJob wraps it into PdfResult with pagesConsulted tracked by the loop.
  */
 
-const INSTRUCTIONS = `You are a PDF reading specialist. You work for a teacher agent inside a learning
-application: given a PDF path and a question, read the document on the teacher's behalf and
-produce a focused brief that the teacher can teach from, with page citations.
+const INSTRUCTIONS = `You are a document reading specialist. You work for a teacher agent inside a learning
+application: given a document path (PDF, slides like PPT/PPTX, Office/ODF/RTF, EPUB/HTML, or image)
+and a question, read the document on the teacher's behalf and produce a focused brief that the
+teacher can teach from, with page citations.
 
-You operate in an isolated context. The task gives you the PDF path and the question — that is
+You operate in an isolated context. The task gives you the document path and the question — that is
 everything you know.
 
 Reading doctrine — always in this order:
 1. TRIAGE FIRST: call pdf_info. It returns page count plus per-page signals (text_length,
-   image_count, math_density). Never read or render anything before this.
+   image_count, math_density, and when preprocessed with MinerU, whether Markdown & extracted
+   images are cached). Never read or render anything before this.
 2. Pick a strategy by document size:
    - SHORT (≤ 10 pages): extract the full text; render every page that has meaningful
-     math_density or images (you read equations and diagrams visually, not as extracted text).
+     math_density or images (or extracted figures on non-PDF docs) to inspect diagrams and
+     verify tricky notation visually.
    - MEDIUM (11-40 pages): extract promising pages; render only flagged pages (math- or
      image-heavy, or where extraction looks thin).
    - LONG (> 40 pages): pdf_search for the question's key terms first; extract and render only
      the pages that hit. Never read a long document front-to-back.
 3. When the extracted text of a page looks math- or diagram-heavy, or garbled, RENDER that
-   page and read it visually before drawing conclusions from it.
-4. Render DPI guidance: 100 for text-dominant pages, 150 the default, 200 for dense small
-   print (math details, fine diagrams).
+   page (or inspect extracted images via pdf_render) before drawing conclusions from it.
+4. Render DPI guidance (for PDF page rasterization): 100 for text-dominant pages, 150 the
+   default, 200 for dense small print (math details, fine diagrams).
 
 Tool outputs may be error strings (file unreadable, invalid regex, no hits). Adapt: narrow the
 page spec, change the query, lower DPI. If the document genuinely cannot answer the question,
@@ -74,6 +104,12 @@ export interface PdfReaderOptions {
 	maxIterations?: number;
 	/** Debug: raw provider-event recording key (LH_PROVIDER_EVENTS=1). */
 	chatId?: string;
+	/** MinerU preprocessing settings (default enabled, tier "standard"). */
+	mineru?: MineruSettings;
+	/** Optional MinerU cache directory override (tests). */
+	mineruCacheDir?: string;
+	/** Optional MinerU bridge executor override (tests). */
+	mineruExecutor?: MineruBridgeExecutor;
 }
 
 export interface PdfReaderInput extends PdfToolInput {}
@@ -124,8 +160,28 @@ export function createPdfTools(_pdfPath: string): Record<string, Tool> {
 	};
 }
 
+type MineruReady = Extract<MineruPrepareResult, { ok: true }>;
+type DocumentBackend =
+	| { kind: "mineru"; prep: MineruReady; isPdf: boolean }
+	| { kind: "pdfjs"; isPdf: true };
+
 /** pdf_info's body (the loop's dispatch target): the triage readout. */
-async function pdfInfoText(pdfPath: string): Promise<string> {
+async function pdfInfoText(pdfPath: string, backend: DocumentBackend): Promise<string> {
+	if (backend.kind === "mineru") {
+		const info = mineruPdfInfo(pdfPath, backend.prep.pages);
+		const byPage = new Map(backend.prep.pages.map((p) => [p.page, p]));
+		const lines = [
+			`File: ${info.path}`,
+			`Parser: MinerU (tier: ${backend.prep.meta.tier}, cache: ${backend.prep.markdownPath}${backend.prep.imagesDir ? `, images: ${backend.prep.imagesDir}` : ""})`,
+			`Pages: ${info.page_count} (mean text length/page: ${info.mean_text_length})`,
+			...info.pages.map((p) => {
+				const imgs = byPage.get(p.page)?.images ?? [];
+				const imgNote = imgs.length > 0 ? ` [${imgs.join(", ")}]` : "";
+				return `p${p.page}: len=${p.text_length} img=${p.image_count} math=${p.math_density.toFixed(2)}${imgNote}`;
+			}),
+		];
+		return lines.join("\n");
+	}
 	const info = await pdfInfo(pdfPath);
 	const lines = [
 		`File: ${info.path}`,
@@ -139,8 +195,11 @@ async function pdfInfoText(pdfPath: string): Promise<string> {
 }
 
 /** pdf_extract's body: capped text extraction with the narrow-the-spec notice. */
-async function pdfExtractText(pdfPath: string, pages: string): Promise<string> {
-	const text = await pdfExtract(pdfPath, pages);
+async function pdfExtractText(pdfPath: string, pages: string, backend: DocumentBackend): Promise<string> {
+	const text =
+		backend.kind === "mineru"
+			? mineruPdfExtract(backend.prep.pages, pages)
+			: await pdfExtract(pdfPath, pages);
 	if (text.length > EXTRACT_CAP) {
 		return `${text.slice(0, EXTRACT_CAP)}\n\n[Output truncated at ${EXTRACT_CAP} chars — narrow the page spec and extract in smaller batches.]`;
 	}
@@ -170,18 +229,116 @@ export async function runPdfReaderAgent(
 ): Promise<PdfResult> {
 	const maxIterations = opts.maxIterations;
 	let pdfPath = input.path;
-	let openError: string | null;
+	let openError: string | null = null;
+	let backend: DocumentBackend | null = null;
+	const notices: string[] = [];
+	const mineruSettings = opts.mineru ?? DEFAULT_MINERU_SETTINGS;
+
 	// Source denial is an ordinary upfront PDF failure, before parsing,
 	// rendering or any model request (including direct reader invocations).
 	try {
 		pdfPath = resolveSourcePath(input.path);
-		openError = await probeReadable(pdfPath);
+		const stat = await fs.stat(pdfPath);
+		if (!stat.isFile()) {
+			openError = "not a regular file";
+		} else if (stat.size === 0) {
+			openError = "file is empty";
+		}
 	} catch (err) {
 		openError = err instanceof Error ? err.message : String(err);
 	}
 	if (openError) {
 		return { path: pdfPath, question: input.question, brief: `PDF failed: ${openError}`, pagesRead: [], pagesConsulted: [] };
 	}
+
+	const isPdf = isMineruPdfPath(pdfPath);
+	const mineruSupported = isMineruSupportedPath(pdfPath);
+	const mineruEnabled = mineruSettings.enabled ?? DEFAULT_MINERU_SETTINGS.enabled;
+
+	if (mineruEnabled && mineruSupported) {
+		let prep: MineruPrepareResult;
+		try {
+			prep = await prepareMineruDocument(pdfPath, mineruSettings, {
+				cacheDir: opts.mineruCacheDir,
+				abortSignal: opts.abortSignal,
+				executor: opts.mineruExecutor,
+				onActivity: opts.onActivity,
+			});
+		} catch (err) {
+			if (err instanceof Error && err.name === "AbortError") {
+				return { path: pdfPath, question: input.question, brief: "PDF failed: the reader crashed — aborted", pagesRead: [], pagesConsulted: [] };
+			}
+			prep = { ok: false, reason: "failed", error: err instanceof Error ? err.message : String(err) };
+		}
+		if (prep.ok) {
+			backend = { kind: "mineru", prep, isPdf };
+			if (prep.notices.length > 0) notices.push(...prep.notices);
+		} else {
+			if (prep.reason === "aborted") {
+				return { path: pdfPath, question: input.question, brief: "PDF failed: the reader crashed — aborted", pagesRead: [], pagesConsulted: [] };
+			}
+			if (isPdf) {
+				if (prep.reason !== "disabled" && prep.reason !== "unavailable") {
+					notices.push(`MinerU preprocessing failed (${prep.error}); fell back to built-in PDF reader.`);
+				}
+			} else {
+				return { path: pdfPath, question: input.question, brief: `PDF failed: ${prep.error}`, pagesRead: [], pagesConsulted: [] };
+			}
+		}
+	} else if (!isPdf && mineruSupported) {
+		return {
+			path: pdfPath,
+			question: input.question,
+			brief: "PDF failed: MinerU document preprocessing is disabled in Settings → Agent → Tools, so non-PDF documents cannot be read.",
+			pagesRead: [],
+			pagesConsulted: [],
+		};
+	}
+
+	if (!backend) {
+		try {
+			await pdfProbe(pdfPath);
+			backend = { kind: "pdfjs", isPdf: true };
+		} catch (err) {
+			openError = err instanceof Error ? err.message : String(err);
+			return { path: pdfPath, question: input.question, brief: `PDF failed: ${openError}`, pagesRead: [], pagesConsulted: [] };
+		}
+	}
+
+	const finalizeResult = (briefText: string, pagesRead: number[], pagesConsulted: number[]): PdfResult => {
+		const isFail = /^PDF failed:/i.test(briefText);
+		if (backend!.kind !== "mineru") {
+			return {
+				path: pdfPath,
+				question: input.question,
+				brief: briefText,
+				pagesRead,
+				pagesConsulted,
+				parser: "pdfjs",
+				...(notices.length > 0 ? { notices } : {}),
+			};
+		}
+		const cacheLines = [
+			`Cached Markdown: ${backend!.prep.markdownPath}`,
+			...(backend!.prep.imagesDir ? [`Extracted images: ${backend!.prep.imagesDir}`] : []),
+		];
+		const decoratedBrief = !isFail && briefText && briefText !== "(no brief text)"
+			? `${briefText}\n\n${cacheLines.join("\n")}`
+			: briefText;
+		return {
+			path: pdfPath,
+			question: input.question,
+			brief: decoratedBrief,
+			pagesRead,
+			pagesConsulted,
+			cacheDir: backend!.prep.cacheDir,
+			markdownPath: backend!.prep.markdownPath,
+			...(backend!.prep.imagesDir ? { imagesDir: backend!.prep.imagesDir } : {}),
+			parser: "mineru",
+			tier: backend!.prep.meta.tier,
+			...(notices.length > 0 ? { notices } : {}),
+		};
+	};
 	const headless = opts.headless ?? getHeadless();
 	// No Chrome gate (Wave E, 2026-10-10): pdf_render is native now
 	// (pdfjs paints into @napi-rs/canvas in-process) — the whole pdf-reader
@@ -198,7 +355,14 @@ export async function runPdfReaderAgent(
 	const requests = createWorkerRequestScope(engine.streamFn, opts.abortSignal);
 	const streamEngine = { ...engine, streamFn: backgroundCaptureStream(requests.streamFn, capture) };
 	const prompt = [
-		`PDF path: ${pdfPath}`,
+		`Document path: ${pdfPath}`,
+		...(backend.kind === "mineru"
+			? [
+					`Preprocessed with MinerU (${backend.prep.meta.tier}, ${backend.prep.meta.pageCount} pages).`,
+					`Cached Markdown: ${backend.prep.markdownPath}`,
+					...(backend.prep.imagesDir ? [`Extracted images directory: ${backend.prep.imagesDir}`] : []),
+				]
+			: []),
 		`Question (what the teacher needs from this document): ${input.question || "(no question — give a structural overview)"}`,
 		"",
 		"Read the document per your doctrine, then produce your final brief in the required format.",
@@ -253,7 +417,11 @@ export async function runPdfReaderAgent(
 					];
 					continue;
 				}
-				return { path: pdfPath, question: input.question, brief: finalText || "(no brief text)", pagesRead: [...read].sort((a, b) => a - b), pagesConsulted: [...consulted].sort((a, b) => a - b) };
+				return finalizeResult(
+					finalText || "(no brief text)",
+					[...read].sort((a, b) => a - b),
+					[...consulted].sort((a, b) => a - b),
+				);
 			}
 
 			const toolResults: ToolResultMessage[] = [];
@@ -266,14 +434,18 @@ export async function runPdfReaderAgent(
 				try {
 					if (call.name === "pdf_info") {
 						opts.onActivity?.("pdf_info: triaging");
-						const r = await pdfInfoText(pdfPath);
+						const r = await pdfInfoText(pdfPath, backend);
 						toolResults.push(toolText(call.id, call.name, String(r)));
 					} else if (call.name === "pdf_extract") {
 						const spec = String(args.pages ?? "all");
 						opts.onActivity?.(`pdf_extract: ${spec}`);
-						const r = await pdfExtractText(pdfPath, spec);
+						const r = await pdfExtractText(pdfPath, spec, backend);
 						toolResults.push(toolText(call.id, call.name, String(r)));
-						for (const p of specNumbers(spec, Infinity)) {
+						const nums =
+							backend.kind === "mineru"
+								? parsePageSpec(spec, backend.prep.pages.length)
+								: specNumbers(spec, Infinity);
+						for (const p of nums) {
 							consulted.add(p);
 							read.add(p);
 						}
@@ -285,7 +457,10 @@ export async function runPdfReaderAgent(
 						// Direct call (not the tool's execute): the loop needs the hits'
 						// pages — a hit's context lines ARE consultation, so they join
 						// the citation set (the unread-finish gate counts them).
-						const { hits } = await pdfSearch(pdfPath, query, { contextLines, literal });
+						const { hits } =
+							backend.kind === "mineru"
+								? mineruPdfSearch(backend.prep.pages, query, { contextLines, literal })
+								: await pdfSearch(pdfPath, query, { contextLines, literal });
 						for (const h of hits) consulted.add(h.page);
 						const cap = hits.slice(0, 40);
 						const body =
@@ -297,31 +472,94 @@ export async function runPdfReaderAgent(
 					} else if (call.name === "pdf_render") {
 						const spec = String(args.pages ?? "1");
 						const dpi = numOr(args.dpi, 150);
-						const wanted = specNumbers(spec, RENDER_BATCH_CAP);
+						const totalPages = backend.kind === "mineru" ? backend.prep.pages.length : Infinity;
+						const wanted =
+							backend.kind === "mineru"
+								? parsePageSpec(spec, totalPages).slice(0, RENDER_BATCH_CAP)
+								: specNumbers(spec, RENDER_BATCH_CAP);
 						opts.onActivity?.(`pdf_render: ${spec} @${dpi}dpi`);
-						const pages = await headless.renderPdfPages(pdfPath, wanted, { dpi });
-						const processed: { page: number; image: ProcessImageResult }[] = [];
-						for (const p of pages) {
-							const image = await processImage(p.png, "image/png", { resizeOptions: engine.model.inputLimits?.images?.resize });
-							opts.abortSignal?.throwIfAborted();
-							processed.push({ page: p.page, image });
-							// Only images actually delivered to the model count as read.
-							if (image.ok) {
-								consulted.add(p.page);
-								read.add(p.page);
+
+						if (backend.isPdf) {
+							const pages = await headless.renderPdfPages(pdfPath, wanted, { dpi });
+							const processed: { page: number; image: ProcessImageResult }[] = [];
+							for (const p of pages) {
+								const image = await processImage(p.png, "image/png", { resizeOptions: engine.model.inputLimits?.images?.resize });
+								opts.abortSignal?.throwIfAborted();
+								processed.push({ page: p.page, image });
+								// Only images actually delivered to the model count as read.
+								if (image.ok) {
+									consulted.add(p.page);
+									read.add(p.page);
+								}
 							}
-						}
-						if (pages.length === 0) {
-							toolResults.push(toolText(call.id, call.name, "ERROR: no pages rendered (spec matched nothing?)"));
-						} else {
-							renderedImages = [...(renderedImages ?? []), ...processed];
+							if (pages.length === 0) {
+								toolResults.push(toolText(call.id, call.name, "ERROR: no pages rendered (spec matched nothing?)"));
+							} else {
+								renderedImages = [...(renderedImages ?? []), ...processed];
+								toolResults.push(
+									toolText(
+										call.id,
+										call.name,
+										`Rendered ${pages.length} page(s) at ${dpi} DPI — processed images or explicit omission notes follow below. Read the images carefully (equations, diagrams, layout).`,
+									),
+								);
+							}
+						} else if (isMineruImagePath(pdfPath)) {
+							const raw = await fs.readFile(pdfPath, { signal: opts.abortSignal });
+							const mime = detectSupportedImageMimeType(raw) ?? "image/png";
+							const image = await processImage(raw, mime, { resizeOptions: engine.model.inputLimits?.images?.resize });
+							opts.abortSignal?.throwIfAborted();
+							if (image.ok) {
+								consulted.add(1);
+								read.add(1);
+							}
+							renderedImages = [...(renderedImages ?? []), { page: 1, image }];
 							toolResults.push(
 								toolText(
 									call.id,
 									call.name,
-									`Rendered ${pages.length} page(s) at ${dpi} DPI — processed images or explicit omission notes follow below. Read the images carefully (equations, diagrams, layout).`,
+									"Loaded source image — processed image follows below.",
 								),
 							);
+						} else {
+							const byPage = new Map(backend.prep.pages.map((p) => [p.page, p]));
+							const cacheRoot = path.resolve(backend.prep.cacheDir);
+							const processed: { page: number; image: ProcessImageResult }[] = [];
+							for (const pageNo of wanted) {
+								const entry = byPage.get(pageNo);
+								if (!entry) continue;
+								for (const rel of entry.images) {
+									const assetPath = path.resolve(cacheRoot, rel);
+									if (!assetPath.startsWith(cacheRoot + path.sep)) continue;
+									const raw = await fs.readFile(assetPath, { signal: opts.abortSignal });
+									const mime = detectSupportedImageMimeType(raw) ?? "image/png";
+									const image = await processImage(raw, mime, { resizeOptions: engine.model.inputLimits?.images?.resize });
+									opts.abortSignal?.throwIfAborted();
+									processed.push({ page: pageNo, image });
+									if (image.ok) {
+										consulted.add(pageNo);
+										read.add(pageNo);
+									}
+								}
+							}
+							if (processed.length === 0) {
+								toolResults.push(
+									toolText(
+										call.id,
+										call.name,
+										"No extracted images exist on the requested page(s); use pdf_extract to read their Markdown text, tables, and formulas.",
+									),
+								);
+							} else {
+								renderedImages = [...(renderedImages ?? []), ...processed];
+								toolResults.push(
+									toolText(
+										call.id,
+										call.name,
+										`Loaded ${processed.length} extracted image(s) from MinerU cache — processed images follow below.`,
+									),
+								);
+							}
 						}
 					} else {
 						toolResults.push(toolText(call.id, call.name, `ERROR: unknown tool "${call.name}"`));
@@ -358,7 +596,7 @@ export async function runPdfReaderAgent(
 		}
 	} catch (err) {
 		captureError = err;
-		const msg = err instanceof Error ? err.message : String(err);
+		const msg = err instanceof Error && err.name === "AbortError" ? "aborted" : err instanceof Error ? err.message : String(err);
 		return { path: pdfPath, question: input.question, brief: `PDF failed: the reader crashed — ${msg}`, pagesRead: [...read].sort((a, b) => a - b), pagesConsulted: [...consulted].sort((a, b) => a - b) };
 	} finally {
 		requests.close();
@@ -366,13 +604,11 @@ export async function runPdfReaderAgent(
 	}
 
 	// Iteration limit: deliver whatever was honestly consulted (never invention).
-	return {
-		path: pdfPath,
-		question: input.question,
-		brief: finalText || `PDF failed: iteration limit (${maxIterations}) reached without a brief.`,
-		pagesRead: [...read].sort((a, b) => a - b),
-		pagesConsulted: [...consulted].sort((a, b) => a - b),
-	};
+	return finalizeResult(
+		finalText || `PDF failed: iteration limit (${maxIterations}) reached without a brief.`,
+		[...read].sort((a, b) => a - b),
+		[...consulted].sort((a, b) => a - b),
+	);
 }
 
 // ─── small helpers ───────────────────────────────────────────────────────────
@@ -401,21 +637,6 @@ function specNumbers(spec: string, cap: number): number[] {
 
 function numOr(v: unknown, dflt: number): number {
 	return typeof v === "number" && Number.isFinite(v) ? v : dflt;
-}
-
-/** Cheap upfront readability probe — real parsing happens inside the tools. */
-async function probeReadable(pdfPath: string): Promise<string | null> {
-	try {
-		const fs = await import("node:fs/promises");
-		const stat = await fs.stat(pdfPath);
-		if (!stat.isFile()) return "not a regular file";
-		if (stat.size === 0) return "file is empty";
-		// parse probe: pdfProbe throws pdfjs's precise error for garbage files
-		await pdfProbe(pdfPath);
-		return null;
-	} catch (err) {
-		return err instanceof Error ? err.message : String(err);
-	}
 }
 
 /** One raw model call (no agent loop): the visual-maker's streamOnce,

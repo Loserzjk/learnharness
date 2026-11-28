@@ -13,6 +13,7 @@ import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall, type Faux
 import type { PiEngine } from "../src/agent/models.ts";
 import { runPdfReaderAgent } from "../src/agent/subagents/pdf-reader.ts";
 import type { HeadlessApi } from "../src/agent/subagents/headless.ts";
+import type { MineruBridgeExecutor } from "../src/agent/subagents/mineru.ts";
 
 const FIXTURE = path.join(import.meta.dirname, "fixtures", "sample-3page.pdf");
 
@@ -251,5 +252,115 @@ describe("pdf-reader loop (faux engine)", () => {
 		assert.ok(!result.brief.includes("never reached"));
 		assert.deepEqual(result.pagesRead, []);
 		assert.deepEqual(result.pagesConsulted, []);
+	});
+
+	it("uses MinerU preprocessing when available, attaches cache paths, and supports non-PDF Office files + fallback", async () => {
+		const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "lh-pdf-mineru-")));
+		const prevHome = process.env.HOME;
+		const prevProfile = process.env.USERPROFILE;
+		process.env.HOME = tmp;
+		process.env.USERPROFILE = tmp;
+		try {
+			const cacheDir = path.join(tmp, "cache");
+			const pptxPath = path.join(tmp, "lecture.pptx");
+			const pdfPath = path.join(tmp, "notes.pdf");
+			fs.writeFileSync(pptxPath, "PK\x03\x04pptx-content");
+			fs.copyFileSync(FIXTURE, pdfPath);
+
+			const mineruExecutor: MineruBridgeExecutor = async (req) => {
+				if (req.sourcePath.endsWith(".fail.pdf")) {
+					return { ok: false, code: "failed", error: "synthetic mineru failure" };
+				}
+				fs.mkdirSync(path.join(req.stagingDir, "images"), { recursive: true });
+				fs.writeFileSync(path.join(req.stagingDir, "images", "slide1.png"), PNG_1PX);
+				fs.writeFileSync(
+					path.join(req.stagingDir, "markdown.md"),
+					"--- Page 1 ---\n\n# Deck Title\n\nKey equation $E=mc^2$.\n\n![Slide 1](images/slide1.png)\n",
+					"utf8",
+				);
+				fs.writeFileSync(
+					path.join(req.stagingDir, "pages.json"),
+					JSON.stringify({
+						pageCount: 1,
+						pages: [
+							{
+								page: 1,
+								markdown: "# Deck Title\n\nKey equation $E=mc^2$.\n\n![Slide 1](images/slide1.png)\n",
+								textLength: 36,
+								imageCount: 1,
+								mathDensity: 0.2,
+								images: ["images/slide1.png"],
+							},
+						],
+					}),
+					"utf8",
+				);
+				return { ok: true, backend: "local", tier: req.tier, pageCount: 1, imageFiles: ["images/slide1.png"] };
+			};
+
+			// 1. PDF with MinerU: populates parser/tier/markdownPath/imagesDir and brief footer.
+			const pdfEngine = fauxEngine([
+				fauxAssistantMessage([fauxToolCall("pdf_info", {}, { id: "i1" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage([fauxToolCall("pdf_extract", { pages: "1" }, { id: "e1" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage([fauxText("Summarized from MinerU markdown (p. 1).")]),
+			]);
+			const pdfRes = await runPdfReaderAgent(
+				{ path: pdfPath, question: "summarize" },
+				{ engine: pdfEngine, mineru: { enabled: true, tier: "standard" }, mineruCacheDir: cacheDir, mineruExecutor },
+			);
+			assert.equal(pdfRes.parser, "mineru");
+			assert.equal(pdfRes.tier, "standard");
+			assert.ok(pdfRes.markdownPath?.startsWith(cacheDir));
+			assert.ok(pdfRes.imagesDir?.startsWith(cacheDir));
+			assert.match(pdfRes.brief, /Cached Markdown:/);
+			assert.match(pdfRes.brief, /Extracted images:/);
+			assert.deepEqual(pdfRes.pagesRead, [1]);
+
+			// 2. PPTX via MinerU Flash: pdf_render serves extracted images from cache without Chromium/pdfjs.
+			const pptEngine = fauxEngine([
+				fauxAssistantMessage([fauxToolCall("pdf_info", {}, { id: "i2" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage([fauxToolCall("pdf_search", { query: "Deck Title", literal: true }, { id: "s2" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage([fauxToolCall("pdf_render", { pages: "1" }, { id: "r2" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage([fauxText("Slide 1 diagram and title checked (p. 1).")]),
+			]);
+			const pptRes = await runPdfReaderAgent(
+				{ path: pptxPath, question: "what is on slide 1?" },
+				{ engine: pptEngine, mineru: { enabled: true, tier: "advanced" }, mineruCacheDir: cacheDir, mineruExecutor },
+			);
+			assert.equal(pptRes.parser, "mineru");
+			assert.equal(pptRes.tier, "flash");
+			assert.deepEqual(pptRes.pagesRead, [1]);
+			assert.match(pptRes.brief, /Slide 1 diagram and title checked/);
+
+			// 3. Disabled MinerU rejects PPTX deterministically before model call.
+			const disabledEngine = fauxEngine([fauxAssistantMessage([fauxText("never reached")])]);
+			const disabledRes = await runPdfReaderAgent(
+				{ path: pptxPath, question: "read" },
+				{ engine: disabledEngine, mineru: { enabled: false }, mineruCacheDir: cacheDir, mineruExecutor },
+			);
+			assert.match(disabledRes.brief, /^PDF failed:/);
+			assert.ok(!disabledRes.brief.includes("never reached"));
+
+			// 4. Failing MinerU on a PDF falls back gracefully to pdfjs-dist and records a notice.
+			const failPdf = path.join(tmp, "fallback.fail.pdf");
+			fs.copyFileSync(FIXTURE, failPdf);
+			const fbEngine = fauxEngine([
+				fauxAssistantMessage([fauxToolCall("pdf_extract", { pages: "1" }, { id: "e3" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage([fauxText("Read via built-in pdfjs fallback (p. 1).")]),
+			]);
+			const fbRes = await runPdfReaderAgent(
+				{ path: failPdf, question: "read page 1" },
+				{ engine: fbEngine, mineru: { enabled: true }, mineruCacheDir: path.join(tmp, "cache-fallback"), mineruExecutor },
+			);
+			assert.equal(fbRes.parser, "pdfjs");
+			assert.ok(fbRes.notices?.some((n) => n.includes("fell back to built-in PDF reader")));
+			assert.match(fbRes.brief, /Read via built-in pdfjs fallback/);
+		} finally {
+			if (prevHome === undefined) delete process.env.HOME;
+			else process.env.HOME = prevHome;
+			if (prevProfile === undefined) delete process.env.USERPROFILE;
+			else process.env.USERPROFILE = prevProfile;
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
 	});
 });

@@ -1,0 +1,674 @@
+import { spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import * as fsSync from "node:fs";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { PATHS } from "../../../config.ts";
+import {
+	DEFAULT_MINERU_SETTINGS,
+	effectiveMineruTierForPath,
+	isMineruSupportedPath,
+	isMineruTier,
+	type MineruSettings,
+	type MineruTier,
+} from "../../core/mineru.ts";
+
+/**
+ * Local MinerU preprocessing bridge + content-addressed disk cache.
+ *
+ * Cache layout (`PATHS.mineruCache/<sha256>_<effectiveTier>/`):
+ *   - `markdown.md`  — full document Markdown (`--- Page N ---` headers)
+ *   - `pages.json`   — per-page Markdown, triage metrics, and image paths
+ *   - `images/*`     — extracted figures/charts/cropped blocks
+ *   - `meta.json`    — content hash, effective tier, backend, authorized sourcePaths
+ *
+ * Concurrency: `globalThis` single-flight deduplication per `<cacheRoot>::<cacheKey>`.
+ * Testing: `mineruRunnerOverride.current` injects a fake bridge executor offline.
+ */
+
+export interface MineruPageEntry {
+	page: number;
+	markdown: string;
+	textLength: number;
+	imageCount: number;
+	mathDensity: number;
+	images: string[];
+}
+
+export interface MineruCacheMeta {
+	version: 1;
+	sha256: string;
+	tier: MineruTier;
+	parser: "mineru";
+	backend: "doclib" | "local";
+	pageCount: number;
+	sourcePaths: string[];
+	imageFiles: string[];
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface MineruBridgeRequest {
+	sourcePath: string;
+	stagingDir: string;
+	tier: MineruTier;
+	pageRange?: string | null;
+	preferServer: boolean;
+	autoStartServer: boolean;
+	maxPages?: number | null;
+}
+
+export type MineruBridgeResponse =
+	| {
+			ok: true;
+			backend: "doclib" | "local";
+			tier: MineruTier;
+			pageCount: number;
+			imageFiles: string[];
+			notices?: string[];
+	  }
+	| {
+			ok: false;
+			code: string;
+			error: string;
+			pageCount?: number;
+	  };
+
+export type MineruBridgeExecutor = (
+	req: MineruBridgeRequest,
+	ctx: { pythonPath: string; scriptPath: string; signal?: AbortSignal },
+) => Promise<MineruBridgeResponse>;
+
+export type MineruPrepareResult =
+	| {
+			ok: true;
+			hit: boolean;
+			cacheKey: string;
+			cacheDir: string;
+			markdownPath: string;
+			pagesJsonPath: string;
+			imagesDir?: string;
+			meta: MineruCacheMeta;
+			pages: MineruPageEntry[];
+			markdown: string;
+			notices: string[];
+	  }
+	| {
+			ok: false;
+			reason: "disabled" | "unavailable" | "unsupported" | "too_long" | "corrupt" | "encrypted" | "aborted" | "failed";
+			error: string;
+			pageCount?: number;
+	  };
+
+/** Test seam — undefined in production. */
+export const mineruRunnerOverride: { current?: MineruBridgeExecutor } = {};
+
+export interface ResolvedMineruEnvironment {
+	pythonPath: string;
+	executablePath?: string;
+}
+
+const DEFAULT_BRIDGE_TIMEOUT_MS = 15 * 60_000;
+const BRIDGE_SCRIPT_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "mineru-bridge.py");
+
+interface InFlightEntry {
+	promise: Promise<MineruPrepareResult>;
+	waiters: number;
+	controller: AbortController;
+}
+
+interface LhMineruGlobal {
+	__lhMineruInFlight?: Map<string, InFlightEntry>;
+}
+
+function inFlightMap(): Map<string, InFlightEntry> {
+	const g = globalThis as typeof globalThis & LhMineruGlobal;
+	return (g.__lhMineruInFlight ??= new Map());
+}
+
+/** Check whether a candidate file exists and is regular. */
+function isRegularFile(filePath: string): boolean {
+	try {
+		return fsSync.statSync(/* turbopackIgnore: true */ filePath).isFile();
+	} catch {
+		return false;
+	}
+}
+
+/** Search PATH for an executable name (`mineru` / `mineru.exe`). */
+function findInPath(names: readonly string[]): string | null {
+	const rawPath = process.env.PATH ?? "";
+	for (const dir of rawPath.split(path.delimiter).filter(Boolean)) {
+		for (const name of names) {
+			const candidate = path.join(/* turbopackIgnore: true */ dir, name);
+			if (isRegularFile(candidate)) return candidate;
+		}
+	}
+	return null;
+}
+
+/** Given a `mineru` CLI path, derive likely sibling Python interpreters. */
+function pythonCandidatesFromCli(cliPath: string): string[] {
+	const dir = path.dirname(cliPath);
+	const pyName = process.platform === "win32" ? "python.exe" : "python3";
+	const pyAlt = process.platform === "win32" ? "python.exe" : "python";
+	return [
+		// Standard venv: `<env>/bin/mineru` or `<env>/Scripts/mineru.exe`
+		path.join(dir, pyName),
+		path.join(dir, pyAlt),
+		// Portable MinerU_CLI layout: `<root>/bin/mineru.exe` → `<root>/tools/mineru/Scripts/python.exe`
+		path.join(dir, "..", "tools", "mineru", "Scripts", "python.exe"),
+		path.join(dir, "..", "tools", "mineru", "bin", "python3"),
+		path.join(dir, "..", "tools", "mineru", "bin", "python"),
+	];
+}
+
+/**
+ * Resolve the local Python interpreter capable of running `mineru`.
+ * Under `NODE_ENV === "test"`, skips ambient machine paths unless an explicit
+ * override path or env var was supplied (or `allowAmbientInTest` is true).
+ */
+export function resolveMineruEnvironment(
+	settings: MineruSettings = {},
+	opts: { allowAmbientInTest?: boolean } = {},
+): ResolvedMineruEnvironment | null {
+	const explicitPython = settings.pythonPath?.trim() || process.env.LH_MINERU_PYTHON?.trim();
+	if (explicitPython && isRegularFile(explicitPython)) {
+		return {
+			pythonPath: explicitPython,
+			...(settings.executablePath?.trim() ? { executablePath: settings.executablePath.trim() } : {}),
+		};
+	}
+
+	const explicitCli = settings.executablePath?.trim() || process.env.LH_MINERU_CLI?.trim();
+	if (explicitCli && isRegularFile(explicitCli)) {
+		for (const candidate of pythonCandidatesFromCli(explicitCli)) {
+			if (isRegularFile(candidate)) {
+				return { pythonPath: path.resolve(candidate), executablePath: explicitCli };
+			}
+		}
+	}
+
+	if (process.env.NODE_ENV === "test" && !opts.allowAmbientInTest) {
+		return null;
+	}
+
+	const cliNames = process.platform === "win32" ? ["mineru.exe", "mineru.cmd", "mineru"] : ["mineru"];
+	const pathCli = findInPath(cliNames);
+	const commonClis =
+		process.platform === "win32"
+			? ["D:\\MinerU_CLI\\bin\\mineru.exe", "C:\\MinerU_CLI\\bin\\mineru.exe"]
+			: ["/usr/local/bin/mineru", "/opt/homebrew/bin/mineru"];
+	const commonPythons =
+		process.platform === "win32"
+			? [
+					"D:\\MinerU_CLI\\tools\\mineru\\Scripts\\python.exe",
+					"C:\\MinerU_CLI\\tools\\mineru\\Scripts\\python.exe",
+				]
+			: [];
+
+	for (const cli of [pathCli, ...commonClis].filter((v): v is string => Boolean(v))) {
+		if (!isRegularFile(cli)) continue;
+		for (const py of pythonCandidatesFromCli(cli)) {
+			if (isRegularFile(py)) return { pythonPath: path.resolve(py), executablePath: cli };
+		}
+	}
+	for (const py of commonPythons) {
+		if (isRegularFile(py)) return { pythonPath: py };
+	}
+	return null;
+}
+
+/** Default executor: spawns `mineru-bridge.py` with stdin JSON and parses one stdout JSON envelope. */
+export const spawnMineruBridge: MineruBridgeExecutor = async (req, { pythonPath, scriptPath, signal }) => {
+	signal?.throwIfAborted();
+	const timeoutMs = Number(process.env.LH_MINERU_TIMEOUT_MS) || DEFAULT_BRIDGE_TIMEOUT_MS;
+	return await new Promise<MineruBridgeResponse>((resolve, reject) => {
+		const child = spawn(pythonPath, ["-X", "utf8", scriptPath], {
+			stdio: ["pipe", "pipe", "pipe"],
+			env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
+		});
+		let stdout = "";
+		let stderr = "";
+		let settled = false;
+
+		const cleanup = () => {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+		};
+		const killChild = () => {
+			if (child.exitCode !== null) return;
+			try {
+				child.kill("SIGTERM");
+			} catch {
+				/* ignore */
+			}
+			setTimeout(() => {
+				if (child.exitCode === null) {
+					try {
+						child.kill("SIGKILL");
+					} catch {
+						/* ignore */
+					}
+				}
+			}, 1500).unref();
+		};
+		const onAbort = () => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			killChild();
+			const err = new Error("MinerU preprocessing aborted");
+			err.name = "AbortError";
+			reject(err);
+		};
+		const timer = setTimeout(() => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			killChild();
+			resolve({ ok: false, code: "failed", error: `MinerU timed out after ${Math.round(timeoutMs / 1000)}s.` });
+		}, timeoutMs);
+		timer.unref();
+
+		if (signal?.aborted) {
+			onAbort();
+			return;
+		}
+		signal?.addEventListener("abort", onAbort, { once: true });
+
+		child.stdout.setEncoding("utf8");
+		child.stderr.setEncoding("utf8");
+		child.stdout.on("data", (chunk: string) => {
+			stdout += chunk;
+		});
+		child.stderr.on("data", (chunk: string) => {
+			if (stderr.length < 16_384) stderr += chunk;
+		});
+		child.once("error", (err) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			resolve({ ok: false, code: "failed", error: err.message });
+		});
+		child.once("close", (code) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			const lines = stdout
+				.split(/\r?\n/)
+				.map((l) => l.trim())
+				.filter(Boolean);
+			for (let i = lines.length - 1; i >= 0; i--) {
+				try {
+					const parsed = JSON.parse(lines[i]!) as MineruBridgeResponse;
+					if (parsed && typeof parsed.ok === "boolean") {
+						resolve(parsed);
+						return;
+					}
+				} catch {
+					/* scan backwards for valid envelope */
+				}
+			}
+			const tail = stderr.trim().split(/\r?\n/).slice(-3).join(" ").trim();
+			resolve({
+				ok: false,
+				code: "failed",
+				error: tail || `MinerU bridge exited (${code ?? "unknown"}) without a JSON result.`,
+			});
+		});
+
+		child.stdin.end(JSON.stringify(req));
+	});
+};
+
+/** Compute sha256 hex digest of a file on disk. */
+export async function hashFileSha256(filePath: string, signal?: AbortSignal): Promise<string> {
+	signal?.throwIfAborted();
+	const data = await fs.readFile(filePath, { signal });
+	return createHash("sha256").update(data).digest("hex");
+}
+
+function isSafeRelativeAsset(rel: string): boolean {
+	if (!rel || rel.includes("\0") || rel.includes("\\") || path.isAbsolute(rel)) return false;
+	const parts = rel.split("/");
+	return parts.length >= 2 && parts[0] === "images" && parts.every((p) => p.length > 0 && p !== "." && p !== "..");
+}
+
+const IMAGE_REF_PATTERN = /!\[[^\]]*\]\((images\/[^)\s]+)\)|<img\b[^>]*\bsrc\s*=\s*["'](images\/[^"']+)["']/gi;
+
+function extractImageRefs(markdown: string): string[] {
+	const refs = new Set<string>();
+	for (const match of markdown.matchAll(IMAGE_REF_PATTERN)) {
+		const rel = match[1] ?? match[2];
+		if (rel) refs.add(rel);
+	}
+	return [...refs];
+}
+
+async function verifyAssetFiles(baseDir: string, relPaths: readonly string[]): Promise<boolean> {
+	const root = path.resolve(baseDir);
+	for (const rel of relPaths) {
+		if (!isSafeRelativeAsset(rel)) return false;
+		const resolved = path.resolve(root, rel);
+		if (!resolved.startsWith(root + path.sep)) return false;
+		try {
+			const stat = await fs.stat(resolved);
+			if (!stat.isFile() || stat.size === 0) return false;
+		} catch {
+			return false;
+		}
+	}
+	return true;
+}
+
+export async function readValidMineruCache(
+	cacheDir: string,
+	expectedSha256: string,
+	expectedTier: MineruTier,
+): Promise<{ meta: MineruCacheMeta; pages: MineruPageEntry[]; markdown: string; imagesDir?: string } | null> {
+	try {
+		const metaRaw = await fs.readFile(path.join(cacheDir, "meta.json"), "utf8");
+		const meta = JSON.parse(metaRaw) as MineruCacheMeta;
+		if (
+			meta?.version !== 1 ||
+			meta.sha256 !== expectedSha256 ||
+			meta.tier !== expectedTier ||
+			meta.parser !== "mineru" ||
+			!Number.isInteger(meta.pageCount) ||
+			meta.pageCount < 0 ||
+			!Array.isArray(meta.sourcePaths) ||
+			!Array.isArray(meta.imageFiles)
+		) {
+			return null;
+		}
+		const markdown = await fs.readFile(path.join(cacheDir, "markdown.md"), "utf8");
+		const pagesParsed = JSON.parse(await fs.readFile(path.join(cacheDir, "pages.json"), "utf8")) as {
+			pageCount?: number;
+			pages?: MineruPageEntry[];
+		};
+		if (!Array.isArray(pagesParsed?.pages)) return null;
+		const pages = pagesParsed.pages;
+		const referenced = new Set<string>([...meta.imageFiles, ...extractImageRefs(markdown)]);
+		for (const page of pages) {
+			if (
+				!page ||
+				!Number.isInteger(page.page) ||
+				page.page < 1 ||
+				typeof page.markdown !== "string" ||
+				!Array.isArray(page.images)
+			) {
+				return null;
+			}
+			for (const img of page.images) referenced.add(img);
+			for (const img of extractImageRefs(page.markdown)) referenced.add(img);
+		}
+		if (!(await verifyAssetFiles(cacheDir, [...referenced]))) return null;
+		const imagesDirCandidate = path.join(cacheDir, "images");
+		let imagesDir: string | undefined;
+		try {
+			const entries = await fs.readdir(imagesDirCandidate);
+			if (entries.length > 0) imagesDir = imagesDirCandidate;
+		} catch {
+			/* no images dir */
+		}
+		return { meta, pages, markdown, imagesDir };
+	} catch {
+		return null;
+	}
+}
+
+async function appendSourcePathToMeta(cacheDir: string, meta: MineruCacheMeta, sourcePath: string): Promise<MineruCacheMeta> {
+	if (meta.sourcePaths.includes(sourcePath)) return meta;
+	const updated: MineruCacheMeta = {
+		...meta,
+		sourcePaths: [...meta.sourcePaths, sourcePath],
+		updatedAt: new Date().toISOString(),
+	};
+	const metaPath = path.join(cacheDir, "meta.json");
+	const tmpPath = path.join(cacheDir, `.meta.json.tmp-${randomUUID()}`);
+	await fs.writeFile(tmpPath, JSON.stringify(updated, null, 2), "utf8");
+	await fs.rename(tmpPath, metaPath);
+	return updated;
+}
+
+export interface PrepareMineruOptions {
+	cacheDir?: string;
+	abortSignal?: AbortSignal;
+	maxPages?: number;
+	/** Record `sourcePath` in `meta.json` (true for learner filesystem paths; false for HTTP upload temp files). */
+	recordSourcePath?: boolean;
+	executor?: MineruBridgeExecutor;
+	onActivity?: (line: string) => void;
+	allowAmbientInTest?: boolean;
+}
+
+function mapFailureReason(code: string): Extract<MineruPrepareResult, { ok: false }>["reason"] {
+	if (code === "too_long") return "too_long";
+	if (code === "encrypted") return "encrypted";
+	if (code === "corrupt") return "corrupt";
+	if (code === "unsupported") return "unsupported";
+	return "failed";
+}
+
+export async function prepareMineruDocument(
+	sourcePath: string,
+	settings: MineruSettings = {},
+	opts: PrepareMineruOptions = {},
+): Promise<MineruPrepareResult> {
+	const enabled = settings.enabled ?? DEFAULT_MINERU_SETTINGS.enabled;
+	if (!enabled) {
+		return { ok: false, reason: "disabled", error: "MinerU preprocessing is disabled in Settings → Agent → Tools." };
+	}
+	if (!isMineruSupportedPath(sourcePath)) {
+		return { ok: false, reason: "unsupported", error: `Unsupported format for MinerU: ${path.basename(sourcePath)}` };
+	}
+	opts.abortSignal?.throwIfAborted();
+
+	const configuredTier = isMineruTier(settings.tier) ? settings.tier : DEFAULT_MINERU_SETTINGS.tier;
+	const effectiveTier = effectiveMineruTierForPath(sourcePath, configuredTier);
+	const autoStartServer = settings.autoStartServer ?? DEFAULT_MINERU_SETTINGS.autoStartServer;
+	const cacheRoot = path.resolve(opts.cacheDir ?? PATHS.mineruCache);
+	const sha256 = await hashFileSha256(sourcePath, opts.abortSignal);
+	const cacheKey = `${sha256}_${effectiveTier}`;
+	const entryDir = path.join(cacheRoot, cacheKey);
+	const recordSource = opts.recordSourcePath !== false;
+
+	// Fast path: valid cache hit on disk.
+	const cached = await readValidMineruCache(entryDir, sha256, effectiveTier);
+	if (cached) {
+		if (opts.maxPages !== undefined && cached.meta.pageCount > opts.maxPages) {
+			return {
+				ok: false,
+				reason: "too_long",
+				error: `Too long. Max ${opts.maxPages.toLocaleString("en-US")} pages.`,
+				pageCount: cached.meta.pageCount,
+			};
+		}
+		const meta = recordSource ? await appendSourcePathToMeta(entryDir, cached.meta, sourcePath) : cached.meta;
+		return {
+			ok: true,
+			hit: true,
+			cacheKey,
+			cacheDir: entryDir,
+			markdownPath: path.join(entryDir, "markdown.md"),
+			pagesJsonPath: path.join(entryDir, "pages.json"),
+			...(cached.imagesDir ? { imagesDir: cached.imagesDir } : {}),
+			meta,
+			pages: cached.pages,
+			markdown: cached.markdown,
+			notices: [],
+		};
+	}
+
+	const executor = opts.executor ?? mineruRunnerOverride.current;
+	const env = executor ? { pythonPath: settings.pythonPath ?? "mineru-injected" } : resolveMineruEnvironment(settings, { allowAmbientInTest: opts.allowAmbientInTest });
+	if (!env) {
+		return {
+			ok: false,
+			reason: "unavailable",
+			error: "MinerU is not installed or configured on this machine.",
+		};
+	}
+
+	const runExec = executor ?? spawnMineruBridge;
+	const flightKey = `${cacheRoot}::${cacheKey}`;
+	const flights = inFlightMap();
+	let flight = flights.get(flightKey);
+	if (!flight) {
+		const controller = new AbortController();
+		const runPromise = (async (): Promise<MineruPrepareResult> => {
+			// Re-check disk cache once inside single-flight in case another worker just promoted it.
+			const rechecked = await readValidMineruCache(entryDir, sha256, effectiveTier);
+			if (rechecked) {
+				if (opts.maxPages !== undefined && rechecked.meta.pageCount > opts.maxPages) {
+					return {
+						ok: false,
+						reason: "too_long",
+						error: `Too long. Max ${opts.maxPages.toLocaleString("en-US")} pages.`,
+						pageCount: rechecked.meta.pageCount,
+					};
+				}
+				return {
+					ok: true,
+					hit: true,
+					cacheKey,
+					cacheDir: entryDir,
+					markdownPath: path.join(entryDir, "markdown.md"),
+					pagesJsonPath: path.join(entryDir, "pages.json"),
+					...(rechecked.imagesDir ? { imagesDir: rechecked.imagesDir } : {}),
+					meta: rechecked.meta,
+					pages: rechecked.pages,
+					markdown: rechecked.markdown,
+					notices: [],
+				};
+			}
+
+			await fs.mkdir(cacheRoot, { recursive: true });
+			const stagingDir = path.join(cacheRoot, `.staging-${cacheKey}-${randomUUID()}`);
+			await fs.mkdir(stagingDir, { recursive: true });
+
+			try {
+				opts.onActivity?.(`mineru (${effectiveTier}): preprocessing`);
+				const bridgeResp = await runExec(
+					{
+						sourcePath,
+						stagingDir,
+						tier: effectiveTier,
+						preferServer: true,
+						autoStartServer,
+						maxPages: opts.maxPages ?? null,
+					},
+					{ pythonPath: env.pythonPath, scriptPath: BRIDGE_SCRIPT_PATH, signal: controller.signal },
+				);
+
+				if (!bridgeResp.ok) {
+					return {
+						ok: false,
+						reason: mapFailureReason(bridgeResp.code),
+						error: bridgeResp.error,
+						...(bridgeResp.pageCount !== undefined ? { pageCount: bridgeResp.pageCount } : {}),
+					};
+				}
+
+				const now = new Date().toISOString();
+				const meta: MineruCacheMeta = {
+					version: 1,
+					sha256,
+					tier: effectiveTier,
+					parser: "mineru",
+					backend: bridgeResp.backend,
+					pageCount: bridgeResp.pageCount,
+					sourcePaths: recordSource ? [sourcePath] : [],
+					imageFiles: bridgeResp.imageFiles,
+					createdAt: now,
+					updatedAt: now,
+				};
+				await fs.writeFile(path.join(stagingDir, "meta.json"), JSON.stringify(meta, null, 2), "utf8");
+
+				const stagedValid = await readValidMineruCache(stagingDir, sha256, effectiveTier);
+				if (!stagedValid) {
+					return {
+						ok: false,
+						reason: "failed",
+						error: "MinerU produced incomplete cache outputs (missing Markdown, pages, or images).",
+					};
+				}
+
+				// Replace any previously corrupt cache directory and promote staging atomically.
+				await fs.rm(entryDir, { recursive: true, force: true });
+				try {
+					await fs.rename(stagingDir, entryDir);
+				} catch {
+					const raced = await readValidMineruCache(entryDir, sha256, effectiveTier);
+					if (!raced) throw new Error("Failed to promote MinerU cache entry.");
+				}
+
+				const finalLoaded = (await readValidMineruCache(entryDir, sha256, effectiveTier)) ?? stagedValid;
+				return {
+					ok: true,
+					hit: false,
+					cacheKey,
+					cacheDir: entryDir,
+					markdownPath: path.join(entryDir, "markdown.md"),
+					pagesJsonPath: path.join(entryDir, "pages.json"),
+					...(finalLoaded.imagesDir ? { imagesDir: finalLoaded.imagesDir } : {}),
+					meta: finalLoaded.meta,
+					pages: finalLoaded.pages,
+					markdown: finalLoaded.markdown,
+					notices: bridgeResp.notices ?? [],
+				};
+			} catch (err) {
+				if (err instanceof Error && err.name === "AbortError") {
+					return { ok: false, reason: "aborted", error: "MinerU preprocessing aborted." };
+				}
+				return { ok: false, reason: "failed", error: err instanceof Error ? err.message : String(err) };
+			} finally {
+				await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+			}
+		})();
+
+		flight = { promise: runPromise, waiters: 0, controller };
+		flights.set(flightKey, flight);
+		void runPromise.finally(() => {
+			if (flights.get(flightKey) === flight) flights.delete(flightKey);
+		});
+	}
+
+	flight.waiters++;
+	const signal = opts.abortSignal;
+	let abortedHere = false;
+	const onCallerAbort = () => {
+		abortedHere = true;
+		flight!.waiters = Math.max(0, flight!.waiters - 1);
+		if (flight!.waiters === 0) flight!.controller.abort();
+	};
+	signal?.addEventListener("abort", onCallerAbort, { once: true });
+
+	try {
+		if (signal?.aborted) {
+			onCallerAbort();
+			signal.throwIfAborted();
+		}
+		const result = await Promise.race([
+			flight.promise,
+			...(signal
+				? [
+						new Promise<never>((_, reject) => {
+							if (signal.aborted) reject(signal.reason ?? Object.assign(new Error("aborted"), { name: "AbortError" }));
+							else signal.addEventListener("abort", () => reject(signal.reason ?? Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
+						}),
+					]
+				: []),
+		]);
+		if (result.ok && recordSource) {
+			const updatedMeta = await appendSourcePathToMeta(entryDir, result.meta, sourcePath);
+			return { ...result, meta: updatedMeta };
+		}
+		return result;
+	} finally {
+		signal?.removeEventListener("abort", onCallerAbort);
+		if (!abortedHere) flight.waiters = Math.max(0, flight.waiters - 1);
+	}
+}

@@ -8,11 +8,13 @@
  * extractor → auditor → merger over the raw text.
  *
  * Only filename extensions listed in lib/notes-import-limits.ts are taken.
- * Among those files, a PDF (spotted by its %PDF- header) is converted to
- * Markdown first. Other files are decoded as UTF-8 unless a zero byte in
- * their first 8 KiB causes refusal. This is a binary-file heuristic, not
- * complete text or encoding validation. These refusals, and PDFs with
- * nothing to extract, occur before any source record or model call.
+ * Among those files, a PDF (spotted by its %PDF- header) is preprocessed via
+ * MinerU when enabled (falling back to pdfjs-dist), and Office/HTML/e-book
+ * formats are preprocessed via MinerU. Plain-text formats (including CSV/TSV)
+ * are decoded as UTF-8 unless a zero byte in their first 8 KiB causes refusal.
+ * This is a binary-file heuristic, not complete text or encoding validation.
+ * These refusals, and documents with nothing to extract, occur before any
+ * source record or model call.
  *
  * Small concurrency cap: the model calls are the slow part, and a burst of
  * 25 simultaneous runs would trip provider rate limits — a 3-wide worker
@@ -20,12 +22,17 @@
  * healthy. The dock's chips + graph refetch track progress live through
  * /api/graph/status, as with session runs.
  */
-import { convertPdf, extraction, joinPages, NotesImportError, sourceDirectory } from "@/src/server";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { convertPdf, effectiveSettings, extraction, joinPages, NotesImportError, prepareMineruDocument, sourceDirectory } from "@/src/server";
 import { IMPORT_EXTENSIONS, MAX_IMPORT_BODY_BYTES, MAX_IMPORT_BYTES, UNSUPPORTED_TYPE_MESSAGE, validNotesPath } from "@/lib/notes-import-limits.ts";
 import { FormBodyLimitError, readBoundedFormData } from "@/lib/bounded-form-data.ts";
 import {
 	emit,
+	isMineruFlashDocumentPath,
 	ModelsNotConfiguredError,
+	pathExtension,
 	PROVIDER_KEY_MISSING_CODE,
 	ProviderKeyMissingError,
 	type EmissionStats,
@@ -52,33 +59,89 @@ interface ImportResult {
 	notice?: string;
 }
 
-const MAX_PDF_PAGES = 1000;
+const MAX_PDF_PAGES = 5000;
 const PDF_MAGIC = [0x25, 0x50, 0x44, 0x46, 0x2d]; // "%PDF-"
 
 type NotesFile = { kind: "notes"; text: string; notice?: string } | { kind: "refused"; error: string };
 
-/** A PDF becomes page-marked Markdown; any other accepted file is read as text. */
+async function preprocessTempUpload(bytes: Uint8Array, ext: string): Promise<ReturnType<typeof prepareMineruDocument>> {
+	const mineru = effectiveSettings().agent.mineru;
+	const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "lh-import-"));
+	const safeExt = ext.replace(/[^a-z0-9]/gi, "") || "bin";
+	const tmpPath = path.join(tmpDir, `upload.${safeExt}`);
+	try {
+		await fs.writeFile(tmpPath, bytes);
+		return await prepareMineruDocument(tmpPath, mineru, {
+			maxPages: MAX_PDF_PAGES,
+			recordSourcePath: false,
+		});
+	} finally {
+		await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+	}
+}
+
+/** A PDF or MinerU-supported document becomes Markdown; plain-text formats are decoded as UTF-8. */
 async function readNotesFile(file: File): Promise<NotesFile> {
 	if (!IMPORT_EXTENSIONS.test(file.name)) return { kind: "refused", error: UNSUPPORTED_TYPE_MESSAGE };
 	const bytes = new Uint8Array(await file.arrayBuffer());
-	if (!PDF_MAGIC.every((byte, i) => bytes[i] === byte)) {
-		if (bytes.subarray(0, 8192).includes(0)) return { kind: "refused", error: "This file isn't plain text." };
-		return { kind: "notes", text: new TextDecoder().decode(bytes) };
-	}
-	const pdf = await convertPdf(bytes, MAX_PDF_PAGES);
-	switch (pdf.kind) {
-		case "unreadable":
-			return { kind: "refused", error: "Could not open this PDF." };
-		case "too-long":
-			return { kind: "refused", error: "Too long. Max 1,000 pages." };
-		case "converted": {
-			const text = joinPages(pdf.pages);
-			if (!text) return { kind: "refused", error: "OCR not supported yet." };
-			const skipped = pdf.pages.filter((page) => page.kind === "image-only").length;
-			const omission = skipped > 0 ? ` Skipped ${skipped} image-only ${skipped === 1 ? "page" : "pages"}; OCR is not supported.` : "";
-			return { kind: "notes", text, notice: `Scanned pages may have errors.${omission}` };
+	const hasPdfMagic = PDF_MAGIC.every((byte, i) => bytes[i] === byte);
+
+	if (hasPdfMagic) {
+		if (effectiveSettings().agent.mineru.enabled) {
+			const prep = await preprocessTempUpload(bytes, "pdf");
+			if (prep.ok) {
+				if (prep.markdown.trim().length > 0) {
+					return {
+						kind: "notes",
+						text: prep.markdown,
+						...(prep.notices.length > 0 ? { notice: prep.notices.join(" ") } : {}),
+					};
+				}
+			} else if (prep.reason === "too_long") {
+				return { kind: "refused", error: "Too long. Max 5,000 pages." };
+			}
+		}
+
+		const pdf = await convertPdf(bytes, MAX_PDF_PAGES);
+		switch (pdf.kind) {
+			case "unreadable":
+				return { kind: "refused", error: "Could not open this PDF." };
+			case "too-long":
+				return { kind: "refused", error: "Too long. Max 5,000 pages." };
+			case "converted": {
+				const text = joinPages(pdf.pages);
+				if (!text) return { kind: "refused", error: "OCR not supported yet." };
+				const skipped = pdf.pages.filter((page) => page.kind === "image-only").length;
+				const omission = skipped > 0 ? ` Skipped ${skipped} image-only ${skipped === 1 ? "page" : "pages"}; OCR is not supported.` : "";
+				return { kind: "notes", text, notice: `Scanned pages may have errors.${omission}` };
+			}
 		}
 	}
+
+	if (isMineruFlashDocumentPath(file.name)) {
+		if (!effectiveSettings().agent.mineru.enabled) {
+			return {
+				kind: "refused",
+				error: "MinerU preprocessing is disabled. Enable it in Settings → Agent → Tools to import this format.",
+			};
+		}
+		const prep = await preprocessTempUpload(bytes, pathExtension(file.name));
+		if (!prep.ok) {
+			if (prep.reason === "too_long") return { kind: "refused", error: "Too long. Max 5,000 pages." };
+			return { kind: "refused", error: prep.error };
+		}
+		if (prep.markdown.trim().length === 0) {
+			return { kind: "refused", error: "No extractable content found in document." };
+		}
+		return {
+			kind: "notes",
+			text: prep.markdown,
+			...(prep.notices.length > 0 ? { notice: prep.notices.join(" ") } : {}),
+		};
+	}
+
+	if (bytes.subarray(0, 8192).includes(0)) return { kind: "refused", error: "This file isn't plain text." };
+	return { kind: "notes", text: new TextDecoder().decode(bytes) };
 }
 
 export async function POST(request: Request) {
@@ -93,7 +156,7 @@ export async function POST(request: Request) {
 	}
 	const files = form.getAll("files").filter((f): f is File => f instanceof File);
 	if (files.reduce((total, file) => total + file.size, 0) > MAX_IMPORT_BYTES) {
-		return Response.json({ results: [] as ImportResult[], error: "Too big. Max 25 MB." }, { status: 413 });
+		return Response.json({ results: [] as ImportResult[], error: "Too big. Max 100 MB." }, { status: 413 });
 	}
 	if (files.length === 0) {
 		return Response.json({ results: [] as ImportResult[], error: "no files" }, { status: 400 });

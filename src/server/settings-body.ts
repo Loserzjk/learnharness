@@ -33,6 +33,7 @@ import { WRITABLE_TOOL_KEYS } from "../core/pending.ts";
 import { isSearchEngineId, SEARCH_ENGINES } from "../core/search.ts";
 import { isDictationLanguage } from "../core/dictation.ts";
 import { parseFileAccessSettings } from "../core/file-access.ts";
+import { isMineruTier, type MineruSettings } from "../core/mineru.ts";
 
 /** Parsed-or-rejected — `ok: false` carries the 400's error message. */
 export type SettingsBodyResult<T> =
@@ -225,6 +226,38 @@ export function parseAgentSettingsBody(body: unknown): SettingsBodyResult<AgentS
 			return { ok: false, error: "fileAccess.folders must be absolute on the server filesystem (or start with ~/)" };
 		}
 		settings.fileAccess = parsed.settings;
+	}
+	if (raw.mineru !== undefined) {
+		const mineruRaw = asRecord(raw.mineru);
+		if (!mineruRaw) return { ok: false, error: "mineru must be an object" };
+		const mineru: MineruSettings = {};
+		if (mineruRaw.enabled !== undefined) {
+			if (typeof mineruRaw.enabled !== "boolean") return { ok: false, error: "mineru.enabled must be a boolean" };
+			mineru.enabled = mineruRaw.enabled;
+		}
+		if (mineruRaw.tier !== undefined) {
+			if (!isMineruTier(mineruRaw.tier)) {
+				return { ok: false, error: `mineru.tier must be "flash", "basic", "standard", or "advanced"` };
+			}
+			mineru.tier = mineruRaw.tier;
+		}
+		if (mineruRaw.autoStartServer !== undefined) {
+			if (typeof mineruRaw.autoStartServer !== "boolean") {
+				return { ok: false, error: "mineru.autoStartServer must be a boolean" };
+			}
+			mineru.autoStartServer = mineruRaw.autoStartServer;
+		}
+		for (const key of ["executablePath", "pythonPath"] as const) {
+			const val = mineruRaw[key];
+			if (val !== undefined) {
+				if (typeof val !== "string" || val.includes("\0")) {
+					return { ok: false, error: `mineru.${key} must be a valid path string` };
+				}
+				const trimmed = val.trim();
+				if (trimmed.length > 0) mineru[key] = trimmed;
+			}
+		}
+		settings.mineru = mineru;
 	}
 	return { ok: true, settings };
 }

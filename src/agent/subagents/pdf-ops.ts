@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { MineruPageEntry } from "./mineru.ts";
 import { documentToMarkdown, type PdfPage } from "./pdf-markdown.ts";
 
 /**
@@ -267,32 +268,26 @@ export interface PdfSearchHit {
 	context: string;
 }
 
-/** pdf_search: keyword/regex across all pages with context lines.
- *  pageTexts rides along so the agent can extract a hit's full page without
- *  a second pass (the skill pipelines `search → extract` the same way). */
-export async function pdfSearch(
-	filePath: string,
+function buildSearchPattern(query: string, literal?: boolean): RegExp {
+	if (literal) return new RegExp(escapeRegex(query), "i");
+	try {
+		return new RegExp(query, "i");
+	} catch (err) {
+		throw new Error(`Invalid regex: ${(err as Error).message}`);
+	}
+}
+
+function searchPagesList(
+	pages: ReadonlyArray<{ page: number; text: string }>,
 	query: string,
 	opts?: { contextLines?: number; literal?: boolean },
-): Promise<{ hits: PdfSearchHit[]; pageTexts: Map<number, string> }> {
+): { hits: PdfSearchHit[]; pageTexts: Map<number, string> } {
 	const contextLines = opts?.contextLines ?? 3;
-	const { doc } = await openDocument(filePath);
-	let pattern: RegExp;
-	if (opts?.literal) {
-		pattern = new RegExp(escapeRegex(query), "i");
-	} else {
-		try {
-			pattern = new RegExp(query, "i");
-		} catch (err) {
-			throw new Error(`Invalid regex: ${(err as Error).message}`);
-		}
-	}
+	const pattern = buildSearchPattern(query, opts?.literal);
 	const hits: PdfSearchHit[] = [];
 	const pageTexts = new Map<number, string>();
-	for (const page of await documentToMarkdown(doc)) {
-		const i = page.number;
-		const text = pageMarkdown(page);
-		pageTexts.set(i, text);
+	for (const { page, text } of pages) {
+		pageTexts.set(page, text);
 		const lines = text.split("\n");
 		for (let ln = 0; ln < lines.length; ln++) {
 			if (!pattern.test(lines[ln]!)) continue;
@@ -302,10 +297,69 @@ export async function pdfSearch(
 				.slice(start, end)
 				.map((l, j) => `${start + j === ln ? ">>>" : "   "} ${l}`)
 				.join("\n");
-			hits.push({ page: i, line: ln + 1, context });
+			hits.push({ page, line: ln + 1, context });
 		}
 	}
 	return { hits, pageTexts };
+}
+
+/** pdf_search: keyword/regex across all pages with context lines.
+ *  pageTexts rides along so the agent can extract a hit's full page without
+ *  a second pass (the skill pipelines `search → extract` the same way). */
+export async function pdfSearch(
+	filePath: string,
+	query: string,
+	opts?: { contextLines?: number; literal?: boolean },
+): Promise<{ hits: PdfSearchHit[]; pageTexts: Map<number, string> }> {
+	const { doc } = await openDocument(filePath);
+	const pages = (await documentToMarkdown(doc)).map((page) => ({
+		page: page.number,
+		text: pageMarkdown(page),
+	}));
+	return searchPagesList(pages, query, opts);
+}
+
+/** MinerU-backed pdf_info: build the same PdfInfo signal table from cached pages.json. */
+export function mineruPdfInfo(filePath: string, pages: readonly MineruPageEntry[]): PdfInfo {
+	const totalText = pages.reduce((sum, p) => sum + p.textLength, 0);
+	return {
+		path: filePath,
+		page_count: pages.length,
+		mean_text_length: Math.round(totalText / Math.max(pages.length, 1)),
+		pages: pages.map((p) => ({
+			page: p.page,
+			text_length: p.textLength,
+			image_count: p.imageCount,
+			math_density: p.mathDensity,
+		})),
+	};
+}
+
+/** MinerU-backed pdf_extract: return `--- Page N ---` Markdown sections from cached pages.json. */
+export function mineruPdfExtract(pages: readonly MineruPageEntry[], pageSpec: string): string {
+	const selected = parsePageSpec(pageSpec, pages.length);
+	if (selected.length === 0) return "No pages selected — page spec matched nothing.";
+	const byPage = new Map(pages.map((p) => [p.page, p]));
+	return selected
+		.map((pageNo) => {
+			const entry = byPage.get(pageNo);
+			const body = entry?.markdown ?? "";
+			return `--- Page ${pageNo} ---\n${body}`;
+		})
+		.join("\n");
+}
+
+/** MinerU-backed pdf_search across cached pages.json. */
+export function mineruPdfSearch(
+	pages: readonly MineruPageEntry[],
+	query: string,
+	opts?: { contextLines?: number; literal?: boolean },
+): { hits: PdfSearchHit[]; pageTexts: Map<number, string> } {
+	return searchPagesList(
+		pages.map((p) => ({ page: p.page, text: p.markdown })),
+		query,
+		opts,
+	);
 }
 
 function escapeRegex(s: string): string {

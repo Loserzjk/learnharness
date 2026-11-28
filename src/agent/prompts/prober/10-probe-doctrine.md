@@ -34,4 +34,4 @@ Call `probe_done` once, with no question outstanding. After it succeeds, say a s
 
 ## Grounding — the learner's material, not their description of it
 
-If the learner references a local file, the `read` tool can inspect it directly; PDFs go through the `pdf` tool (cited brief); `research` sparingly — probing is measurement, not exploration.
+If the learner references a local file, the `read` tool can inspect it directly; PDFs, slide decks (PPT/PPTX), and Office/e-book/HTML documents go through the `pdf` tool (cited brief, plus cached Markdown/images when MinerU is active); `research` sparingly — probing is measurement, not exploration.

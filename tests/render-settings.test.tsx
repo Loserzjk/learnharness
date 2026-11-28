@@ -299,6 +299,18 @@ describe("AgentSection (thin SSR)", () => {
 		const html = renderToStaticMarkup(<AgentSection agent={undefined} models={undefined} graph={undefined} onSectionChange={() => true} onModelsChange={() => {}} />);
 		assert.ok(html.includes("Loading prompt segments"));
 	});
+
+	it("renders MinerU preprocessing controls in Tools and dims sub-rows when disabled", () => {
+		const onHtml = renderToStaticMarkup(<AgentSection agent={undefined} models={undefined} graph={undefined} onSectionChange={() => true} onModelsChange={() => {}} />);
+		assert.ok(onHtml.includes('data-testid="mineru-settings-group"'));
+		assert.ok(onHtml.includes('data-testid="mineru-tier-trigger"'));
+		assert.ok(onHtml.includes("Standard"));
+		const offHtml = renderToStaticMarkup(<AgentSection agent={{ mineru: { enabled: false } }} models={undefined} graph={undefined} onSectionChange={() => true} onModelsChange={() => {}} />);
+		const tierRow = offHtml.split('data-testid="mineru-tier-row"')[0] ?? "";
+		const mineruBlock = offHtml.split('data-testid="mineru-tier-row"')[1] ?? "";
+		assert.ok(!tierRow.includes('data-testid="mineru-enabled-row" opacity-40'));
+		assert.ok(mineruBlock.includes("disabled"));
+	});
 });
 
 describe("GraphSection — master switch + chunk budget (wave 7 + 2026-10-02)", () => {

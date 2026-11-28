@@ -7,6 +7,7 @@
  * of "ai" (safe everywhere: server, client, tests). See docs/archive/vision.md.
  */
 import type { CallUsage } from "./chat.ts";
+import type { MineruTier } from "../mineru.ts";
 import type { PluginBackgroundResult } from "../plugin-workers.ts";
 import type { LhMessage, LhMarkerMessage } from "../native-messages.ts";
 import { newHandoffMessage } from "../native-messages.ts";
@@ -286,6 +287,18 @@ export interface PdfResult {
 	/** Every page whose content entered the loop, search-hit context lines
 	 *  included — the full audit set (the brief's citations may point here). */
 	pagesConsulted: number[];
+	/** Content-addressed MinerU cache directory, when preprocessed with MinerU. */
+	cacheDir?: string;
+	/** Cached Markdown path (`markdown.md`), when preprocessed with MinerU. */
+	markdownPath?: string;
+	/** Cached extracted images directory (`images/`), when images were extracted. */
+	imagesDir?: string;
+	/** Parser backend that backed this reading job. */
+	parser?: "mineru" | "pdfjs";
+	/** Effective MinerU tier used (`flash` | `basic` | `standard` | `advanced`). */
+	tier?: MineruTier;
+	/** Non-fatal notices (e.g. fallback to built-in pdfjs reader). */
+	notices?: string[];
 }
 
 // ─── Sub-agent steer messages (THE ASYNC PROTOCOL §3–4) ─────────────────────
@@ -389,8 +402,32 @@ function steerText(kind: JobKind, result: JobResult): string {
 	}
 	if (kind === "research")
 		return `Research complete — the researcher's full brief follows. Weave it into the lesson and cite its sources when you use its findings:\n\n${(result as ResearchResult).brief}`;
-	if (kind === "pdf")
-		return `PDF reading complete — the reader's brief on "${(result as PdfResult).path}" follows, with page citations. Weave it into the lesson and cite pages when you use it:\n\n${(result as PdfResult).brief}`;
+	if (kind === "pdf") {
+		const r = result as PdfResult;
+		const base = `PDF reading complete — the reader's brief on "${r.path}" follows, with page citations. Weave it into the lesson and cite pages when you use it:\n\n${r.brief}`;
+		const details: string[] = [];
+		if (r.markdownPath) {
+			details.push(
+				`Cached Markdown (${r.parser ?? "mineru"}${r.tier ? `, tier: ${r.tier}` : ""}): ${r.markdownPath} — you can inspect exact text, tables, and formulas with read or grep.`,
+			);
+		}
+		if (r.imagesDir) {
+			details.push(
+				`Extracted images directory: ${r.imagesDir} — you can show or annotate extracted figures with show_image or visual({ image }).`,
+			);
+		}
+		if (r.path.trim().toLowerCase().endsWith(".pdf")) {
+			details.push(
+				`For direct PDF figure cropping and annotation, visual({ pdf: { path: ${JSON.stringify(r.path)}, page } }) remains available.`,
+			);
+		}
+		if (r.notices?.length) {
+			details.push(`Notices: ${r.notices.join(" ")}`);
+		}
+		return details.length > 0 && (r.markdownPath || r.imagesDir || r.notices?.length)
+			? `${base}\n\n${details.join("\n")}`
+			: base;
+	}
 	if (kind === "demo")
 		return `The demo "${(result as DemoResult).title}" is built, headlessly tested, and rendered in the lesson. Builder notes: ${
 			(result as DemoResult).notes ?? "(none)"

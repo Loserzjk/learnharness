@@ -68,6 +68,22 @@ export function PdfBriefCard({ output }: { output: unknown }) {
 					Pages consulted: {consultedList.join(", ")}
 				</div>
 			)}
+			{!failed && result.parser && (
+				<div className="mt-3 border-t pt-2 text-xs text-muted-foreground">
+					<div>
+						Parser: {result.parser === "mineru" ? "MinerU" : "PDF.js"}
+						{result.tier ? ` (${result.tier})` : ""}
+						{result.markdownPath
+							? result.imagesDir
+								? " · Cached Markdown & images ready"
+								: " · Cached Markdown ready"
+							: ""}
+					</div>
+					{result.notices && result.notices.length > 0 && (
+						<p className="mt-1">{result.notices.join(" ")}</p>
+					)}
+				</div>
+			)}
 		</div>
 	);
 }
