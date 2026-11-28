@@ -1,0 +1,192 @@
+import React, { act } from "react";
+(globalThis as Record<string, unknown>).React = React;
+
+import assert from "node:assert/strict";
+import { after, afterEach, describe, it } from "node:test";
+import { createRoot, type Root } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
+import { parseHTML } from "linkedom";
+import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { ServerEventsProvider } from "../components/server-events.tsx";
+import {
+	MineruPreparseControl,
+	MineruPreparseDialogBody,
+	MineruPreparseProvider,
+	parseManualPreparsePaths,
+} from "../components/mineru-preparse.tsx";
+import { INSERT_FILE_PATHS_EVENT, PathInput } from "../components/path-input.tsx";
+import { installModalDom } from "./modal-dom.ts";
+import { renderWithInteractionLayers } from "./interaction-layer-render.tsx";
+
+const dom = parseHTML("<html><body></body></html>");
+Object.assign(globalThis, {
+	window: dom.window,
+	document: dom.document,
+	Element: dom.window.Element,
+	HTMLElement: dom.window.HTMLElement,
+	Event: dom.window.Event,
+	CustomEvent: dom.window.CustomEvent,
+	IS_REACT_ACT_ENVIRONMENT: true,
+});
+const restoreDom = installModalDom(dom);
+after(restoreDom);
+
+let root: Root | undefined;
+let host: HTMLDivElement | undefined;
+const originalFetch = globalThis.fetch;
+
+afterEach(async () => {
+	await act(async () => {
+		root?.unmount();
+	});
+	root = undefined;
+	host?.remove();
+	host = undefined;
+	globalThis.fetch = originalFetch;
+});
+
+describe("MinerU pre-parse UI", () => {
+	it("parseManualPreparsePaths splits lines and strips quotes or chip backticks", () => {
+		const raw = [
+			'  "/course/notes one.pdf"  ',
+			"`C:\\\\Users\\\\me\\\\deck.pptx`",
+			"`` `weird`.pdf ``",
+			"",
+			"'~/scan.png'",
+		].join("\n");
+		assert.deepEqual(parseManualPreparsePaths(raw), [
+			"/course/notes one.pdf",
+			"C:\\\\Users\\\\me\\\\deck.pptx",
+			"`weird`.pdf",
+			"~/scan.png",
+		]);
+	});
+
+	it("MineruPreparseDialogBody renders queue, cache, tier trigger, and disabled warnings cleanly", () => {
+		const html = renderWithInteractionLayers(
+			<MineruPreparseDialogBody
+				snapshot={{
+					availability: {
+						enabled: false,
+						available: false,
+						tier: "standard",
+						autoPreparse: true,
+						preparseConcurrency: 1,
+						reason: "MinerU preprocessing is disabled in Settings → Agent → Tools.",
+					},
+					jobs: [
+						{
+							id: "preparse_1",
+							sourcePath: "/course/paper.pdf",
+							displayName: "paper.pdf",
+							tier: "standard",
+							source: "manual",
+							upload: false,
+							status: "running",
+							createdAt: "2026-11-28T00:00:00Z",
+						},
+					],
+					cache: [
+						{
+							cacheKey: `${"a".repeat(64)}_standard`,
+							sha256: "a".repeat(64),
+							tier: "standard",
+							backend: "local",
+							pageCount: 12,
+							sourcePaths: ["/course/paper.pdf"],
+							imageCount: 3,
+							createdAt: "2026-11-28T00:00:00Z",
+							updatedAt: "2026-11-28T00:00:00Z",
+						},
+					],
+				}}
+				onClose={() => {}}
+				onRefresh={async () => {}}
+				onPreparsePaths={async () => ({ ok: true })}
+				onPreparseUploads={async () => ({ ok: true })}
+				onAbortJob={async () => {}}
+				onClearFinished={async () => {}}
+				onReparseCache={async () => ({ ok: true })}
+				onDeleteCache={async () => true}
+				onOpenSettings={() => {}}
+			/>,
+		);
+		assert.ok(html.includes('data-testid="mineru-preparse-dialog"'));
+		assert.ok(html.includes('data-testid="mineru-preparse-unavailable"'));
+		assert.ok(html.includes('data-testid="mineru-preparse-tier-trigger"'));
+		assert.ok(html.includes('data-testid="mineru-job-row-preparse_1"'));
+		assert.ok(html.includes("Queue (1)"));
+		assert.ok(html.includes("Cache (1)"));
+	});
+
+	it("PathInput auto-preparses attached supported files, skips dirs/md, and paints chip status", async () => {
+		const calls: { url: string; body: unknown }[] = [];
+		let statusReply: "running" | "cached" = "running";
+		globalThis.fetch = async (url, init) => {
+			const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+			calls.push({ url: String(url), body });
+			if (url === "/api/mineru/preparse") {
+				return Response.json({ ok: true, enqueued: [], deduplicated: [], skipped: [], errors: [] });
+			}
+			if (url === "/api/mineru/status") {
+				return Response.json({
+					statuses: [{ path: "/course/paper.pdf", status: statusReply, tier: "standard" }],
+				});
+			}
+			return Response.json({});
+		};
+
+		let currentValue = "";
+		host = document.createElement("div");
+		document.body.appendChild(host);
+		root = createRoot(host);
+
+		await act(async () => {
+			root!.render(
+				<ServerEventsProvider connect={() => ({ close() {}, onOpen() {}, onEvent() {} })}>
+					<InteractionLayersProvider>
+						<MineruPreparseProvider>
+							<MineruPreparseControl />
+							<PathInput value={currentValue} onValueChange={(v) => { currentValue = v; }} />
+						</MineruPreparseProvider>
+					</InteractionLayersProvider>
+				</ServerEventsProvider>,
+			);
+		});
+
+		const editor = host.querySelector<HTMLElement>("[data-file-path-input]")!;
+		assert.ok(editor);
+
+		// Insert a folder, an unsupported .md file, and a supported .pdf file
+		await act(async () => {
+			editor.dispatchEvent(
+				new dom.window.CustomEvent(INSERT_FILE_PATHS_EVENT, {
+					detail: ["/course/folder/", "/course/notes.md", "/course/paper.pdf"],
+				}),
+			);
+		});
+
+		// Wait past the 120ms auto-preparse settle timer and promise microtasks
+		await act(async () => {
+			await new Promise((r) => setTimeout(r, 180));
+		});
+
+		const preparseCall = calls.find((c) => c.url === "/api/mineru/preparse");
+		assert.ok(preparseCall, "auto-preparse request fired");
+		assert.deepEqual(preparseCall.body, {
+			paths: ["/course/paper.pdf"],
+			allowDirectories: false,
+			source: "auto",
+		});
+
+		const statusCall = calls.find((c) => c.url === "/api/mineru/status");
+		assert.ok(statusCall, "status query fired for supported chip");
+		assert.deepEqual(statusCall.body, { paths: ["/course/paper.pdf"] });
+
+		const chip = host.querySelector('[aria-label="/course/paper.pdf"]');
+		assert.ok(chip);
+		assert.equal(chip.getAttribute("data-preparse-status"), "running");
+		assert.equal(chip.textContent, "paper.pdf");
+		statusReply = "cached";
+	});
+});

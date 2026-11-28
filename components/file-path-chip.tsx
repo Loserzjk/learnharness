@@ -1,5 +1,8 @@
 import React, { Fragment } from "react";
 import {
+	AlertCircleIcon,
+	CheckIcon,
+	ClockIcon,
 	File,
 	FileArchive,
 	FileAudio,
@@ -9,8 +12,9 @@ import {
 	FileText,
 	FileVideo,
 	Folder,
+	Loader2Icon,
 } from "lucide-react";
-import { filePathLabel, isDirectoryReference, parseComposerTokens } from "@/src/core";
+import { filePathLabel, isDirectoryReference, parseComposerTokens, type MineruFileChipStatus } from "@/src/core";
 import { CitationChip } from "./citation-chip";
 
 function fileIcon(label: string) {
@@ -30,22 +34,58 @@ export interface FilePathChipProps {
 	/** Editors can make the chip atomic; transcript renderers can omit this. */
 	contentEditable?: false;
 	className?: string;
+	/** Optional live MinerU pre-parse state (composer chips only). */
+	preparseStatus?: MineruFileChipStatus;
+	preparseError?: string;
+}
+
+function preparseStatusMeta(
+	status: MineruFileChipStatus | undefined,
+	error?: string,
+): { titleSuffix: string; icon: React.ReactNode } | null {
+	if (!status || status === "idle") return null;
+	if (status === "queued") {
+		return {
+			titleSuffix: "MinerU pre-parse queued",
+			icon: <ClockIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />,
+		};
+	}
+	if (status === "running") {
+		return {
+			titleSuffix: "MinerU pre-parsing…",
+			icon: <Loader2Icon aria-hidden="true" className="size-3 shrink-0 animate-spin text-muted-foreground" />,
+		};
+	}
+	if (status === "cached") {
+		return {
+			titleSuffix: "MinerU cached",
+			icon: <CheckIcon aria-hidden="true" className="size-3 shrink-0 text-success" />,
+		};
+	}
+	return {
+		titleSuffix: error ? `MinerU pre-parse failed: ${error}` : "MinerU pre-parse failed",
+		icon: <AlertCircleIcon aria-hidden="true" className="size-3 shrink-0 text-destructive" />,
+	};
 }
 
 /** Pure presentation: no links, open actions, HTML injection or path probing. */
-export function FilePathChip({ path, contentEditable, className }: FilePathChipProps) {
+export function FilePathChip({ path, contentEditable, className, preparseStatus, preparseError }: FilePathChipProps) {
 	const label = filePathLabel(path);
 	const Icon = isDirectoryReference(path) ? Folder : fileIcon(label);
+	const statusMeta = preparseStatusMeta(preparseStatus, preparseError);
+	const title = statusMeta ? `${path} — ${statusMeta.titleSuffix}` : path;
 	return (
 		<span
 			role="img"
 			aria-label={path}
-			title={path}
+			title={title}
 			contentEditable={contentEditable}
+			data-preparse-status={statusMeta ? preparseStatus : undefined}
 			className={`inline-flex max-w-full items-center gap-1 rounded border bg-muted/50 px-1.5 py-0.5 align-middle text-sm${className ? ` ${className}` : ""}`}
 		>
 			<Icon aria-hidden="true" className="size-3.5 shrink-0" />
 			<span className="min-w-0 truncate">{label}</span>
+			{statusMeta?.icon}
 		</span>
 	);
 }

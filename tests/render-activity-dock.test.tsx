@@ -87,6 +87,29 @@ describe("activity dock pure layer", () => {
 		assert.ok(blobs.every((b) => b.chatId === "src_a"), "abort/link identity stays source-scoped");
 	});
 
+	it("folds MinerU pre-parse tasks into activity blobs with null cost and context", () => {
+		const blob = toBlobs({
+			jobs: [],
+			extractions: [],
+			preparses: [{
+				id: "preparse_1",
+				title: "slides.pdf",
+				sourcePath: "/course/slides.pdf",
+				tier: "standard",
+				status: "running",
+				source: "manual",
+				activity: "mineru (standard): preprocessing",
+				startedAt: NOW - 5_000,
+			}],
+		})[0]!;
+		assert.equal(blob.process, "preparse");
+		assert.equal(blob.title, "slides.pdf");
+		assert.equal(blob.cost, null);
+		assert.equal(blob.context, null);
+		assert.equal(blob.preparseStatus, "running");
+		assert.equal(blob.preparseTier, "standard");
+	});
+
 	it("uses the server's Pi price projection; absent pricing is null, never zero", () => {
 		const priced = job({
 			usage: {
@@ -320,6 +343,10 @@ describe("activity section render", () => {
 		{ label: "extraction chunk", feed: { jobs: [], extractions: [{
 			id: "source-1#2", chatId: "source-1", part: { i: 2, n: 3 }, title: "Notes · 2/3", phase: "extracting", startedAt: NOW,
 		}] }, request: { kind: "extraction", id: "source-1" } },
+		{ label: "preparse", feed: { jobs: [], extractions: [], preparses: [{
+			id: "preparse_9", title: "paper.pdf", sourcePath: "/course/paper.pdf", tier: "standard",
+			status: "running", source: "auto", activity: "mineru (standard): preprocessing", startedAt: NOW,
+		}] }, request: { kind: "preparse", id: "preparse_9" } },
 	];
 	for (const { label, feed, request } of stopCases) it(`expanded ${label}: stop targets its process without toggling detail`, async (t) => {
 		const dom = parseHTML("<html><body><div id='root'></div></body></html>");

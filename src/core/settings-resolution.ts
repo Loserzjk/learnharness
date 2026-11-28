@@ -215,6 +215,8 @@ export function resolveSettings(record: UserSettings | null): EffectiveSettings 
 				enabled: agent.mineru?.enabled ?? DEFAULT_MINERU_SETTINGS.enabled,
 				tier: agent.mineru?.tier ?? DEFAULT_MINERU_SETTINGS.tier,
 				autoStartServer: agent.mineru?.autoStartServer ?? DEFAULT_MINERU_SETTINGS.autoStartServer,
+				autoPreparse: agent.mineru?.autoPreparse ?? DEFAULT_MINERU_SETTINGS.autoPreparse,
+				preparseConcurrency: agent.mineru?.preparseConcurrency ?? DEFAULT_MINERU_SETTINGS.preparseConcurrency,
 				...(agent.mineru?.executablePath ? { executablePath: agent.mineru.executablePath } : {}),
 				...(agent.mineru?.pythonPath ? { pythonPath: agent.mineru.pythonPath } : {}),
 			},

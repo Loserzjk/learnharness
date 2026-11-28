@@ -1,7 +1,7 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIcon, BotIcon, FileTextIcon, PenToolIcon, PlayIcon, SearchIcon, SquareIcon, WaypointsIcon } from "lucide-react";
+import { ActivityIcon, BotIcon, FileScanIcon, FileTextIcon, PenToolIcon, PlayIcon, SearchIcon, SquareIcon, WaypointsIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { CallUsage, JobKind, JobRecord } from "@/src/core";
 import { isModelsRefusal, isProviderKeyRefusal, subscriptionLabel, subscriptionLabels } from "@/src/core";
@@ -83,14 +83,27 @@ export interface FeedPluginWorker {
 	contextLimit: number | null;
 }
 
+export interface FeedPreparse {
+	id: string;
+	title: string;
+	sourcePath: string;
+	tier: string;
+	status: "queued" | "running";
+	source: "manual" | "auto";
+	activity: string;
+	startedAt: number;
+}
+
 export interface ActivityFeed {
 	jobs: FeedJob[];
 	/** Optional for older payloads and consumers; current server always sends it. */
 	pluginWorkers?: FeedPluginWorker[];
 	extractions: FeedExtraction[];
+	/** Optional for older payloads and consumers; current server always sends it. */
+	preparses?: FeedPreparse[];
 }
 
-const EMPTY_FEED: ActivityFeed = { jobs: [], pluginWorkers: [], extractions: [] };
+const EMPTY_FEED: ActivityFeed = { jobs: [], pluginWorkers: [], extractions: [], preparses: [] };
 
 // ─── The activity feed (composition root: the root layout) ───────────────────
 
@@ -127,7 +140,12 @@ export function ActivityProvider({ children }: { children: React.ReactNode }) {
 				if (res.ok) {
 					const data = (await res.json()) as Partial<ActivityFeed>;
 					if (alive)
-						setFeed({ jobs: data.jobs ?? [], pluginWorkers: data.pluginWorkers ?? [], extractions: data.extractions ?? [] });
+						setFeed({
+							jobs: data.jobs ?? [],
+							pluginWorkers: data.pluginWorkers ?? [],
+							extractions: data.extractions ?? [],
+							preparses: data.preparses ?? [],
+						});
 				}
 			} catch {
 				// transport blip: keep the last feed, announce again next event
@@ -187,11 +205,14 @@ export interface ActivityBlob {
 	/** job.id, or the extraction job's row id (source id, or "src#i" for
 	 *  chunk jobs — unique per row, per-chunk jobs owner 2026-09-28). */
 	id: string;
-	process: "job" | "plugin-worker" | "extraction";
+	process: "job" | "plugin-worker" | "extraction" | "preparse";
 	/** Sub-agent kind for jobs (extraction blobs have none). */
 	jobKind?: JobKind;
 	/** Extraction phase (extracting/auditing/merging/embedding); jobs carry none. */
 	phase?: string;
+	/** MinerU pre-parse state/tier when `process === "preparse"`. */
+	preparseStatus?: "queued" | "running";
+	preparseTier?: string;
 	title: string;
 	chatId?: string;
 	/** ms epoch — blobs order oldest-first and elapsed counts from it. */
@@ -282,6 +303,19 @@ export function toBlobs(feed: ActivityFeed): ActivityBlob[] {
 			cost: null, // extraction runs don't ride the money channel (v1)
 			context: null,
 			activity: "",
+		});
+	}
+	for (const preparse of feed.preparses ?? []) {
+		blobs.push({
+			id: preparse.id,
+			process: "preparse",
+			preparseStatus: preparse.status,
+			preparseTier: preparse.tier,
+			title: preparse.title,
+			startedAt: preparse.startedAt,
+			cost: null,
+			context: null,
+			activity: preparse.activity,
 		});
 	}
 	blobs.sort((a, b) => a.startedAt - b.startedAt);
@@ -422,11 +456,18 @@ function ActivityBlobRow({
 	abortState: AbortState | undefined;
 	onAbort: () => void;
 }) {
-	const Icon = blob.process === "extraction" ? WaypointsIcon : (blob.jobKind && KIND_ICON[blob.jobKind]) || BotIcon;
+	const Icon =
+		blob.process === "extraction"
+			? WaypointsIcon
+			: blob.process === "preparse"
+				? FileScanIcon
+				: (blob.jobKind && KIND_ICON[blob.jobKind]) || BotIcon;
 	const label =
 		blob.process === "extraction"
 			? `Extraction — ${blob.phase ?? "running"}`
-			: blob.jobKind === "research"
+			: blob.process === "preparse"
+				? `MinerU pre-parse (${blob.preparseTier ?? "standard"}) — ${blob.preparseStatus ?? "running"}`
+				: blob.jobKind === "research"
 				? "Researcher"
 				: blob.jobKind === "demo"
 					? "Demo builder"
