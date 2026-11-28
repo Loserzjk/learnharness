@@ -64,6 +64,8 @@ import { PromptSegmentRow, promptSegmentName } from "./prompt-segment-row";
 import type React from "react";
 import {
 	COMPACTION_THRESHOLD_FLOOR,
+	MINERU_PREPARSE_CONCURRENCY_MAX,
+	MINERU_PREPARSE_CONCURRENCY_MIN,
 	MINERU_TIERS,
 	MODEL_SLOTS,
 	SEARCH_ENGINES,
@@ -77,6 +79,7 @@ import {
 	type ModelsSettings,
 	type SearchEngineId,
 } from "@/src/core";
+import { useOptionalMineruPreparse } from "@/components/mineru-preparse";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { prettyModel } from "@/components/usage-format";
 import { cn } from "@/lib/utils";
@@ -284,6 +287,37 @@ export function composeMineruAutoStart(agent: AgentSettings | undefined, autoSta
 	return { ...agent, mineru: { ...agent?.mineru, autoStartServer } };
 }
 
+export function composeMineruAutoPreparse(agent: AgentSettings | undefined, autoPreparse: boolean): AgentSettings {
+	return { ...agent, mineru: { ...agent?.mineru, autoPreparse } };
+}
+
+export function composeMineruPreparseConcurrency(
+	agent: AgentSettings | undefined,
+	rawValue: string,
+): { ok: true; settings: AgentSettings } | { ok: false; error: string } {
+	const mineru = { ...agent?.mineru };
+	const draft = rawValue.trim();
+	if (draft === "") {
+		delete mineru.preparseConcurrency;
+		return { ok: true, settings: { ...agent, mineru } };
+	}
+	if (!/^\d+$/.test(draft)) {
+		return {
+			ok: false,
+			error: `Enter a whole number between ${MINERU_PREPARSE_CONCURRENCY_MIN} and ${MINERU_PREPARSE_CONCURRENCY_MAX}.`,
+		};
+	}
+	const n = Number(draft);
+	if (!Number.isInteger(n) || n < MINERU_PREPARSE_CONCURRENCY_MIN || n > MINERU_PREPARSE_CONCURRENCY_MAX) {
+		return {
+			ok: false,
+			error: `Enter a whole number between ${MINERU_PREPARSE_CONCURRENCY_MIN} and ${MINERU_PREPARSE_CONCURRENCY_MAX}.`,
+		};
+	}
+	mineru.preparseConcurrency = n;
+	return { ok: true, settings: { ...agent, mineru } };
+}
+
 export function composeMineruExecutablePath(agent: AgentSettings | undefined, rawPath: string): AgentSettings {
 	const next = rawPath.trim();
 	const mineru = { ...agent?.mineru };
@@ -453,6 +487,8 @@ export function AgentSection({
 	const [openMenu, setOpenMenu] = useState<{ target: ModelSlotName | "search" | "mineru-tier"; kind: "model" | "thinking" | "engine" | "cache" | "mineru-tier" } | null>(null);
 	const [advancedModels, setAdvancedModels] = useState(false);
 	const [workerConcurrencyError, setWorkerConcurrencyError] = useState<string | null>(null);
+	const [mineruConcurrencyError, setMineruConcurrencyError] = useState<string | null>(null);
+	const mineruPreparse = useOptionalMineruPreparse();
 	const menuAnchorRef = useRef<HTMLSpanElement>(null);
 	const interactions = useInteractionLayers();
 
@@ -967,6 +1003,7 @@ export function AgentSection({
 					const mineruOn = resolvedAgent.mineru.enabled;
 					const tier = resolvedAgent.mineru.tier;
 					const autoStart = resolvedAgent.mineru.autoStartServer;
+					const autoPreparse = resolvedAgent.mineru.autoPreparse;
 					const open = openMenu?.target === "mineru-tier";
 					return (
 						<div data-testid="mineru-settings-group" className="flex flex-col gap-2">
@@ -1039,6 +1076,60 @@ export function AgentSection({
 									label="Auto-start MinerU server"
 									onChange={(on) => onSectionChange(composeMineruAutoStart(agent, on))}
 								/>
+							</SettingsRow>
+							<SettingsRow
+								label="Auto pre-parse attached files"
+								hint="Automatically pre-parse supported files attached or dropped into the composer."
+								testid="mineru-auto-preparse-row"
+								dimmed={!mineruOn}
+							>
+								<Toggle
+									checked={autoPreparse}
+									disabled={!mineruOn}
+									label="Auto pre-parse attached files"
+									onChange={(on) => onSectionChange(composeMineruAutoPreparse(agent, on))}
+								/>
+							</SettingsRow>
+							<SettingsRow
+								label="Pre-parse concurrency"
+								hint="Maximum simultaneous background pre-parse jobs (1–4, default 1)."
+								testid="mineru-preparse-concurrency-row"
+								dimmed={!mineruOn}
+							>
+								<div className="flex flex-col items-end gap-1">
+									<CommitInput
+										type="number"
+										min={MINERU_PREPARSE_CONCURRENCY_MIN}
+										max={MINERU_PREPARSE_CONCURRENCY_MAX}
+										step={1}
+										value={String(agent?.mineru?.preparseConcurrency ?? "")}
+										placeholder={String(resolvedAgent.mineru.preparseConcurrency)}
+										disabled={!mineruOn}
+										ariaLabel="MinerU pre-parse concurrency"
+										testid="input-mineru-preparse-concurrency"
+										onCommit={(value) => {
+											const next = composeMineruPreparseConcurrency(agent, value);
+											setMineruConcurrencyError(next.ok ? null : next.error);
+											return next.ok ? onSectionChange(next.settings) : false;
+										}}
+									/>
+									{mineruConcurrencyError && <p role="alert" className="text-xs text-error">{mineruConcurrencyError}</p>}
+								</div>
+							</SettingsRow>
+							<SettingsRow
+								label="Pre-parse & cache"
+								hint="Batch pre-parse files or folders, monitor queue progress, or clear cached documents."
+								testid="mineru-preparse-manage-row"
+							>
+								<Button
+									type="button"
+									variant="outline"
+									size="xs"
+									data-testid="settings-open-mineru-preparse"
+									onClick={() => mineruPreparse?.openDialog()}
+								>
+									Open pre-parse…
+								</Button>
 							</SettingsRow>
 							<SettingsRow
 								label="MinerU CLI path"

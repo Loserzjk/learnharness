@@ -20,6 +20,7 @@
  */
 
 import { extractionStatuses, type ExtractionPhase } from "../agent/subagents/extraction.ts";
+import { activePreparseActivities, type ActivePreparseActivity } from "../agent/subagents/mineru-preparse.ts";
 import { chatStore } from "../store/chats.ts";
 import { graphRevision } from "./graph.ts";
 import { catalogContextLimits } from "./model-catalog.ts";
@@ -29,6 +30,7 @@ import { pluginWorkerActivities, type PluginWorkerActivity } from "./plugin-work
 import type { JobRecord } from "../core/contracts.ts";
 
 export { abortExtraction, extractionStatuses, type ExtractionPhase, type RunningExtraction } from "../agent/subagents/extraction.ts";
+export type { ActivePreparseActivity } from "../agent/subagents/mineru-preparse.ts";
 export { chatStore } from "../store/chats.ts";
 
 /** A running sub-agent job, joined with its chat's title for the dock.
@@ -77,6 +79,7 @@ export function activityFeed(): {
 	jobs: ActivityJob[];
 	pluginWorkers: ActivityPluginWorker[];
 	extractions: ActivityExtraction[];
+	preparses: ActivePreparseActivity[];
 	graphRevision: number;
 } {
 	const chats = chatStore.listChats();
@@ -123,6 +126,7 @@ export function activityFeed(): {
 		jobs,
 		pluginWorkers,
 		extractions: extractions.sort((a, b) => a.startedAt - b.startedAt),
+		preparses: activePreparseActivities(),
 		graphRevision: graphRevision(),
 	};
 }

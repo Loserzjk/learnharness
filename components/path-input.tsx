@@ -2,8 +2,10 @@
 
 import * as React from "react";
 import { createPortal } from "react-dom";
+import { isDirectoryReference, isMineruSupportedPath, type MineruPathStatusEntry } from "@/src/core";
 import { FilePathChip } from "./file-path-chip";
 import { CitationChip } from "./citation-chip";
+import { useOptionalMineruPreparse } from "./mineru-preparse";
 import { cn } from "../lib/utils";
 import {
 	adjacentPathRange, atomicPathRange, clampPathSelection, insertCitation, insertFilePaths, locateToken,
@@ -59,6 +61,10 @@ export const PathInput = React.forwardRef<HTMLDivElement, PathInputProps>(functi
 	const callbacks = React.useRef({ onValueChange, singleLine, fileInsertion });
 	const composing = React.useRef(false);
 	const [chips, setChips] = React.useState<ChipHost[]>([]);
+	const mineruPreparse = useOptionalMineruPreparse();
+	const [pathStatuses, setPathStatuses] = React.useState<Record<string, MineruPathStatusEntry>>({});
+	const knownSupportedPathsRef = React.useRef<Set<string> | null>(null);
+	const statusVersion = mineruPreparse?.statusVersion ?? 0;
 	// Keep this text child immutable: SSR/hydration gets the complete draft,
 	// while subsequent React renders leave the browser-owned editable DOM alone.
 	const initial = React.useRef({ value: normalizePathInputValue(value, singleLine), autoFocus, singleLine });
@@ -323,6 +329,57 @@ export const PathInput = React.forwardRef<HTMLDivElement, PathInputProps>(functi
 
 	React.useLayoutEffect(() => { controllerRef.current?.external(value); }, [value, singleLine]);
 
+	const supportedPathsKey = React.useMemo(() => {
+		if (!fileInsertion || !mineruPreparse) return "";
+		const out: string[] = [];
+		const seen = new Set<string>();
+		for (const { token } of chips) {
+			if (token.kind !== "path") continue;
+			if (isDirectoryReference(token.path) || !isMineruSupportedPath(token.path)) continue;
+			if (seen.has(token.path)) continue;
+			seen.add(token.path);
+			out.push(token.path);
+		}
+		return out.join("\0");
+	}, [chips, fileInsertion, mineruPreparse]);
+
+	React.useEffect(() => {
+		if (!fileInsertion || !mineruPreparse) {
+			knownSupportedPathsRef.current = null;
+			return;
+		}
+		const currentList = supportedPathsKey ? supportedPathsKey.split("\0") : [];
+		const currentSet = new Set(currentList);
+		const prev = knownSupportedPathsRef.current;
+		knownSupportedPathsRef.current = currentSet;
+		if (prev === null) return;
+		const added = currentList.filter((p) => !prev.has(p));
+		if (added.length === 0) return;
+		const timer = setTimeout(() => {
+			void mineruPreparse.preparsePaths({
+				paths: added,
+				allowDirectories: false,
+				source: "auto",
+			});
+		}, 120);
+		return () => clearTimeout(timer);
+	}, [fileInsertion, mineruPreparse, supportedPathsKey]);
+
+	React.useEffect(() => {
+		if (!fileInsertion || !mineruPreparse || !supportedPathsKey) {
+			setPathStatuses((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+			return;
+		}
+		const list = supportedPathsKey.split("\0");
+		let alive = true;
+		void mineruPreparse.queryPathStatuses(list).then((next) => {
+			if (alive) setPathStatuses(next);
+		});
+		return () => {
+			alive = false;
+		};
+	}, [fileInsertion, mineruPreparse, supportedPathsKey, statusVersion]);
+
 	return <>
 		<div
 			{...props}
@@ -352,7 +409,12 @@ export const PathInput = React.forwardRef<HTMLDivElement, PathInputProps>(functi
 			onCompositionEnd={onCompositionEnd}
 		>{initial.current.value}</div>
 		{chips.map(({ host, token }) => createPortal(token.kind === "path"
-			? <FilePathChip path={token.path} contentEditable={false} />
+			? <FilePathChip
+				path={token.path}
+				contentEditable={false}
+				preparseStatus={fileInsertion ? pathStatuses[token.path]?.status : undefined}
+				preparseError={fileInsertion ? pathStatuses[token.path]?.error : undefined}
+			/>
 			: <CitationChip citation={token.citation} variant="composer" contentEditable={false} source={{ start: token.start, end: token.end, link: token.text, host }} />, host))}
 	</>;
 });

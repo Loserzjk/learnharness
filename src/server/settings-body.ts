@@ -33,7 +33,13 @@ import { WRITABLE_TOOL_KEYS } from "../core/pending.ts";
 import { isSearchEngineId, SEARCH_ENGINES } from "../core/search.ts";
 import { isDictationLanguage } from "../core/dictation.ts";
 import { parseFileAccessSettings } from "../core/file-access.ts";
-import { isMineruTier, type MineruSettings } from "../core/mineru.ts";
+import {
+	isMineruPreparseConcurrency,
+	isMineruTier,
+	MINERU_PREPARSE_CONCURRENCY_MAX,
+	MINERU_PREPARSE_CONCURRENCY_MIN,
+	type MineruSettings,
+} from "../core/mineru.ts";
 
 /** Parsed-or-rejected — `ok: false` carries the 400's error message. */
 export type SettingsBodyResult<T> =
@@ -246,6 +252,21 @@ export function parseAgentSettingsBody(body: unknown): SettingsBodyResult<AgentS
 				return { ok: false, error: "mineru.autoStartServer must be a boolean" };
 			}
 			mineru.autoStartServer = mineruRaw.autoStartServer;
+		}
+		if (mineruRaw.autoPreparse !== undefined) {
+			if (typeof mineruRaw.autoPreparse !== "boolean") {
+				return { ok: false, error: "mineru.autoPreparse must be a boolean" };
+			}
+			mineru.autoPreparse = mineruRaw.autoPreparse;
+		}
+		if (mineruRaw.preparseConcurrency !== undefined) {
+			if (!isMineruPreparseConcurrency(mineruRaw.preparseConcurrency)) {
+				return {
+					ok: false,
+					error: `mineru.preparseConcurrency must be a whole number between ${MINERU_PREPARSE_CONCURRENCY_MIN} and ${MINERU_PREPARSE_CONCURRENCY_MAX}`,
+				};
+			}
+			mineru.preparseConcurrency = mineruRaw.preparseConcurrency;
 		}
 		for (const key of ["executablePath", "pythonPath"] as const) {
 			const val = mineruRaw[key];

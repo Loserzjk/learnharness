@@ -7,6 +7,73 @@
 export const MINERU_TIERS = ["flash", "basic", "standard", "advanced"] as const;
 export type MineruTier = (typeof MINERU_TIERS)[number];
 
+export const MINERU_PREPARSE_CONCURRENCY_MIN = 1;
+export const MINERU_PREPARSE_CONCURRENCY_MAX = 4;
+
+export type MineruPreparseStatus = "queued" | "running" | "completed" | "failed" | "aborted";
+export type MineruFileChipStatus = "idle" | "queued" | "running" | "cached" | "failed";
+
+export interface MineruPreparseJobSnapshot {
+	id: string;
+	sourcePath: string;
+	displayName: string;
+	tier: MineruTier;
+	source: "manual" | "auto";
+	upload: boolean;
+	status: MineruPreparseStatus;
+	createdAt: string;
+	startedAt?: string;
+	finishedAt?: string;
+	hit?: boolean;
+	cacheKey?: string;
+	pageCount?: number;
+	backend?: "doclib" | "local";
+	error?: string;
+	activity?: string;
+}
+
+export interface MineruCacheEntrySummary {
+	cacheKey: string;
+	sha256: string;
+	tier: MineruTier;
+	backend: "doclib" | "local";
+	pageCount: number;
+	sourcePaths: string[];
+	imageCount: number;
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface MineruPreparseAvailability {
+	enabled: boolean;
+	available: boolean;
+	tier: MineruTier;
+	autoPreparse: boolean;
+	preparseConcurrency: number;
+	reason?: string;
+}
+
+export interface MineruPreparseSnapshot {
+	availability: MineruPreparseAvailability;
+	jobs: MineruPreparseJobSnapshot[];
+	cache: MineruCacheEntrySummary[];
+}
+
+export interface MineruPathStatusEntry {
+	path: string;
+	status: MineruFileChipStatus;
+	cacheKey?: string;
+	tier?: MineruTier;
+	pageCount?: number;
+	error?: string;
+}
+
+export const MINERU_CACHE_KEY_RE = /^[0-9a-f]{64}_(?:flash|basic|standard|advanced)$/i;
+
+export function isValidMineruCacheKey(key: string): boolean {
+	return MINERU_CACHE_KEY_RE.test(key);
+}
+
 /** Extensions that honor the configured MinerU tier (`flash`..`advanced`). */
 export const MINERU_PDF_EXTENSIONS = ["pdf"] as const;
 export const MINERU_IMAGE_EXTENSIONS = [
@@ -71,6 +138,10 @@ export interface MineruSettings {
 	tier?: MineruTier;
 	/** Automatically run `mineru server start` on demand when doclib is offline (default true). */
 	autoStartServer?: boolean;
+	/** Automatically background pre-parse supported files attached/dropped into the composer (default true). */
+	autoPreparse?: boolean;
+	/** Maximum concurrent background pre-parse jobs (1–4, default 1). */
+	preparseConcurrency?: number;
 	/** Optional override path to the `mineru` CLI binary. */
 	executablePath?: string;
 	/** Optional override path to the Python interpreter hosting `mineru`. */
@@ -81,18 +152,33 @@ export interface EffectiveMineruSettings {
 	enabled: boolean;
 	tier: MineruTier;
 	autoStartServer: boolean;
+	autoPreparse: boolean;
+	preparseConcurrency: number;
 	executablePath?: string;
 	pythonPath?: string;
 }
 
-export const DEFAULT_MINERU_SETTINGS: Readonly<Required<Pick<MineruSettings, "enabled" | "tier" | "autoStartServer">>> = {
+export const DEFAULT_MINERU_SETTINGS: Readonly<
+	Required<Pick<MineruSettings, "enabled" | "tier" | "autoStartServer" | "autoPreparse" | "preparseConcurrency">>
+> = {
 	enabled: true,
 	tier: "standard",
 	autoStartServer: true,
+	autoPreparse: true,
+	preparseConcurrency: 1,
 };
 
 export function isMineruTier(value: unknown): value is MineruTier {
 	return typeof value === "string" && (MINERU_TIERS as readonly string[]).includes(value);
+}
+
+export function isMineruPreparseConcurrency(value: unknown): value is number {
+	return (
+		typeof value === "number" &&
+		Number.isInteger(value) &&
+		value >= MINERU_PREPARSE_CONCURRENCY_MIN &&
+		value <= MINERU_PREPARSE_CONCURRENCY_MAX
+	);
 }
 
 /** Extract the normalized lowercase extension without a leading dot, or "". */
@@ -147,6 +233,14 @@ export function sanitizeMineruSettings(raw: unknown): MineruSettings | undefined
 	if (typeof r.enabled === "boolean") out.enabled = r.enabled;
 	if (isMineruTier(r.tier)) out.tier = r.tier;
 	if (typeof r.autoStartServer === "boolean") out.autoStartServer = r.autoStartServer;
+	if (typeof r.autoPreparse === "boolean") out.autoPreparse = r.autoPreparse;
+	if (
+		typeof r.preparseConcurrency === "number" &&
+		Number.isFinite(r.preparseConcurrency) &&
+		r.preparseConcurrency >= MINERU_PREPARSE_CONCURRENCY_MIN
+	) {
+		out.preparseConcurrency = Math.min(Math.floor(r.preparseConcurrency), MINERU_PREPARSE_CONCURRENCY_MAX);
+	}
 	const executablePath = sanitizeOptionalPath(r.executablePath);
 	if (executablePath !== undefined) out.executablePath = executablePath;
 	const pythonPath = sanitizeOptionalPath(r.pythonPath);

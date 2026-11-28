@@ -5,11 +5,14 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PATHS } from "../../../config.ts";
+import { emit } from "../../core/events.ts";
 import {
 	DEFAULT_MINERU_SETTINGS,
 	effectiveMineruTierForPath,
 	isMineruSupportedPath,
 	isMineruTier,
+	isValidMineruCacheKey,
+	type MineruCacheEntrySummary,
 	type MineruSettings,
 	type MineruTier,
 } from "../../core/mineru.ts";
@@ -323,11 +326,23 @@ export const spawnMineruBridge: MineruBridgeExecutor = async (req, { pythonPath,
 	});
 };
 
-/** Compute sha256 hex digest of a file on disk. */
+/** Compute sha256 hex digest of a file on disk (streaming in 64 KiB chunks). */
 export async function hashFileSha256(filePath: string, signal?: AbortSignal): Promise<string> {
 	signal?.throwIfAborted();
-	const data = await fs.readFile(filePath, { signal });
-	return createHash("sha256").update(data).digest("hex");
+	const hash = createHash("sha256");
+	const handle = await fs.open(filePath, "r");
+	try {
+		const buf = Buffer.allocUnsafe(64 * 1024);
+		for (;;) {
+			signal?.throwIfAborted();
+			const { bytesRead } = await handle.read(buf, 0, buf.length, null);
+			if (bytesRead === 0) break;
+			hash.update(buf.subarray(0, bytesRead));
+		}
+	} finally {
+		await handle.close();
+	}
+	return hash.digest("hex");
 }
 
 function isSafeRelativeAsset(rel: string): boolean {
@@ -433,10 +448,135 @@ async function appendSourcePathToMeta(cacheDir: string, meta: MineruCacheMeta, s
 	return updated;
 }
 
+async function readExistingSourcePaths(entryDir: string, sha256: string, tier: MineruTier): Promise<string[]> {
+	try {
+		const raw = await fs.readFile(path.join(entryDir, "meta.json"), "utf8");
+		const parsed = JSON.parse(raw) as Partial<MineruCacheMeta>;
+		if (
+			parsed?.version === 1 &&
+			parsed.sha256 === sha256 &&
+			parsed.tier === tier &&
+			Array.isArray(parsed.sourcePaths)
+		) {
+			return parsed.sourcePaths.filter((p): p is string => typeof p === "string" && p.length > 0);
+		}
+	} catch {
+		/* ignore missing or unreadable prior meta */
+	}
+	return [];
+}
+
+function resolveCacheEntryDir(cacheRoot: string, cacheKey: string): string | null {
+	if (!isValidMineruCacheKey(cacheKey)) return null;
+	const resolvedRoot = path.resolve(cacheRoot);
+	const entryDir = path.resolve(resolvedRoot, cacheKey);
+	if (path.dirname(entryDir) !== resolvedRoot || !entryDir.startsWith(resolvedRoot + path.sep)) return null;
+	return entryDir;
+}
+
+/** Read a single cache entry's metadata if valid on disk. */
+export async function readMineruCacheEntryMeta(cacheKey: string, cacheDir?: string): Promise<MineruCacheMeta | null> {
+	const cacheRoot = path.resolve(cacheDir ?? PATHS.mineruCache);
+	const entryDir = resolveCacheEntryDir(cacheRoot, cacheKey);
+	if (!entryDir) return null;
+	const [sha256, tier] = cacheKey.split("_") as [string, string];
+	if (!sha256 || !isMineruTier(tier)) return null;
+	const valid = await readValidMineruCache(entryDir, sha256.toLowerCase(), tier);
+	return valid ? valid.meta : null;
+}
+
+/** List all valid MinerU cache entries under `cacheDir` (newest updated first). */
+export async function listMineruCacheEntries(cacheDir?: string): Promise<MineruCacheEntrySummary[]> {
+	const cacheRoot = path.resolve(cacheDir ?? PATHS.mineruCache);
+	let entries: fsSync.Dirent[];
+	try {
+		entries = await fs.readdir(cacheRoot, { withFileTypes: true });
+	} catch {
+		return [];
+	}
+	const results: MineruCacheEntrySummary[] = [];
+	for (const entry of entries) {
+		if (!entry.isDirectory() || !isValidMineruCacheKey(entry.name)) continue;
+		const [sha256, tier] = entry.name.split("_") as [string, string];
+		if (!sha256 || !isMineruTier(tier)) continue;
+		const entryDir = resolveCacheEntryDir(cacheRoot, entry.name);
+		if (!entryDir) continue;
+		const valid = await readValidMineruCache(entryDir, sha256.toLowerCase(), tier);
+		if (!valid) continue;
+		results.push({
+			cacheKey: entry.name,
+			sha256: valid.meta.sha256,
+			tier: valid.meta.tier,
+			backend: valid.meta.backend,
+			pageCount: valid.meta.pageCount,
+			sourcePaths: valid.meta.sourcePaths,
+			imageCount: valid.meta.imageFiles.length,
+			createdAt: valid.meta.createdAt,
+			updatedAt: valid.meta.updatedAt,
+		});
+	}
+	return results.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+/** Delete a validated `<sha256>_<tier>` MinerU cache directory. Returns true if removed. */
+export async function deleteMineruCacheEntry(cacheKey: string, cacheDir?: string): Promise<boolean> {
+	const cacheRoot = path.resolve(cacheDir ?? PATHS.mineruCache);
+	const entryDir = resolveCacheEntryDir(cacheRoot, cacheKey);
+	if (!entryDir) return false;
+	try {
+		const stat = await fs.stat(entryDir);
+		if (!stat.isDirectory()) return false;
+	} catch {
+		return false;
+	}
+	await fs.rm(entryDir, { recursive: true, force: true });
+	emit("mineru-changed", {});
+	return true;
+}
+
+export type MineruPathCacheInspection =
+	| { status: "cached"; cacheKey: string; tier: MineruTier; pageCount: number }
+	| { status: "running"; cacheKey: string; tier: MineruTier }
+	| { status: "idle"; cacheKey: string; tier: MineruTier }
+	| { status: "unsupported" }
+	| { status: "unavailable" };
+
+/** Inspect whether a local file already has a valid cache entry or active flight without running MinerU. */
+export async function inspectMineruPathCache(
+	sourcePath: string,
+	settings: MineruSettings = {},
+	opts: { cacheDir?: string; abortSignal?: AbortSignal } = {},
+): Promise<MineruPathCacheInspection> {
+	if (!isMineruSupportedPath(sourcePath)) return { status: "unsupported" };
+	try {
+		const stat = await fs.stat(sourcePath);
+		if (!stat.isFile() || stat.size === 0) return { status: "unavailable" };
+	} catch {
+		return { status: "unavailable" };
+	}
+	const configuredTier = isMineruTier(settings.tier) ? settings.tier : DEFAULT_MINERU_SETTINGS.tier;
+	const effectiveTier = effectiveMineruTierForPath(sourcePath, configuredTier);
+	const cacheRoot = path.resolve(opts.cacheDir ?? PATHS.mineruCache);
+	const sha256 = await hashFileSha256(sourcePath, opts.abortSignal);
+	const cacheKey = `${sha256}_${effectiveTier}`;
+	const entryDir = path.join(cacheRoot, cacheKey);
+	const flightKey = `${cacheRoot}::${cacheKey}`;
+	if (inFlightMap().has(flightKey)) {
+		return { status: "running", cacheKey, tier: effectiveTier };
+	}
+	const cached = await readValidMineruCache(entryDir, sha256, effectiveTier);
+	if (cached) {
+		return { status: "cached", cacheKey, tier: effectiveTier, pageCount: cached.meta.pageCount };
+	}
+	return { status: "idle", cacheKey, tier: effectiveTier };
+}
+
 export interface PrepareMineruOptions {
 	cacheDir?: string;
 	abortSignal?: AbortSignal;
 	maxPages?: number;
+	/** Skip existing valid disk cache and atomically replace it with a fresh parse. */
+	force?: boolean;
 	/** Record `sourcePath` in `meta.json` (true for learner filesystem paths; false for HTTP upload temp files). */
 	recordSourcePath?: boolean;
 	executor?: MineruBridgeExecutor;
@@ -474,32 +614,35 @@ export async function prepareMineruDocument(
 	const cacheKey = `${sha256}_${effectiveTier}`;
 	const entryDir = path.join(cacheRoot, cacheKey);
 	const recordSource = opts.recordSourcePath !== false;
+	const force = opts.force === true;
 
-	// Fast path: valid cache hit on disk.
-	const cached = await readValidMineruCache(entryDir, sha256, effectiveTier);
-	if (cached) {
-		if (opts.maxPages !== undefined && cached.meta.pageCount > opts.maxPages) {
+	// Fast path: valid cache hit on disk (skipped when force re-parsing).
+	if (!force) {
+		const cached = await readValidMineruCache(entryDir, sha256, effectiveTier);
+		if (cached) {
+			if (opts.maxPages !== undefined && cached.meta.pageCount > opts.maxPages) {
+				return {
+					ok: false,
+					reason: "too_long",
+					error: `Too long. Max ${opts.maxPages.toLocaleString("en-US")} pages.`,
+					pageCount: cached.meta.pageCount,
+				};
+			}
+			const meta = recordSource ? await appendSourcePathToMeta(entryDir, cached.meta, sourcePath) : cached.meta;
 			return {
-				ok: false,
-				reason: "too_long",
-				error: `Too long. Max ${opts.maxPages.toLocaleString("en-US")} pages.`,
-				pageCount: cached.meta.pageCount,
+				ok: true,
+				hit: true,
+				cacheKey,
+				cacheDir: entryDir,
+				markdownPath: path.join(entryDir, "markdown.md"),
+				pagesJsonPath: path.join(entryDir, "pages.json"),
+				...(cached.imagesDir ? { imagesDir: cached.imagesDir } : {}),
+				meta,
+				pages: cached.pages,
+				markdown: cached.markdown,
+				notices: [],
 			};
 		}
-		const meta = recordSource ? await appendSourcePathToMeta(entryDir, cached.meta, sourcePath) : cached.meta;
-		return {
-			ok: true,
-			hit: true,
-			cacheKey,
-			cacheDir: entryDir,
-			markdownPath: path.join(entryDir, "markdown.md"),
-			pagesJsonPath: path.join(entryDir, "pages.json"),
-			...(cached.imagesDir ? { imagesDir: cached.imagesDir } : {}),
-			meta,
-			pages: cached.pages,
-			markdown: cached.markdown,
-			notices: [],
-		};
 	}
 
 	const executor = opts.executor ?? mineruRunnerOverride.current;
@@ -515,36 +658,55 @@ export async function prepareMineruDocument(
 	const runExec = executor ?? spawnMineruBridge;
 	const flightKey = `${cacheRoot}::${cacheKey}`;
 	const flights = inFlightMap();
+	if (force) {
+		const existing = flights.get(flightKey);
+		if (existing) {
+			await Promise.race([
+				existing.promise.catch(() => undefined),
+				...(opts.abortSignal
+					? [
+							new Promise<never>((_, reject) => {
+								if (opts.abortSignal!.aborted) reject(opts.abortSignal!.reason ?? Object.assign(new Error("aborted"), { name: "AbortError" }));
+								else opts.abortSignal!.addEventListener("abort", () => reject(opts.abortSignal!.reason ?? Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
+							}),
+						]
+					: []),
+			]);
+		}
+	}
 	let flight = flights.get(flightKey);
 	if (!flight) {
 		const controller = new AbortController();
 		const runPromise = (async (): Promise<MineruPrepareResult> => {
 			// Re-check disk cache once inside single-flight in case another worker just promoted it.
-			const rechecked = await readValidMineruCache(entryDir, sha256, effectiveTier);
-			if (rechecked) {
-				if (opts.maxPages !== undefined && rechecked.meta.pageCount > opts.maxPages) {
+			if (!force) {
+				const rechecked = await readValidMineruCache(entryDir, sha256, effectiveTier);
+				if (rechecked) {
+					if (opts.maxPages !== undefined && rechecked.meta.pageCount > opts.maxPages) {
+						return {
+							ok: false,
+							reason: "too_long",
+							error: `Too long. Max ${opts.maxPages.toLocaleString("en-US")} pages.`,
+							pageCount: rechecked.meta.pageCount,
+						};
+					}
 					return {
-						ok: false,
-						reason: "too_long",
-						error: `Too long. Max ${opts.maxPages.toLocaleString("en-US")} pages.`,
-						pageCount: rechecked.meta.pageCount,
+						ok: true,
+						hit: true,
+						cacheKey,
+						cacheDir: entryDir,
+						markdownPath: path.join(entryDir, "markdown.md"),
+						pagesJsonPath: path.join(entryDir, "pages.json"),
+						...(rechecked.imagesDir ? { imagesDir: rechecked.imagesDir } : {}),
+						meta: rechecked.meta,
+						pages: rechecked.pages,
+						markdown: rechecked.markdown,
+						notices: [],
 					};
 				}
-				return {
-					ok: true,
-					hit: true,
-					cacheKey,
-					cacheDir: entryDir,
-					markdownPath: path.join(entryDir, "markdown.md"),
-					pagesJsonPath: path.join(entryDir, "pages.json"),
-					...(rechecked.imagesDir ? { imagesDir: rechecked.imagesDir } : {}),
-					meta: rechecked.meta,
-					pages: rechecked.pages,
-					markdown: rechecked.markdown,
-					notices: [],
-				};
 			}
 
+			const priorSources = force ? await readExistingSourcePaths(entryDir, sha256, effectiveTier) : [];
 			await fs.mkdir(cacheRoot, { recursive: true });
 			const stagingDir = path.join(cacheRoot, `.staging-${cacheKey}-${randomUUID()}`);
 			await fs.mkdir(stagingDir, { recursive: true });
@@ -573,6 +735,9 @@ export async function prepareMineruDocument(
 				}
 
 				const now = new Date().toISOString();
+				const sourcePaths = recordSource
+					? Array.from(new Set([...priorSources, sourcePath]))
+					: priorSources;
 				const meta: MineruCacheMeta = {
 					version: 1,
 					sha256,
@@ -580,7 +745,7 @@ export async function prepareMineruDocument(
 					parser: "mineru",
 					backend: bridgeResp.backend,
 					pageCount: bridgeResp.pageCount,
-					sourcePaths: recordSource ? [sourcePath] : [],
+					sourcePaths,
 					imageFiles: bridgeResp.imageFiles,
 					createdAt: now,
 					updatedAt: now,
@@ -606,6 +771,7 @@ export async function prepareMineruDocument(
 				}
 
 				const finalLoaded = (await readValidMineruCache(entryDir, sha256, effectiveTier)) ?? stagedValid;
+				emit("mineru-changed", {});
 				return {
 					ok: true,
 					hit: false,

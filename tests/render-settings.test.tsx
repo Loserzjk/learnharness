@@ -304,6 +304,10 @@ describe("AgentSection (thin SSR)", () => {
 		const onHtml = renderToStaticMarkup(<AgentSection agent={undefined} models={undefined} graph={undefined} onSectionChange={() => true} onModelsChange={() => {}} />);
 		assert.ok(onHtml.includes('data-testid="mineru-settings-group"'));
 		assert.ok(onHtml.includes('data-testid="mineru-tier-trigger"'));
+		assert.ok(onHtml.includes('data-testid="mineru-auto-preparse-row"'));
+		assert.ok(onHtml.includes('data-testid="mineru-preparse-concurrency-row"'));
+		assert.ok(onHtml.includes('data-testid="input-mineru-preparse-concurrency"'));
+		assert.ok(onHtml.includes('data-testid="settings-open-mineru-preparse"'));
 		assert.ok(onHtml.includes("Standard"));
 		const offHtml = renderToStaticMarkup(<AgentSection agent={{ mineru: { enabled: false } }} models={undefined} graph={undefined} onSectionChange={() => true} onModelsChange={() => {}} />);
 		const tierRow = offHtml.split('data-testid="mineru-tier-row"')[0] ?? "";

@@ -38,7 +38,11 @@ await fs.writeFile(path.join(home, ".ssh", "id_ed25519"), "SECRET_KEY");
 
 const { PATHS } = await import("../config.ts");
 const {
+	deleteMineruCacheEntry,
+	inspectMineruPathCache,
+	listMineruCacheEntries,
 	prepareMineruDocument,
+	readMineruCacheEntryMeta,
 	readValidMineruCache,
 	resolveMineruEnvironment,
 } = await import("../src/agent/subagents/mineru.ts");
@@ -224,5 +228,47 @@ describe("MinerU cache lifecycle, deduplication, and restricted source access", 
 			}),
 		);
 		assert.throws(() => resolveSourcePath(path.join(forged, "markdown.md"), restricted), /Access denied/i);
+	});
+
+	it("supports force re-parse, cache inspection, listing, and validated deletion", async () => {
+		const doc = path.join(home, "allowed", "refreshable.pdf");
+		await fs.writeFile(doc, "%PDF-1.4 refreshable");
+		let runs = 0;
+		const exec = fakeExecutor({
+			onRun: () => {
+				runs++;
+			},
+		});
+
+		const initial = await prepareMineruDocument(doc, { enabled: true, tier: "basic" }, { executor: exec });
+		assert.ok(initial.ok);
+		assert.equal(initial.hit, false);
+		assert.equal(runs, 1);
+
+		const inspectedCached = await inspectMineruPathCache(doc, { enabled: true, tier: "basic" });
+		assert.equal(inspectedCached.status, "cached");
+		assert.equal((inspectedCached as { cacheKey: string }).cacheKey, initial.cacheKey);
+
+		const forced = await prepareMineruDocument(doc, { enabled: true, tier: "basic" }, { executor: exec, force: true });
+		assert.ok(forced.ok);
+		assert.equal(forced.hit, false);
+		assert.equal(runs, 2);
+		assert.ok(forced.meta.sourcePaths.includes(doc));
+
+		const meta = await readMineruCacheEntryMeta(initial.cacheKey);
+		assert.ok(meta);
+		assert.equal(meta.sha256, initial.meta.sha256);
+
+		const listed = await listMineruCacheEntries();
+		assert.ok(listed.some((entry) => entry.cacheKey === initial.cacheKey));
+
+		assert.equal(await deleteMineruCacheEntry("../escape"), false);
+		assert.equal(await deleteMineruCacheEntry(initial.cacheKey), true);
+		assert.equal(await deleteMineruCacheEntry(initial.cacheKey), false);
+
+		const inspectedAfter = await inspectMineruPathCache(doc, { enabled: true, tier: "basic" });
+		assert.equal(inspectedAfter.status, "idle");
+		assert.equal((await inspectMineruPathCache(path.join(home, "allowed", "notes.md"), {})).status, "unsupported");
+		assert.equal((await inspectMineruPathCache(path.join(home, "allowed", "missing.pdf"), {})).status, "unavailable");
 	});
 });

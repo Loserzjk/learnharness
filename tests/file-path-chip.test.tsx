@@ -71,6 +71,28 @@ describe("FilePathChip", () => {
 		assert.equal(document.body.firstElementChild!.getAttribute("title"), path);
 		assert.equal(document.querySelector("img, script, [onerror], a"), null);
 	});
+
+	it("renders decorative MinerU pre-parse status icons without altering textContent or adding interactive elements", () => {
+		const path = "/tmp/course notes/slides.pdf";
+		for (const status of ["queued", "running", "cached", "failed"] as const) {
+			const document = documentFor(<FilePathChip path={path} preparseStatus={status} preparseError={status === "failed" ? "boom" : undefined} />);
+			const chip = document.body.firstElementChild!;
+			assert.equal(chip.textContent, "slides.pdf", `${status} keeps label-only textContent`);
+			assert.equal(chip.getAttribute("role"), "img");
+			assert.equal(chip.getAttribute("aria-label"), path);
+			assert.equal(chip.getAttribute("data-preparse-status"), status);
+			assert.equal(document.querySelector("a, button, input, [tabindex]"), null);
+			const svgs = Array.from(chip.querySelectorAll("svg"));
+			assert.equal(svgs.length, 2);
+			assert.ok(svgs.every((svg) => svg.getAttribute("aria-hidden") === "true"));
+			if (status === "failed") {
+				assert.match(chip.getAttribute("title") ?? "", /boom/);
+			}
+		}
+		const idleDoc = documentFor(<FilePathChip path={path} preparseStatus="idle" />);
+		assert.equal(idleDoc.body.firstElementChild!.getAttribute("data-preparse-status"), null);
+		assert.equal(idleDoc.querySelectorAll("svg").length, 1);
+	});
 });
 
 describe("PathText", () => {

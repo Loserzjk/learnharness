@@ -16,9 +16,11 @@ import {
 } from "../src/core/index.ts";
 import { parseAgentSettingsBody } from "../src/server/settings-body.ts";
 import {
+	composeMineruAutoPreparse,
 	composeMineruAutoStart,
 	composeMineruEnabled,
 	composeMineruExecutablePath,
+	composeMineruPreparseConcurrency,
 	composeMineruPythonPath,
 	composeMineruTier,
 } from "../components/settings/agent-section.tsx";
@@ -48,12 +50,23 @@ describe("MinerU settings sanitization, resolution, validation, and compose help
 
 		const overridden = resolveSettings({
 			version: 1,
-			agent: { mineru: { enabled: false, tier: "flash", autoStartServer: false, pythonPath: "/opt/py" } },
+			agent: {
+				mineru: {
+					enabled: false,
+					tier: "flash",
+					autoStartServer: false,
+					autoPreparse: false,
+					preparseConcurrency: 3,
+					pythonPath: "/opt/py",
+				},
+			},
 		});
 		assert.deepEqual(overridden.agent.mineru, {
 			enabled: false,
 			tier: "flash",
 			autoStartServer: false,
+			autoPreparse: false,
+			preparseConcurrency: 3,
 			pythonPath: "/opt/py",
 		});
 	});
@@ -64,10 +77,19 @@ describe("MinerU settings sanitization, resolution, validation, and compose help
 				enabled: "yes",
 				tier: "bogus",
 				autoStartServer: false,
+				autoPreparse: "nope",
+				preparseConcurrency: 9,
 				executablePath: "  /usr/local/bin/mineru  ",
 				pythonPath: "bad\0path",
 			}),
-			{ autoStartServer: false, executablePath: "/usr/local/bin/mineru" },
+			{ autoStartServer: false, preparseConcurrency: 4, executablePath: "/usr/local/bin/mineru" },
+		);
+		assert.deepEqual(
+			sanitizeMineruSettings({
+				autoPreparse: false,
+				preparseConcurrency: 0,
+			}),
+			{ autoPreparse: false },
 		);
 		const sanitizedRecord = sanitizeUserSettings({
 			version: 1,
@@ -82,6 +104,8 @@ describe("MinerU settings sanitization, resolution, validation, and compose help
 				enabled: true,
 				tier: "basic",
 				autoStartServer: false,
+				autoPreparse: false,
+				preparseConcurrency: 2,
 				executablePath: " /bin/mineru ",
 				pythonPath: "   ",
 			},
@@ -91,6 +115,8 @@ describe("MinerU settings sanitization, resolution, validation, and compose help
 			enabled: true,
 			tier: "basic",
 			autoStartServer: false,
+			autoPreparse: false,
+			preparseConcurrency: 2,
 			executablePath: "/bin/mineru",
 		});
 
@@ -98,6 +124,10 @@ describe("MinerU settings sanitization, resolution, validation, and compose help
 		assert.equal(parseAgentSettingsBody({ mineru: { enabled: 1 } }).ok, false);
 		assert.equal(parseAgentSettingsBody({ mineru: { tier: "ultra" } }).ok, false);
 		assert.equal(parseAgentSettingsBody({ mineru: { autoStartServer: "true" } }).ok, false);
+		assert.equal(parseAgentSettingsBody({ mineru: { autoPreparse: "yes" } }).ok, false);
+		assert.equal(parseAgentSettingsBody({ mineru: { preparseConcurrency: 0 } }).ok, false);
+		assert.equal(parseAgentSettingsBody({ mineru: { preparseConcurrency: 5 } }).ok, false);
+		assert.equal(parseAgentSettingsBody({ mineru: { preparseConcurrency: 2.5 } }).ok, false);
 		assert.equal(parseAgentSettingsBody({ mineru: { pythonPath: "foo\0bar" } }).ok, false);
 	});
 
@@ -108,6 +138,18 @@ describe("MinerU settings sanitization, resolution, validation, and compose help
 		assert.deepEqual(agent.mineru, { enabled: false, tier: "flash" });
 		agent = composeMineruAutoStart(agent, true);
 		assert.deepEqual(agent.mineru, { enabled: false, tier: "flash", autoStartServer: true });
+		agent = composeMineruAutoPreparse(agent, false);
+		assert.deepEqual(agent.mineru, { enabled: false, tier: "flash", autoStartServer: true, autoPreparse: false });
+		const badConc = composeMineruPreparseConcurrency(agent, "5");
+		assert.equal(badConc.ok, false);
+		const badDecimal = composeMineruPreparseConcurrency(agent, "2.5");
+		assert.equal(badDecimal.ok, false);
+		const goodConc = composeMineruPreparseConcurrency(agent, "3");
+		assert.ok(goodConc.ok);
+		assert.equal(goodConc.settings.mineru?.preparseConcurrency, 3);
+		const clearedConc = composeMineruPreparseConcurrency(goodConc.settings, " ");
+		assert.ok(clearedConc.ok);
+		assert.equal(clearedConc.settings.mineru?.preparseConcurrency, undefined);
 		agent = composeMineruExecutablePath(agent, " D:\\MinerU_CLI\\bin\\mineru.exe ");
 		assert.equal(agent.mineru?.executablePath, "D:\\MinerU_CLI\\bin\\mineru.exe");
 		agent = composeMineruExecutablePath(agent, "   ");
