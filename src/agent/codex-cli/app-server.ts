@@ -281,8 +281,13 @@ class JsonRpcAppServer implements CodexAppServer {
 		if ((typeof id !== "string" && typeof id !== "number") || !this.requestHandler || method !== "item/tool/call") { this.respondUnsupported(id); return; }
 		const handler = this.requestHandler;
 		void Promise.resolve().then(() => handler(method, params)).then((result) => {
-			if (!this.closed) this.child.stdin.write(JSON.stringify({ id, result }) + "\n");
-		}, () => { if (!this.closed) this.respondUnsupported(id); }).catch(() => {});
+			if (!this.closed) this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+		}, () => { if (!this.closed) this.respondError(id, -32602, "Invalid dynamic tool request"); }).catch(() => {});
+	}
+
+	private respondError(id: unknown, code: number, message: string): void {
+		if (typeof id !== "string" && typeof id !== "number") return;
+		try { this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }) + "\n"); } catch {}
 	}
 
 	private respondUnsupported(id: unknown): void {
