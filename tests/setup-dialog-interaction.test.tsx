@@ -41,6 +41,11 @@ const model: ModelCatalogEntry = {
 	contextWindow: 8192,
 	maxTokens: 1024,
 };
+const codexVisionModel: ModelCatalogEntry = {
+	id: "codex-vision", name: "Codex Vision", provider: "codex-cli", reasoning: true,
+	input: ["text", "image"], supportedLevels: ["off", "low", "high"], defaultThinkingLevel: "high",
+	cost: null, contextWindow: null, maxTokens: null,
+};
 let root: Root | null = null;
 let host: HTMLDivElement | null = null;
 let closed = 0;
@@ -57,7 +62,7 @@ async function mount({ keyed = false, catalogFails = false } = {}) {
 		if (catalogFails) throw new Error("fixture catalog failure");
 		return Response.json({
 			providers: [{ ...provider, keyPresent: keyed }],
-			models: keyed ? [model] : [],
+			models: keyed ? [model, codexVisionModel] : [],
 			slots: { strong: null, cheap: null, vision: null },
 		});
 	};
@@ -182,7 +187,15 @@ describe("setup polish interactions", () => {
 		// image input; only custom models stay selectable when capability is unknown).
 		const menu = element('[data-testid="setup-menu-vision"]');
 		assert.ok(!menu.textContent?.includes("fixture-text"));
-		assert.ok(menu.textContent?.includes("No models match."));
+		assert.ok(menu.textContent?.includes("Codex Vision"));
+		assert.ok(document.querySelector('[data-testid="model-option-codex-vision"]'));
+	});
+
+	it("a Codex image model enters Vision with its reported default effort", async () => {
+		await mount({ keyed: true });
+		await click(element('[data-testid="setup-trigger-vision"]'));
+		await click(element('[data-testid="model-option-codex-vision"]'));
+		assert.ok(element('[data-testid="setup-thinking-vision"]').textContent?.includes("high"));
 	});
 
 	it("catalog failure uses the approved two-sentence error", async () => {

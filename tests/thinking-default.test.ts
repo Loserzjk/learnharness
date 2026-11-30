@@ -57,3 +57,14 @@ describe("populateLevel — an explicit pick always rides; absence populates", (
 		assert.equal(populateLevel("off", tl(["off"])), "off");
 	});
 });
+
+describe("reported model defaults", () => {
+	it("uses an explicitly reported default when the model supports it", () => {
+		assert.equal(defaultOrderLevel(tl(["low", "high"]), "high"), "high");
+		assert.equal(populateLevel(undefined, tl(["low", "high"]), "high"), "high");
+	});
+
+	it("falls back to the standard order when the reported default is unavailable", () => {
+		assert.equal(defaultOrderLevel(tl(["low", "high"]), "medium"), "low");
+	});
+});

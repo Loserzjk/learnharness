@@ -149,6 +149,8 @@ export interface ResolvedModelSpec {
  *  order walk lands there naturally. */
 function defaultThinkingLevel(model: Model<Api>): ThinkingLevel {
 	const supported = getSupportedThinkingLevels(model);
+	const reported = (model as Model<Api> & { defaultThinkingLevel?: ThinkingLevel }).defaultThinkingLevel;
+	if (reported && supported.includes(reported)) return reported;
 	for (const level of DEFAULT_THINKING_ORDER) {
 		if (supported.includes(level)) return level;
 	}

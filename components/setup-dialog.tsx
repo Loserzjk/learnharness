@@ -113,7 +113,7 @@ export function prefillLevelFromPin(
 	entry: ModelCatalogEntry,
 	pin: { thinkingLevel?: ThinkingLevel } | null | undefined,
 ): ThinkingLevel {
-	return populateLevel(pin?.thinkingLevel, entry.supportedLevels);
+	return populateLevel(pin?.thinkingLevel, entry.supportedLevels, entry.defaultThinkingLevel);
 }
 
 /** Stage 1's pure body — exported for SSR pins (the delete/settings
@@ -541,7 +541,7 @@ function OpenSetupDialog({ onClose, onDone }: SetupDialogProps) {
 															// explicit one rides (Save clamps server-side).
 															setLevels((prev) => ({
 																...prev,
-																[slot]: populateLevel(prev[slot], m.supportedLevels),
+																[slot]: populateLevel(prev[slot], m.supportedLevels, m.defaultThinkingLevel),
 															}));
 															setOpenMenu(null);
 														}}

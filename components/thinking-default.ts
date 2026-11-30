@@ -33,7 +33,8 @@ export const THINKING_LABEL: Record<string, string> = {
 /** The level a fresh pick of `supported` populates with. Empty support
  *  (shouldn't happen — the catalog always reports at least ["off"])
  *  resolves "off", matching the server's fallback. */
-export function defaultOrderLevel(supported: readonly ThinkingLevel[]): ThinkingLevel {
+export function defaultOrderLevel(supported: readonly ThinkingLevel[], reportedDefault?: ThinkingLevel): ThinkingLevel {
+	if (reportedDefault && supported.includes(reportedDefault)) return reportedDefault;
 	for (const level of DEFAULT_THINKING_ORDER) {
 		if (supported.includes(level)) return level;
 	}
@@ -50,6 +51,7 @@ export function defaultOrderLevel(supported: readonly ThinkingLevel[]): Thinking
 export function populateLevel(
 	explicit: ThinkingLevel | undefined,
 	supported: readonly ThinkingLevel[],
+	reportedDefault?: ThinkingLevel,
 ): ThinkingLevel {
-	return explicit ?? defaultOrderLevel(supported);
+	return explicit ?? defaultOrderLevel(supported, reportedDefault);
 }

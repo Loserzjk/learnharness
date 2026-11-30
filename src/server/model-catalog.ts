@@ -186,13 +186,16 @@ function keyedProviderIds(): Set<string> {
 /** Project one catalog model to the client DTO. */
 export function toModelDto(model: Model<Api>): ModelDto {
 	const isExternalCli = model.provider === CLAUDE_CODE_PROVIDER || model.provider === ANTIGRAVITY_CLI_PROVIDER || model.provider === CODEX_CLI_PROVIDER;
+	const supportedLevels = getSupportedThinkingLevels(model);
+	const defaultThinkingLevel = (model as Model<Api> & { defaultThinkingLevel?: ThinkingLevel }).defaultThinkingLevel;
 	return {
 		id: model.id,
 		name: model.name,
 		provider: model.provider,
 		reasoning: model.reasoning,
 		input: [...model.input],
-		supportedLevels: getSupportedThinkingLevels(model),
+		supportedLevels,
+		...(defaultThinkingLevel && supportedLevels.includes(defaultThinkingLevel) ? { defaultThinkingLevel } : {}),
 		cost: isExternalCli || model.provider === CUSTOM_PROVIDER.id ? null : {
 			input: model.cost.input,
 			output: model.cost.output,
@@ -265,7 +268,8 @@ export function validateChatSettings(settings: ChatSettings): SettingsValidation
 		if (!providers.includes(provider)) {
 			return { ok: false, error: `Unknown provider "${provider}" — configured: ${providers.join(", ")}` };
 		}
-		if (!connectionModel(provider, id)) {
+		const model = connectionModel(provider, id);
+		if (!model) {
 			return { ok: false, error: `No model "${id}" in the ${provider} catalog` };
 		}
 	}
@@ -302,8 +306,12 @@ function validateSlotSpec(name: ModelSlotName, slot: { model?: { provider: strin
 		if (!providers.includes(provider)) {
 			return { ok: false, error: `Unknown provider "${provider}" — configured: ${providers.join(", ")}` };
 		}
-		if (!connectionModel(provider, id)) {
+		const model = connectionModel(provider, id);
+		if (!model) {
 			return { ok: false, error: `No model "${id}" in the ${provider} catalog` };
+		}
+		if (name === "vision" && provider !== CUSTOM_PROVIDER.id && !model.input.includes("image")) {
+			return { ok: false, error: `Model "${id}" does not report image input required by the vision slot` };
 		}
 	}
 	// BYOK interlude (owner, 2026-09-22): the supported-level verdict is
