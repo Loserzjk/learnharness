@@ -687,11 +687,12 @@ function normalizeLegacyResult(job: JobRecord): JobRecord {
 }
 
 /** Restore known obligations only; old terminal records are never replayed. */
-function restorePendingDeliveries(chatId: string): void {
+function restorePendingDeliveries(chatId: string, snapshot = stores.jobStore.listJobs(chatId)): void {
 	const record = stores.chatStore.getChat(chatId);
 	if (!record) return;
 	noteSteersDurable(chatId, record.messages);
-	for (const stored of stores.jobStore.listJobs(chatId)) {
+	for (let index = 0; index < snapshot.length; index++) {
+		const stored = snapshot[index]!;
 		const live = isJobLive(stored.id);
 		// Plugin result preparation persists an honest generic fallback before
 		// awaiting the author formatter. Do not deliver that fallback early
@@ -699,6 +700,7 @@ function restorePendingDeliveries(chatId: string): void {
 		// registration and can restore it without replaying author code.
 		if (stored.kind === "plugin" && live && !(state().queues.get(chatId) ?? []).some((entry) => jobIdOf(entry.steer) === stored.id)) continue;
 		const job = live ? stored : normalizeLegacyResult(stored);
+		snapshot[index] = job;
 		if (job.delivery?.status !== "pending") continue;
 		const steer = job.delivery.kind === "abort" ? buildAbortSteer(job)
 			: job.delivery.kind === "failure" ? buildJobFailureSteer(job, job.error ?? "Background job recovery or delivery failed")
@@ -761,14 +763,29 @@ export function recoverStaleJobs(): void {
 	if (now - s.lastSweepAt < SWEEP_THROTTLE_MS) return;
 	s.lastSweepAt = now;
 	try {
-		for (const chat of stores.chatStore.listChats()) {
-			for (const job of stores.jobStore.listJobs(chat.id)) {
+		const chats = stores.chatStore.listChats();
+		const jobsByChat = new Map<string, JobRecord[]>();
+		const chatIds = new Set(chats.map((chat) => chat.id));
+		for (const job of stores.jobStore.listAllJobs()) {
+			if (!chatIds.has(job.chatId)) continue;
+			const jobs = jobsByChat.get(job.chatId) ?? [];
+			jobs.push(job);
+			jobsByChat.set(job.chatId, jobs);
+		}
+		for (const chat of chats) {
+			const jobs = jobsByChat.get(chat.id) ?? [];
+			// Match listJobs(chat.id)'s newest-first order without another
+			// whole-directory read for each chat.
+			jobs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+			for (let index = 0; index < jobs.length; index++) {
+				let job = jobs[index]!;
 				if (isJobLive(job.id)) continue; // never re-run beside live computation
-				if (!stores.chatStore.getChat(job.chatId)) continue;
 				if (isTurnRunning(job.chatId)) continue;
 				const recovered = normalizeLegacyResult(job);
+				jobs[index] = recovered;
+				job = recovered;
 				if (recovered.delivery?.status === "pending") {
-					restorePendingDeliveries(job.chatId);
+					restorePendingDeliveries(job.chatId, jobs);
 					void pump(job.chatId);
 				} else if (job.status === "running" && !job.result) {
 					if (job.kind === "plugin") {
@@ -797,4 +814,10 @@ export function recoverStaleJobs(): void {
 export function listJobs(chatId: string): JobRecord[] {
 	if (process.env.NODE_ENV !== "test") recoverStaleJobs();
 	return stores.jobStore.listJobs(chatId);
+}
+
+/** The whole-store job view: one lazy recovery sweep, then one snapshot. */
+export function listAllJobs(): JobRecord[] {
+	if (process.env.NODE_ENV !== "test") recoverStaleJobs();
+	return stores.jobStore.listAllJobs();
 }

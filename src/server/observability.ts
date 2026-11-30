@@ -24,7 +24,7 @@ import { activePreparseActivities, type ActivePreparseActivity } from "../agent/
 import { chatStore } from "../store/chats.ts";
 import { graphRevision } from "./graph.ts";
 import { catalogContextLimits } from "./model-catalog.ts";
-import { listJobs } from "./jobs.ts";
+import { listAllJobs } from "./jobs.ts";
 import { jobCost } from "./pricing.ts";
 import { pluginWorkerActivities, type PluginWorkerActivity } from "./plugin-worker-activity.ts";
 import type { JobRecord } from "../core/contracts.ts";
@@ -83,18 +83,19 @@ export function activityFeed(): {
 	graphRevision: number;
 } {
 	const chats = chatStore.listChats();
+	const chatTitles = new Map(chats.map((chat) => [chat.id, chat.title ?? chat.id]));
+	const chatOrder = new Map(chats.map((chat, index) => [chat.id, index]));
 	const limits = catalogContextLimits();
 	const jobs: ActivityJob[] = [];
-	for (const chat of chats) {
-		for (const job of listJobs(chat.id)) {
-			if (job.status === "running") {
-				jobs.push({
-					...job,
-					costUsd: jobCost(job),
-					title: chat.title ?? chat.id,
-					contextLimit: job.usage ? (limits.get(job.usage.model) ?? null) : null,
-				});
-			}
+	for (const job of listAllJobs()) {
+		const title = chatTitles.get(job.chatId);
+		if (job.status === "running" && title !== undefined) {
+			jobs.push({
+				...job,
+				costUsd: jobCost(job),
+				title,
+				contextLimit: job.usage ? (limits.get(job.usage.model) ?? null) : null,
+			});
 		}
 	}
 	const extractions: ActivityExtraction[] = extractionStatuses().map((run) => ({
@@ -121,7 +122,9 @@ export function activityFeed(): {
 			contextLimit: task.usage ? (limits.get(task.usage.model) ?? null) : null }))
 		.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 	// oldest-first on last activity: the stable blob order (ISO strings sort chronologically)
-	jobs.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+	jobs.sort((a, b) =>
+		a.updatedAt.localeCompare(b.updatedAt) || (chatOrder.get(a.chatId)! - chatOrder.get(b.chatId)!),
+	);
 	return {
 		jobs,
 		pluginWorkers,
