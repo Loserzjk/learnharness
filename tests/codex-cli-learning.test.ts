@@ -85,6 +85,39 @@ test("cancelling a learning request closes its Codex process", async () => {
  const collected = []; for await (const event of events) collected.push(event);
  assert.equal(collected.find(e => e.type === "error")?.reason, "aborted");
  assert.equal(app.closed, true);
+ assert.deepEqual(app.requests.filter((request) => request.method === "turn/interrupt").map((request) => request.params), [{ threadId: "t1", turnId: "turn1" }]);
+});
+
+test("cancelling while a learner question is pending interrupts the active turn and rejects late results", async () => {
+ const app = new FakeServer(); const controller = new AbortController();
+ const stream = createCodexCliStreamFunction(async () => app as unknown as CodexAppServer);
+ const events = stream(model, normalizeContext({ systemPrompt: "", messages: [user], tools }), { sessionId: "cancel-question", signal: controller.signal });
+ await waitFor(() => app.requests.some((request) => request.method === "turn/start"));
+ const pending = app.requestHandler!("item/tool/call", { threadId: "t1", turnId: "turn1", callId: "cancel-q", tool: "quiz", arguments: { q: "?" } });
+ pending.catch(() => undefined);
+ controller.abort();
+ const collected = []; for await (const event of events) collected.push(event);
+ await new Promise((resolve) => setTimeout(resolve, 5));
+ assert.deepEqual(app.requests.filter((request) => request.method === "turn/interrupt").map((request) => request.params), [{ threadId: "t1", turnId: "turn1" }]);
+ assert.equal(app.closed, true);
+ await assert.rejects(pending, /closed/);
+ await assert.rejects(app.requestHandler!("item/tool/call", { threadId: "t1", turnId: "turn1", callId: "late", tool: "quiz", arguments: {} }), /Unexpected/);
+ assert.equal(collected.find((event) => event.type === "done")?.reason, "toolUse");
+});
+
+test("a request after cancellation starts with a fresh app-server thread", async () => {
+ const firstApp = new FakeServer(); const secondApp = new FakeServer(); const controller = new AbortController();
+ const apps = [firstApp, secondApp]; let next = 0;
+ const stream = createCodexCliStreamFunction(async () => apps[next++] as unknown as CodexAppServer);
+ const first = stream(model, normalizeContext({ systemPrompt: "", messages: [user], tools }), { sessionId: "fresh", signal: controller.signal });
+ await waitFor(() => firstApp.requests.some((request) => request.method === "turn/start")); controller.abort();
+ for await (const _event of first) { /* drain */ }
+ const second = stream(model, normalizeContext({ systemPrompt: "", messages: [user], tools }), { sessionId: "fresh" });
+ await waitFor(() => secondApp.requests.some((request) => request.method === "turn/start"));
+ assert.equal(firstApp.requests.filter((request) => request.method === "thread/start").length, 1);
+ assert.equal(secondApp.requests.filter((request) => request.method === "thread/start").length, 1);
+ secondApp.emit("turn/completed", { threadId: "t1", turn: { id: "turn1", status: "completed", error: null } });
+ for await (const _event of second) { /* drain */ }
 });
 
 test("an undeclared teaching tool is rejected and never admitted", async () => {
