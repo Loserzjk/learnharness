@@ -134,7 +134,8 @@ test("compatible App Server proves the required protocol methods and capabilitie
 			],
 			ephemeralThread: true,
 			dynamicTools: true,
-			toolIsolation: true,
+			toolIsolation: false,
+			isolationEvidence: "configuration-only",
 			cancellation: true,
 		});
 		assert.deepEqual(child.requests.filter((request) => ["initialize", "thread/start", "model/list", "mcpServerStatus/list", "turn/interrupt"].includes(request.method)).map((request) => request.method), ["initialize", "model/list", "model/list", "thread/start", "mcpServerStatus/list", "turn/interrupt"]);

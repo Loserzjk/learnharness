@@ -32,6 +32,9 @@ export async function inspectCodexRuntime(deps: CodexRuntimeDeps = defaultRuntim
 	try {
 		app = await deps.openAppServer(binary);
 		const compatibility = await app.probeCompatibility();
+		if (!compatibility.toolIsolation || compatibility.isolationEvidence !== "effective-tool-surface") {
+			return { status: { ...install, state: "protocol-incompatible", message: "Codex App Server tool isolation could not be verified." }, models: [] };
+		}
 		if (!await app.isSignedIn()) return { status: { ...install, state: "not-signed-in" }, models: [] };
 		return {
 			status: { ...install, state: "available", protocolVersion: compatibility.serverUserAgent },

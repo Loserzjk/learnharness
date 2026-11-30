@@ -16,7 +16,8 @@ export type CodexCompatibility = {
 	models: CodexAppModel[];
 	ephemeralThread: true;
 	dynamicTools: true;
-	toolIsolation: true;
+	toolIsolation: boolean;
+	isolationEvidence: "configuration-only" | "effective-tool-surface";
 	cancellation: true;
 };
 export interface CodexAppServer {
@@ -113,7 +114,11 @@ class JsonRpcAppServer implements CodexAppServer {
 			models,
 			ephemeralThread: true,
 			dynamicTools: true,
-			toolIsolation: true,
+			// Codex 0.172.0 exposes no effective-tool-surface RPC. The
+			// request/response checks above prove the requested configuration,
+			// but not that the server applied it, so callers must fail closed.
+			toolIsolation: false,
+			isolationEvidence: "configuration-only",
 			cancellation: true,
 		};
 	}
