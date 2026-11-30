@@ -137,7 +137,10 @@ class Run {
  private async onRequest(method: string, raw: unknown): Promise<unknown> {
   if (method !== "item/tool/call" || !raw || typeof raw !== "object" || this.closed) throw new Error("Unexpected Codex tool request");
   const p = raw as Record<string, any>;
-  if (p.threadId !== this.threadId || (!this.currentTurnId || p.turnId !== this.currentTurnId) || p.namespace != null || !p.callId || typeof p.callId !== "string" || !this.tools.has(p.tool) || !p.arguments || typeof p.arguments !== "object" || Array.isArray(p.arguments) || this.resolveTool) { this.turn.fail("Codex CLI sent an unexpected tool request."); this.kill(); throw new Error("Unexpected Codex tool request"); }
+  if (p.threadId !== this.threadId || !this.currentTurnId || p.turnId !== this.currentTurnId || p.namespace != null || typeof p.callId !== "string" || !p.callId) throw new Error("Unexpected Codex tool request identity");
+  if (!this.tools.has(p.tool)) { this.turn.fail("Codex CLI sent an unexpected tool request."); this.kill(); throw new Error("Unexpected Codex tool request"); }
+  if (!p.arguments || typeof p.arguments !== "object" || Array.isArray(p.arguments)) throw new Error("Codex CLI sent invalid tool arguments");
+  if (this.resolveTool) throw new Error("Codex CLI sent a duplicate tool request");
   const wait = new Promise((resolve, reject) => { this.resolveTool = resolve; this.rejectTool = reject; });
   this.toolCallIds = [p.callId]; this.turn.tool(p.callId, p.tool, p.arguments);
   this.conversation.push(...structuredClone(conversationForReuse([this.turn.message])));

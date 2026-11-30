@@ -57,6 +57,26 @@ test("learning session streams text, returns a teaching tool result, and continu
   assert.equal(app.closed, true);
 });
 
+test("a learner question tool pauses and resumes the same ephemeral Codex turn", async () => {
+  const app = new FakeServer();
+  const questionTool = [{ name: "ask_user_question", description: "Ask the learner", parameters: Type.Object({ question: Type.String() }) }];
+  const stream = createCodexCliStreamFunction(async () => app as unknown as CodexAppServer);
+  const first = stream(model, normalizeContext({ systemPrompt: "", messages: [user], tools: questionTool }), { sessionId: "question" });
+  await waitFor(() => app.requests.some((r) => r.method === "turn/start"));
+  const firstCall = app.requestHandler!("item/tool/call", { threadId: "t1", turnId: "turn1", callId: "question-1", tool: "ask_user_question", arguments: { question: "Which direction?" } });
+  const firstEvents = []; for await (const event of first) firstEvents.push(event);
+  assert.equal(firstEvents.find((event) => event.type === "done")?.reason, "toolUse");
+  const firstThreadStarts = app.requests.filter((request) => request.method === "thread/start").length;
+  const questionResult = { role: "toolResult" as const, toolCallId: "question-1", toolName: "ask_user_question", content: [{ type: "text" as const, text: "Forward" }], isError: false, timestamp: 2 };
+  const second = stream(model, normalizeContext({ systemPrompt: "", messages: [user, firstEvents.find((event) => event.type === "done")!.message, questionResult], tools: questionTool }), { sessionId: "question" });
+  assert.deepEqual(await firstCall, { contentItems: [{ type: "inputText", text: "Forward" }], success: true });
+  assert.equal(app.requests.filter((request) => request.method === "thread/start").length, firstThreadStarts);
+  app.emit("item/agentMessage/delta", { threadId: "t1", turnId: "turn1", delta: "Continuing" });
+  app.emit("turn/completed", { threadId: "t1", turn: { id: "turn1", status: "completed", error: null } });
+  const secondEvents = []; for await (const event of second) secondEvents.push(event);
+  assert.equal(secondEvents.find((event) => event.type === "done")?.message.content.find((content) => content.type === "text")?.text, "Continuing");
+});
+
 test("cancelling a learning request closes its Codex process", async () => {
  const app = new FakeServer(); const controller = new AbortController();
  const stream = createCodexCliStreamFunction(async () => app as unknown as CodexAppServer);
@@ -76,6 +96,20 @@ test("an undeclared teaching tool is rejected and never admitted", async () => {
  assert.equal(collected.some(e => e.type === "toolcall_end"), false);
  assert.equal(collected.find(e => e.type === "error")?.reason, "error");
  assert.equal(app.closed, true);
+});
+
+test("late or duplicate tool identities are rejected without corrupting the active turn", async () => {
+ const app = new FakeServer(); const stream = createCodexCliStreamFunction(async () => app as unknown as CodexAppServer);
+ const events = stream(model, normalizeContext({ systemPrompt: "", messages: [user], tools }), { sessionId: "identity" });
+ await waitFor(() => app.requests.some((r) => r.method === "turn/start"));
+ await assert.rejects(app.requestHandler!("item/tool/call", { threadId: "other-thread", turnId: "turn1", callId: "late", tool: "quiz", arguments: {} }), /identity/);
+ assert.equal(app.closed, false);
+ const pending = app.requestHandler!("item/tool/call", { threadId: "t1", turnId: "turn1", callId: "c1", tool: "quiz", arguments: { q: "now" } });
+ pending.catch(() => undefined);
+ await assert.rejects(app.requestHandler!("item/tool/call", { threadId: "t1", turnId: "turn1", callId: "c1", tool: "quiz", arguments: { q: "duplicate" } }), /duplicate/);
+ const firstEvents = []; for await (const event of events) firstEvents.push(event);
+ assert.equal(firstEvents.find((event) => event.type === "done")?.reason, "toolUse");
+ await app.close();
 });
 
 test("an unexpected Codex process exit ends the learning request", async () => {
