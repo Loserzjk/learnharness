@@ -10,7 +10,7 @@ class AppServerRequestError extends Error {
 	constructor(message: string, readonly code: number | undefined) { super(message); }
 }
 export type SpawnAppServer = (binary: string, args: string[], options: SpawnOptions) => Child;
-export type CodexAppModel = { id: string; name: string; reasoningEfforts: string[]; supportsImages: boolean };
+export type CodexAppModel = { id: string; name: string; reasoningEfforts: string[]; defaultReasoningEffort: string | null; inputModalities: ("text" | "image")[] };
 export type CodexCompatibility = {
 	serverUserAgent: string;
 	models: CodexAppModel[];
@@ -192,11 +192,13 @@ class JsonRpcAppServer implements CodexAppServer {
 							return typeof effort === "string" && MODEL_EFFORTS.has(effort) ? [effort] : [];
 						})
 					: [];
+				const uniqueEfforts = [...new Set(efforts)];
 				models.push({
 					id: row.id,
 					name: typeof row.displayName === "string" && row.displayName ? row.displayName : row.id,
-					reasoningEfforts: [...new Set(efforts)],
-					supportsImages: Array.isArray(row.inputModalities) && row.inputModalities.includes("image"),
+					reasoningEfforts: uniqueEfforts,
+					defaultReasoningEffort: uniqueEfforts.includes(row.defaultReasoningEffort) ? row.defaultReasoningEffort : null,
+					inputModalities: row.inputModalities.filter((value): value is "text" | "image" => value === "text" || value === "image"),
 				});
 			}
 				if (result.nextCursor === null) return models;

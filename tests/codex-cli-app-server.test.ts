@@ -87,10 +87,10 @@ class ControlledAppServerProcess extends EventEmitter {
 			const params = message.params as { cursor?: string };
 			if (params.cursor === "page-2") {
 				this.modelPage++;
-				result = { data: [model("gpt-test-2", "Reasoning Two")], nextCursor: null };
+				result = { data: [model("gpt-test-sparse", "Sparse Metadata", { efforts: [], defaultEffort: "high", modalities: [] })], nextCursor: null };
 			} else {
 				this.modelPage++;
-				result = { data: [model("gpt-test-1", "Reasoning One"), { ...model("hidden-model", "Hidden"), hidden: true }], nextCursor: "page-2" };
+				result = { data: [model("gpt-test-1", "Reasoning One"), model("gpt-test-image", "Reasoning Image", { efforts: ["high"], defaultEffort: "high", modalities: ["text", "image"] }), { ...model("hidden-model", "Hidden"), hidden: true }], nextCursor: "page-2" };
 			}
 		}
 		if (message.method === "account/read") result = { account: null, userId: null, requiresOpenaiAuth: true, workspaceRouting: null };
@@ -98,11 +98,12 @@ class ControlledAppServerProcess extends EventEmitter {
 	}
 }
 
-function model(id: string, displayName: string) {
+function model(id: string, displayName: string, options: { efforts?: string[]; defaultEffort?: string; modalities?: string[] } = {}) {
+	const efforts = options.efforts ?? ["medium"];
 	return {
 			id, model: id, displayName, description: "", upgrade: null, upgradeInfo: null, availabilityNux: null,
-		modelSpecialty: null, hidden: false, supportedReasoningEfforts: [{ reasoningEffort: "medium", description: null }],
-		defaultReasoningEffort: "medium", inputModalities: ["text"], supportsPersonality: false,
+		modelSpecialty: null, hidden: false, supportedReasoningEfforts: efforts.map((reasoningEffort) => ({ reasoningEffort, description: null })),
+		defaultReasoningEffort: options.defaultEffort ?? efforts[0] ?? "medium", inputModalities: options.modalities ?? ["text"], supportsPersonality: false,
 		multiAgentVersion: null, additionalSpeedTiers: [], serviceTiers: [], defaultServiceTier: null,
 		availableAccessPrograms: null, isDefault: false,
 	};
@@ -127,8 +128,9 @@ test("compatible App Server proves the required protocol methods and capabilitie
 		assert.deepEqual(await app.probeCompatibility(), {
 			serverUserAgent: "codex-app-server/0.172.0",
 			models: [
-				{ id: "gpt-test-1", name: "Reasoning One", reasoningEfforts: ["medium"], supportsImages: false },
-				{ id: "gpt-test-2", name: "Reasoning Two", reasoningEfforts: ["medium"], supportsImages: false },
+				{ id: "gpt-test-1", name: "Reasoning One", reasoningEfforts: ["medium"], defaultReasoningEffort: "medium", inputModalities: ["text"] },
+				{ id: "gpt-test-image", name: "Reasoning Image", reasoningEfforts: ["high"], defaultReasoningEffort: "high", inputModalities: ["text", "image"] },
+				{ id: "gpt-test-sparse", name: "Sparse Metadata", reasoningEfforts: [], defaultReasoningEffort: null, inputModalities: [] },
 			],
 			ephemeralThread: true,
 			dynamicTools: true,
@@ -195,10 +197,19 @@ test("App Server startup uses stdio and disables native tools and configured MCP
 test("model discovery follows all App Server pages and omits hidden models", async () => {
 	const { app, child } = await fixture();
 	try {
-		assert.deepEqual(await app.listModels(), [
-			{ id: "gpt-test-1", name: "Reasoning One", reasoningEfforts: ["medium"], supportsImages: false },
-			{ id: "gpt-test-2", name: "Reasoning Two", reasoningEfforts: ["medium"], supportsImages: false },
+		const models = await app.listModels();
+		assert.deepEqual(models, [
+			{ id: "gpt-test-1", name: "Reasoning One", reasoningEfforts: ["medium"], defaultReasoningEffort: "medium", inputModalities: ["text"] },
+			{ id: "gpt-test-image", name: "Reasoning Image", reasoningEfforts: ["high"], defaultReasoningEffort: "high", inputModalities: ["text", "image"] },
+			{ id: "gpt-test-sparse", name: "Sparse Metadata", reasoningEfforts: [], defaultReasoningEffort: null, inputModalities: [] },
 		]);
+		assert.equal(models[0]?.defaultReasoningEffort, "medium");
+		assert.deepEqual(models[0]?.inputModalities, ["text"]);
+		assert.equal(models[1]?.defaultReasoningEffort, "high");
+		assert.deepEqual(models[1]?.inputModalities, ["text", "image"]);
+		assert.deepEqual(models[2]?.reasoningEfforts, []);
+		assert.equal(models[2]?.defaultReasoningEffort, null);
+		assert.deepEqual(models[2]?.inputModalities, []);
 		assert.deepEqual(child.requests.filter((request) => request.method === "model/list").map((request) => request.params), [
 			{ includeHidden: false }, { includeHidden: false, cursor: "page-2" },
 		]);

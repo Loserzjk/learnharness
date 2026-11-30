@@ -112,7 +112,7 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 	// stored level shows the RESOLVED level — the ordering's first supported
 	// — because that is exactly what the engine build would run. Display-
 	// only: the record stays unset until a fresh pick populates it.
-	const effectiveLevel = storedLevel ?? (entry ? defaultOrderLevel(levels) : undefined);
+	const effectiveLevel = storedLevel ?? (entry ? defaultOrderLevel(levels, entry?.defaultThinkingLevel) : undefined);
 
 	// The intuitive dropdown contract (owner, stats-control round 1): any
 	// click outside the open menu — or an Esc keypress — closes it. The
@@ -257,7 +257,7 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 		// never re-enter through this door. (The DERIVED display level never
 		// rides — it belongs to the OLD model; the fresh pick's level comes
 		// from the fresh model's own ladder.)
-		const nextLevel = populateLevel(storedLevel, m.supportedLevels);
+		const nextLevel = populateLevel(storedLevel, m.supportedLevels, m.defaultThinkingLevel);
 		apply(m.provider, m.id, nextLevel);
 	};
 
