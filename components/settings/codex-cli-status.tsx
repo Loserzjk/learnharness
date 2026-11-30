@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { type CodexInstallationStatus, type UserSettings } from "@/src/core";
-import { notifySettingsSaved, useSettingsSaved } from "@/components/settings-signal";
+import { notifyModelCatalogChanged, notifySettingsSaved, useSettingsSaved } from "@/components/settings-signal";
 import { Button } from "@/components/ui/button";
 import { Toggle } from "./controls";
 
@@ -34,6 +34,7 @@ export function CodexCliInstallationStatus() {
 		const controller = new AbortController();
 		settingsRead.current = controller;
 		setLoaded(false);
+		setError(null);
 		try {
 			const response = await fetch("/api/settings", { cache: "no-store", signal: controller.signal });
 			if (!response.ok) throw new Error("settings unavailable");
@@ -98,7 +99,10 @@ export function CodexCliInstallationStatus() {
 				|| (value.version !== null && (typeof value.version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(value.version)))) {
 				throw new Error("invalid status");
 			}
-			if (!controller.signal.aborted) setStatus(value);
+			if (!controller.signal.aborted) {
+				setStatus(value);
+				notifyModelCatalogChanged();
+			}
 		} catch {
 			if (!controller.signal.aborted) setStatus(null);
 		} finally {
@@ -116,7 +120,10 @@ export function CodexCliInstallationStatus() {
 			<span className="font-prose text-(length:--lh-prose-size) text-foreground">Codex CLI</span>
 			<Toggle label="Codex CLI" checked={enabled} disabled={!loaded || saving} onChange={(next) => void save(next)} />
 		</div>
-		{error && <p role="alert" className="text-xs text-error">{error}</p>}
+		{error && <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-error">
+			<span>{error}</span>
+			{!loaded && <Button type="button" size="xs" variant="outline" onClick={() => void read()}>Retry</Button>}
+		</div>}
 		{enabled && <>
 			<div className="flex flex-wrap items-center gap-3">
 				<span role="status" className="text-xs text-muted-foreground">{busy ? "Checking…" : codexCliStatusLabel(status)}</span>

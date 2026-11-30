@@ -8,7 +8,7 @@ const dataDir = mkdtempSync(join(tmpdir(), "lh-codex-model-catalog-"));
 process.env.LH_DATA_DIR = dataDir;
 const { readSettings, writeSettings } = await import("../src/store/settings.ts");
 const { SETTINGS_FILE } = await import("../config.ts");
-const { modelCatalog, validateModelsSettings } = await import("../src/server/model-catalog.ts");
+const { modelCatalog, validateModelsSettings, refreshModelCatalogConnections } = await import("../src/server/model-catalog.ts");
 const { piEngineForSpec } = await import("../src/agent/models.ts");
 const { setCodexModels } = await import("../src/agent/codex-cli/provider.ts");
 const { refreshCodexModels } = await import("../src/server/codex-cli.ts");
@@ -86,4 +86,13 @@ test("an unavailable Codex refresh clears previously discovered models", async (
   }));
   assert.equal(modelCatalog().models.some((entry) => entry.provider === CODEX_CLI_PROVIDER), false);
   assert.equal(modelCatalog().providers.find((provider) => provider.id === CODEX_CLI_PROVIDER)?.keyPresent, false);
+});
+
+test("the ordinary picker refresh stays independent of Codex runtime compatibility checks", async () => {
+  const refreshed: string[] = [];
+  await refreshModelCatalogConnections({
+    chatGPT: async () => { refreshed.push("chatgpt"); },
+    subscriptions: async () => { refreshed.push("subscriptions"); },
+  });
+  assert.deepEqual(refreshed.sort(), ["chatgpt", "subscriptions"]);
 });

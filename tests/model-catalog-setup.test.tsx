@@ -10,7 +10,7 @@ import { InteractionLayersProvider } from "../components/interaction-layers.tsx"
 import { AgentSection } from "../components/settings/agent-section.tsx";
 import { providerKeyLabel, classifyKeys } from "../components/settings/keys-section.tsx";
 import { useModelCatalog } from "../components/model-catalog.ts";
-import { notifySettingsSaved } from "../components/settings-signal.ts";
+import { notifyModelCatalogChanged, notifySettingsSaved } from "../components/settings-signal.ts";
 import { useModelSetup, savedSlotsConfigured, selectedModelUnavailable, openModelPicker } from "../components/setup-cta.tsx";
 import { StatsBar } from "../components/stats-bar.tsx";
 import type { ModelCatalogEntry, ModelCatalogResponse, ModelsSettings } from "../src/core/index.ts";
@@ -203,6 +203,19 @@ test("Agent opens with cached thinking metadata; refresh and disconnect never cl
 	await act(async () => notifySettingsSaved("keys")); await answer(2, catalog(false));
 	assert.equal(element("slot-thinking-strong").textContent, "low▾");
 	await click("thinking-option-xhigh"); assert.equal(changed?.strong?.thinkingLevel, "xhigh"); assert.equal(changed?.strong?.model?.id, a.id);
+});
+
+test("a completed provider compatibility check refreshes the shared model picker", async () => {
+	installFetch(); await warm();
+	const codex: ModelCatalogEntry = { ...a, id: "gpt-codex-fixture", provider: "codex-cli", name: "Codex Fixture" };
+	const refreshed = catalog();
+	refreshed.models = [codex];
+	refreshed.providers = [{ id: "codex-cli", envVar: "", keyPresent: true }];
+	await act(async () => notifyModelCatalogChanged());
+	assert.equal(requests.length, 2, "the status result invalidates the old shared catalog");
+	await answer(1, refreshed);
+	assert.equal(snapshot.catalog?.models[0]?.provider, "codex-cli");
+	assert.equal(snapshot.catalog?.models[0]?.id, "gpt-codex-fixture");
 });
 
 test("saved completeness follows ordinary repairs and survives temporary connection invalidation", async () => {

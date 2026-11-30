@@ -31,11 +31,31 @@ import { nativeSubscriptionId, nativeSubscriptionConnected, nativeSubscriptionMo
 
 export async function refreshConnectionCatalog(provider?: string): Promise<void> {
 	await Promise.all([
-		!provider || provider === CODEX_CLI_PROVIDER ? refreshCodexModels() : Promise.resolve(),
+		provider === CODEX_CLI_PROVIDER ? refreshCodexModels() : Promise.resolve(),
 		// The subscription bridge still trusts only the bundled OpenAI catalog.
-		!provider || provider === "chatgpt" ? refreshChatGPTModels(getBuiltinModels("openai").filter((m): m is Model<"openai-responses"> => m.api === "openai-responses")) : Promise.resolve(),
+		!provider || provider === "chatgpt" ? refreshChatGPTCatalog() : Promise.resolve(),
 		!provider || nativeSubscriptionId(provider) ? refreshSubscriptionModels() : Promise.resolve(),
 	]);
+}
+
+function refreshChatGPTCatalog(): Promise<void> {
+	return refreshChatGPTModels(getBuiltinModels("openai").filter((m): m is Model<"openai-responses"> => m.api === "openai-responses"));
+}
+
+type ModelCatalogConnectionRefreshers = {
+	chatGPT: () => Promise<void>;
+	subscriptions: () => Promise<void>;
+};
+
+/** Picker reads refresh connection-owned catalogs without launching Codex.
+ * Codex's compatibility probe runs from the provider status action instead. */
+export async function refreshModelCatalogConnections(
+	refreshers: ModelCatalogConnectionRefreshers = {
+		chatGPT: refreshChatGPTCatalog,
+		subscriptions: refreshSubscriptionModels,
+	},
+): Promise<void> {
+	await Promise.all([refreshers.chatGPT(), refreshers.subscriptions()]);
 }
 function connectionModel(provider: string, id: string): Model<Api> | undefined {
 	if (provider === CLAUDE_CODE_PROVIDER && !claudeCodeAvailable()) return undefined;

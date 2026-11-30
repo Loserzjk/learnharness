@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import type { ModelCatalogRefreshResponse, ModelCatalogResponse } from "@/src/core";
-import { onSettingsSaved } from "@/components/settings-signal";
+import { onModelCatalogChanged, onSettingsSaved } from "@/components/settings-signal";
 
 // Shared stale-while-revalidate catalog. Metadata refreshes retain the last
 // good snapshot; connection changes clear selectable models immediately.
@@ -11,6 +11,7 @@ let catalogError = false;
 let catalogInflight: Promise<void> | undefined;
 let catalogGeneration = 0;
 let stopCatalogSignals: (() => void) | undefined;
+let stopProviderCatalogSignal: (() => void) | undefined;
 const catalogReaders = new Set<() => void>();
 const publishCatalog = () => { for (const reader of catalogReaders) reader(); };
 
@@ -64,10 +65,20 @@ export function useModelCatalog(): { catalog: ModelCatalogResponse | undefined; 
 					fetchCatalog();
 				} else if (section === "models") fetchCatalog(true);
 			});
+			stopProviderCatalogSignal = onModelCatalogChanged(() => {
+				catalogGeneration++; catalogInflight = undefined; catalogCache = undefined;
+				fetchCatalog();
+			});
 			fetchCatalog(true);
 		} else fetchCatalog();
 		read();
-		return () => { catalogReaders.delete(read); if (!catalogReaders.size) { stopCatalogSignals?.(); stopCatalogSignals = undefined; } };
+		return () => {
+			catalogReaders.delete(read);
+			if (!catalogReaders.size) {
+				stopCatalogSignals?.(); stopCatalogSignals = undefined;
+				stopProviderCatalogSignal?.(); stopProviderCatalogSignal = undefined;
+			}
+		};
 	}, []);
 	const refresh = useCallback(() => fetchCatalog(true), []);
 	return { ...snapshot, refresh };

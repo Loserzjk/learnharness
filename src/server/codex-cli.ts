@@ -19,6 +19,7 @@ const defaultRuntimeDeps: CodexRuntimeDeps = {
 	readVersion: readCodexVersion,
 	openAppServer: (binary) => openCodexAppServer({ binary }),
 };
+const MINIMUM_CODEX_VERSION = "0.171.0";
 
 function probeFailureMessage(error: unknown): string {
 	const message = error instanceof Error ? error.message.toLowerCase() : "";
@@ -65,20 +66,27 @@ export async function inspectCodexRuntime(deps: CodexRuntimeDeps = defaultRuntim
 
 /** Recheck catalog state on the server. An unavailable, unsigned-in, or
  * incompatible CLI always clears previously discovered models. */
-export async function refreshCodexModels(inspect = inspectCodexRuntime): Promise<void> {
+async function inspectAndPublishCodexModels(
+	inspect: (deps?: CodexRuntimeDeps) => Promise<RuntimeProbeResult> = inspectCodexRuntime,
+): Promise<RuntimeProbeResult> {
 	if (!codexCliEnabled()) {
 		setCodexModels([]);
-		return;
+		return { status: { state: "disabled", version: null, minimumVersion: MINIMUM_CODEX_VERSION }, models: [] };
 	}
 	initAuthEnv();
 	const { status, models } = await inspect();
 	setCodexModels(status.state === "available" ? models : []);
+	return { status, models: status.state === "available" ? models : [] };
 }
 
-export async function codexCliInstallationStatus(): Promise<CodexInstallationStatus> {
-	if (!codexCliEnabled()) return { state: "disabled", version: null, minimumVersion: "0.171.0" };
-	initAuthEnv();
-	return (await inspectCodexRuntime()).status;
+export async function refreshCodexModels(inspect?: (deps?: CodexRuntimeDeps) => Promise<RuntimeProbeResult>): Promise<void> {
+	await inspectAndPublishCodexModels(inspect);
+}
+
+export async function codexCliInstallationStatus(
+	inspect?: (deps?: CodexRuntimeDeps) => Promise<RuntimeProbeResult>,
+): Promise<CodexInstallationStatus> {
+	return (await inspectAndPublishCodexModels(inspect)).status;
 }
 
 /** Same-origin browser intent, not user authentication. No CORS grants. */

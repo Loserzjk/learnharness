@@ -3,14 +3,18 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
+import type { CodexAppModel } from "../src/agent/codex-cli/app-server.ts";
 const data = mkdtempSync(join(tmpdir(), "lh-codex-settings-"));
 process.env.LH_DATA_DIR = data;
-after(() => rmSync(data, { recursive: true, force: true }));
 const { PUT } = await import("../app/api/settings/[section]/route.ts");
 const { sanitizeUserSettings } = await import("../src/core/settings.ts");
 const { codexCliAvailable } = await import("../src/server/codex-cli-config.ts");
 const { codexCliInstallationResponse } = await import("../src/server/codex-cli.ts");
 const { inspectCodexRuntime } = await import("../src/server/codex-cli.ts");
+const { codexCliInstallationStatus } = await import("../src/server/codex-cli.ts");
+const { getCodexModels, setCodexModels } = await import("../src/agent/codex-cli/provider.ts");
+const { readSettings, writeSettings } = await import("../src/store/settings.ts");
+after(() => { setCodexModels([]); rmSync(data, { recursive: true, force: true }); });
 test("Codex CLI can be enabled in settings while unsafe learning execution remains unavailable", async () => {
  const response = await PUT(new Request("http://test/api/settings/codexCli", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: true }) }), { params: Promise.resolve({ section: "codexCli" }) });
  assert.equal(response.status, 200);
@@ -67,4 +71,22 @@ test("a compatible app-server remains authoritative when the numeric version is 
  assert.equal(result.status.state, "available");
  assert.equal(result.status.version, null);
  assert.equal(result.status.protocolVersion, "codex/0.172.0");
+});
+
+test("the installation status check publishes models only when isolation is verified", async () => {
+ writeSettings({ ...(readSettings() ?? { version: 1 }), codexCli: { enabled: true } });
+ const model: CodexAppModel = { id: "verified-model", name: "Verified", reasoningEfforts: ["medium"], defaultReasoningEffort: "medium", inputModalities: ["text"] };
+ const available = await codexCliInstallationStatus(async () => ({
+  status: { state: "available", version: "0.172.0", minimumVersion: "0.171.0", protocolVersion: "codex/0.172.0" },
+  models: [model],
+ }));
+ assert.equal(available.state, "available");
+ assert.deepEqual(getCodexModels().map((entry) => entry.id), ["verified-model"]);
+
+ const incompatible = await codexCliInstallationStatus(async () => ({
+  status: { state: "protocol-incompatible", version: "0.172.0", minimumVersion: "0.171.0", message: "isolation unverified" },
+  models: [model],
+ }));
+ assert.equal(incompatible.state, "protocol-incompatible");
+ assert.deepEqual(getCodexModels(), []);
 });

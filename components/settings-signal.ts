@@ -15,6 +15,18 @@
 import { useEffect, useRef } from "react";
 
 export const SETTINGS_SAVED_EVENT = "lh:settings-saved";
+export const MODEL_CATALOG_CHANGED_EVENT = "lh:model-catalog-changed";
+
+/** Notify shared model-picker readers after an external provider check updates availability. */
+export function notifyModelCatalogChanged(): void {
+	window.dispatchEvent(new CustomEvent(MODEL_CATALOG_CHANGED_EVENT));
+}
+
+/** Subscribe to external provider catalog changes. Returns an unsubscribe. */
+export function onModelCatalogChanged(handler: () => void): () => void {
+	window.addEventListener(MODEL_CATALOG_CHANGED_EVENT, handler);
+	return () => window.removeEventListener(MODEL_CATALOG_CHANGED_EVENT, handler);
+}
 
 /** The settings sections a writer can land (the write seam's union). */
 // "keys" joined the roster (zero-keys wave, 2026-09-25): keys-section
