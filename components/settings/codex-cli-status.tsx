@@ -123,7 +123,7 @@ export function CodexCliInstallationStatus() {
 				<Button type="button" size="xs" variant="outline" className="cursor-pointer disabled:cursor-not-allowed" disabled={busy} onClick={() => void refresh()} data-testid="codex-cli-check-again">Check again</Button>
 			</div>
 			<p className="text-xs leading-relaxed text-muted-foreground">Learning sessions are unavailable until Codex tool isolation can be verified.</p>
-			<p className="text-xs leading-relaxed text-muted-foreground">Sign in to <code className="font-mono">codex</code> in your terminal, then select a Codex CLI model for your session.</p>
+			<p className="text-xs leading-relaxed text-muted-foreground">Install and sign in to <code className="font-mono">codex</code> in your terminal, then select a verified model. See the Codex CLI setup guide for <code className="font-mono">CODEX_HOME</code>, protocol status, and troubleshooting.</p>
 		</>}
 	</div>;
 }

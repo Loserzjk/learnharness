@@ -1,0 +1,34 @@
+# Codex CLI
+
+LearnHarness can use an externally installed **Codex CLI app-server** as a model provider. Codex CLI owns authentication, account selection, routing, quota, model access, and billing. LearnHarness does not ask for or copy a LearnHarness API key into Codex.
+
+## Set up
+
+1. Install Codex CLI on the machine running the LearnHarness server. The server process must be able to discover a directly runnable executable; on Windows this means a native `codex.exe`, not only a shell shim.
+2. Sign in and select the account outside LearnHarness by running `codex` in a terminal as the same OS user that runs LearnHarness.
+3. Keep the intended global configuration in `CODEX_HOME` (or the Codex default home). Global configuration and global `AGENTS.md` files remain available to the provider.
+4. Enable **Settings → Providers → External CLI → Codex CLI**, then choose **Check again**. LearnHarness performs a local executable/version check, the app-server handshake, model metadata discovery, login check, cancellation check, and tool-isolation check.
+5. Select only models reported by the app-server. Reasoning efforts and image input are taken from the reported metadata; a model is not Vision-selectable because of its name.
+
+The request itself runs from a fresh temporary working directory. Project-local instructions and state are rejected. Each request uses a new ephemeral Codex thread and rebuilds context from the LearnHarness transcript. LearnHarness registers only the current turn's dynamic tools and verifies the app-server tool surface before starting the turn.
+
+## Compatibility and fail-closed behavior
+
+The protocol check is authoritative. A numeric `--version` result is retained for status display, but a version string alone does not prove compatibility. The provider requires the app-server `initialize`/`initialized` handshake, model metadata, ephemeral `thread/start`, dynamic tools, cancellation, global-only instruction sources, and effective evidence that configured MCP/native tools are unavailable. If any required field or capability is missing, the provider remains unavailable and its models are removed from the catalog.
+
+Some Codex releases expose only configuration evidence for tool isolation. That is not sufficient for a LearnHarness learning turn; the status will explain that isolation could not be verified until a compatible release exposes effective tool-surface evidence.
+
+## Troubleshooting
+
+| Status or symptom | What to check |
+| --- | --- |
+| **Not found** | Check the server process `PATH` and native executable discovery. Restart the server after changing the environment. |
+| **Version could not be checked** | Run `codex --version` as the LearnHarness OS user and repair the installation. The probe is bounded and does not reveal the executable path. |
+| **Protocol incompatible** | Update Codex CLI, then run **Check again**. The status distinguishes startup, timeout, protocol, and tool-isolation failures without echoing raw CLI output. |
+| **Not signed in** | Sign in with the native Codex CLI account in a terminal on the server machine. LearnHarness has no sign-in or account-switching control. |
+| **Model absent** | Confirm the model is returned by app-server model metadata and that the provider is enabled and available. Missing capability metadata is handled conservatively. |
+| **Authentication, quota, network, or model-access failure during a turn** | Check Codex CLI's native account, routing, quota, network, and model permissions outside LearnHarness. |
+| **Images rejected** | Choose a model whose reported input modalities explicitly include `image`. |
+| **CLI billing appears in LearnHarness** | Codex billing and entitlement are CLI-owned. LearnHarness records available token usage but does not show a zero-dollar price as free inference. |
+
+To reproduce behavior deterministically, use the fake app-server tests under `tests/codex-cli-*.test.ts`. A live Codex account, quota, and response quality are optional manual smoke-test concerns, not automated test contracts.

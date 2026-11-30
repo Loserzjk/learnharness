@@ -20,13 +20,26 @@ const defaultRuntimeDeps: CodexRuntimeDeps = {
 	openAppServer: (binary) => openCodexAppServer({ binary }),
 };
 
+function probeFailureMessage(error: unknown): string {
+	const message = error instanceof Error ? error.message.toLowerCase() : "";
+	if (message.includes("timed out") || message.includes("timeout")) {
+		return "Codex App Server did not respond in time. Check the CLI installation and try again.";
+	}
+	if (message.includes("start")) {
+		return "Codex App Server could not start. Check executable discovery and the CLI installation.";
+	}
+	if (message.includes("mcp") || message.includes("tool isolation") || message.includes("external tools")) {
+		return "Codex CLI tool isolation could not be verified for LearnHarness.";
+	}
+	return "Codex App Server protocol capabilities could not be verified. Check the CLI version and native login.";
+}
+
 /** One local-only check for installation, required protocol behavior, and
  * the existing Codex account. It never reads or writes LearnHarness keys. */
 export async function inspectCodexRuntime(deps: CodexRuntimeDeps = defaultRuntimeDeps): Promise<RuntimeProbeResult> {
 	const binary = deps.findBinary();
 	const install = await inspectCodexInstallation(() => binary, deps.readVersion);
-	if (install.state !== "meets-minimum") return { status: install, models: [] };
-	if (!binary) return { status: { ...install, state: "not-found", version: null }, models: [] };
+	if (!binary || install.state === "not-found") return { status: { ...install, state: "not-found", version: null }, models: [] };
 
 	let app: CodexAppServer | undefined;
 	try {
@@ -40,9 +53,9 @@ export async function inspectCodexRuntime(deps: CodexRuntimeDeps = defaultRuntim
 			status: { ...install, state: "available", protocolVersion: compatibility.serverUserAgent },
 			models: compatibility.models,
 		};
-	} catch {
+	} catch (error) {
 		return {
-			status: { ...install, state: "protocol-incompatible", message: "Codex App Server could not verify the required protocol capabilities." },
+			status: { ...install, state: "protocol-incompatible", message: probeFailureMessage(error) },
 			models: [],
 		};
 	} finally {

@@ -37,3 +37,19 @@ test("Codex CLI remains unavailable when app-server tool isolation is only confi
  assert.match(result.status.message ?? "", /tool isolation/i);
  assert.deepEqual(result.models, []);
 });
+
+test("a compatible app-server remains authoritative when the numeric version is old", async () => {
+ const result = await inspectCodexRuntime({
+  findBinary: () => "codex",
+  readVersion: async () => "0.170.9",
+  openAppServer: async () => ({
+   probeCompatibility: async () => ({ serverUserAgent: "codex/0.172.0", models: [{ id: "gpt", name: "GPT", reasoningEfforts: ["medium"], defaultReasoningEffort: "medium", inputModalities: ["text"] }], ephemeralThread: true, dynamicTools: true, toolIsolation: true, isolationEvidence: "effective-tool-surface", cancellation: true }),
+   isSignedIn: async () => true,
+   close: async () => {},
+  } as never),
+ });
+ assert.equal(result.status.state, "available");
+ assert.equal(result.status.version, "0.170.9");
+ assert.equal(result.status.protocolVersion, "codex/0.172.0");
+ assert.deepEqual(result.models.map((model) => model.id), ["gpt"]);
+});

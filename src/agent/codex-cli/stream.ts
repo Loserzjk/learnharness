@@ -51,8 +51,8 @@ function toCodexInputs(messages: TranscriptContext["messages"]): CodexInput[] {
 	for (const message of conversation) {
 		switch (message.role) {
 			case "user": appendMessageParts(out, "[user]", message.content); break;
-			case "assistant": appendMessageParts(out, "[assistant]", message.content.flatMap((block) => block.type === "text" ? [{ type: "text", text: block.text }] : block.type === "toolCall" ? [{ type: "text", text: `[tool call ${block.name}] ${JSON.stringify(block.arguments)}` }] : [])); break;
-			case "toolResult": appendMessageParts(out, message.isError ? `[tool result ${message.toolName} error]` : `[tool result ${message.toolName}]`, message.content); break;
+			case "assistant": appendMessageParts(out, "[assistant]", message.content.flatMap((block) => block.type === "text" ? [{ type: "text", text: block.text }] : block.type === "toolCall" ? [{ type: "text", text: `[tool call ${block.name} id=${block.id}] ${JSON.stringify(block.arguments)}` }] : [])); break;
+			case "toolResult": appendMessageParts(out, message.isError ? `[tool result ${message.toolName} id=${message.toolCallId} error]` : `[tool result ${message.toolName} id=${message.toolCallId}]`, message.content); break;
 		}
 	}
 	return out;

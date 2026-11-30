@@ -186,6 +186,8 @@ test("learning session reconstructs transcript into an ephemeral thread with nat
  assert.equal(turn.input.filter((item: any) => item.type === "image").length, 2);
  const transcriptText = turn.input.filter((item: any) => item.type === "text").map((item: any) => item.text).join("\n");
  assert.match(transcriptText, /\[assistant\]/);
+ assert.match(transcriptText, /\[tool call quiz id=old\]/);
+ assert.match(transcriptText, /\[tool result quiz id=old\]/);
  assert.match(transcriptText, /Answer/);
  app.emit("turn/completed", { threadId: "t1", turn: { id: "turn1", status: "completed", error: null } });
  for await (const _event of events) { /* drain */ }
