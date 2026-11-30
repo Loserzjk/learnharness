@@ -89,7 +89,7 @@ function updateJob(id: string, patch: JobPatch): JobRecord | null {
 	return next;
 }
 
-/** One snapshot of every parseable job record. */
+/** Every parseable job record from one full-store listing pass. */
 function listAllJobs(): JobRecord[] {
 	try {
 		fs.mkdirSync(JOBS_DIR, { recursive: true });

@@ -687,12 +687,12 @@ function normalizeLegacyResult(job: JobRecord): JobRecord {
 }
 
 /** Restore known obligations only; old terminal records are never replayed. */
-function restorePendingDeliveries(chatId: string, snapshot = stores.jobStore.listJobs(chatId)): void {
+function restorePendingDeliveries(chatId: string, jobs: JobRecord[] = stores.jobStore.listJobs(chatId)): void {
 	const record = stores.chatStore.getChat(chatId);
 	if (!record) return;
 	noteSteersDurable(chatId, record.messages);
-	for (let index = 0; index < snapshot.length; index++) {
-		const stored = snapshot[index]!;
+	for (let index = 0; index < jobs.length; index++) {
+		const stored = jobs[index]!;
 		const live = isJobLive(stored.id);
 		// Plugin result preparation persists an honest generic fallback before
 		// awaiting the author formatter. Do not deliver that fallback early
@@ -700,7 +700,7 @@ function restorePendingDeliveries(chatId: string, snapshot = stores.jobStore.lis
 		// registration and can restore it without replaying author code.
 		if (stored.kind === "plugin" && live && !(state().queues.get(chatId) ?? []).some((entry) => jobIdOf(entry.steer) === stored.id)) continue;
 		const job = live ? stored : normalizeLegacyResult(stored);
-		snapshot[index] = job;
+		jobs[index] = job;
 		if (job.delivery?.status !== "pending") continue;
 		const steer = job.delivery.kind === "abort" ? buildAbortSteer(job)
 			: job.delivery.kind === "failure" ? buildJobFailureSteer(job, job.error ?? "Background job recovery or delivery failed")
@@ -757,35 +757,36 @@ const SWEEP_THROTTLE_MS = 30_000;
  */
 /** Re-run a job's sub-agent loop — exposed for the sweep's tests (the
  *  /api/jobs poll is its only production caller, disabled under NODE_ENV=test). */
-export function recoverStaleJobs(): void {
+export function recoverStaleJobs(): JobRecord[] | undefined {
 	const s = state();
 	const now = Date.now();
-	if (now - s.lastSweepAt < SWEEP_THROTTLE_MS) return;
+	if (now - s.lastSweepAt < SWEEP_THROTTLE_MS) return undefined;
 	s.lastSweepAt = now;
 	try {
 		const chats = stores.chatStore.listChats();
 		const jobsByChat = new Map<string, JobRecord[]>();
 		const chatIds = new Set(chats.map((chat) => chat.id));
-		for (const job of stores.jobStore.listAllJobs()) {
+		const allJobs = stores.jobStore.listAllJobs();
+		for (const job of allJobs) {
 			if (!chatIds.has(job.chatId)) continue;
-			const jobs = jobsByChat.get(job.chatId) ?? [];
-			jobs.push(job);
-			jobsByChat.set(job.chatId, jobs);
+			const chatJobs = jobsByChat.get(job.chatId) ?? [];
+			chatJobs.push(job);
+			jobsByChat.set(job.chatId, chatJobs);
 		}
 		for (const chat of chats) {
-			const jobs = jobsByChat.get(chat.id) ?? [];
+			const chatJobs = jobsByChat.get(chat.id) ?? [];
 			// Match listJobs(chat.id)'s newest-first order without another
 			// whole-directory read for each chat.
-			jobs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-			for (let index = 0; index < jobs.length; index++) {
-				let job = jobs[index]!;
+			chatJobs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+			for (let index = 0; index < chatJobs.length; index++) {
+				let job = chatJobs[index]!;
 				if (isJobLive(job.id)) continue; // never re-run beside live computation
 				if (isTurnRunning(job.chatId)) continue;
 				const recovered = normalizeLegacyResult(job);
-				jobs[index] = recovered;
+				chatJobs[index] = recovered;
 				job = recovered;
 				if (recovered.delivery?.status === "pending") {
-					restorePendingDeliveries(job.chatId, jobs);
+					restorePendingDeliveries(job.chatId, chatJobs);
 					void pump(job.chatId);
 				} else if (job.status === "running" && !job.result) {
 					if (job.kind === "plugin") {
@@ -800,13 +801,19 @@ export function recoverStaleJobs(): void {
 					}
 					// The sub-agent loop itself died with the process: re-spawn.
 					if (!s.respawn) continue;
-					stores.jobStore.updateJob(job.id, { activity: "recovering: re-running" });
+					chatJobs[index] = stores.jobStore.updateJob(job.id, { activity: "recovering: re-running" }) ?? job;
 					s.respawn(job.id);
 				}
 			}
 		}
+		const recoveredById = new Map<string, JobRecord>();
+		for (const chatJobs of jobsByChat.values()) {
+			for (const job of chatJobs) recoveredById.set(job.id, job);
+		}
+		return allJobs.map((job) => recoveredById.get(job.id) ?? job);
 	} catch (err) {
 		console.error("[jobs] stale-job recovery sweep failed:", err);
+		return undefined;
 	}
 }
 
@@ -816,8 +823,11 @@ export function listJobs(chatId: string): JobRecord[] {
 	return stores.jobStore.listJobs(chatId);
 }
 
-/** The whole-store job view: one lazy recovery sweep, then one snapshot. */
+/** All jobs across chats, reusing the listing made by a recovery sweep when it runs. */
 export function listAllJobs(): JobRecord[] {
-	if (process.env.NODE_ENV !== "test") recoverStaleJobs();
+	if (process.env.NODE_ENV !== "test") {
+		const recovered = recoverStaleJobs();
+		if (recovered) return recovered;
+	}
 	return stores.jobStore.listAllJobs();
 }
