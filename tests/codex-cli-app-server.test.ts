@@ -165,6 +165,13 @@ test("compatibility probe fails closed when thread/start cannot prove its respon
 	finally { await app.close(); }
 });
 
+test("compatibility rejects project-level instruction sources while allowing only Codex-home sources", async () => {
+	const child = new ControlledAppServerProcess(INITIALIZE_RESPONSE, { ...THREAD_START_RESPONSE, instructionSources: ["C:\\project\\AGENTS.md"] });
+	const app = await openCodexAppServer({ binary: "C:\\Codex\\codex.exe", spawnProcess: (() => child) as never });
+	try { await assert.rejects(app.probeCompatibility(), /thread\/start|project-level/i); }
+	finally { await app.close(); }
+});
+
 test("compatibility remains unavailable when an MCP tool surface is reported", async () => {
 	const child = new ControlledAppServerProcess(INITIALIZE_RESPONSE, THREAD_START_RESPONSE, { mcpServers: [{ name: "configured", tools: { shell: {} } }] });
 	const app = await openCodexAppServer({ binary: "C:\\Codex\\codex.exe", spawnProcess: (() => child) as never });

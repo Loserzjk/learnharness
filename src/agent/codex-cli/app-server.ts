@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process";
 import { tmpdir } from "node:os";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { externalCliEnv } from "../../core/auth-env.ts";
 
@@ -34,6 +35,16 @@ export interface CodexAppServer {
 
 const MODEL_EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "max"]);
 const REQUEST_TIMEOUT_MS = 30_000;
+
+function instructionSourcesAreGlobal(sources: unknown, codexHome: string): sources is string[] {
+	if (!Array.isArray(sources)) return false;
+	const root = resolve(codexHome);
+	return sources.every((source) => {
+		if (typeof source !== "string" || !isAbsolute(source)) return false;
+		const rel = relative(root, resolve(source));
+		return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+	});
+}
 
 function key(id: RpcId): string {
 	return String(typeof id) + ":" + String(id);
@@ -99,7 +110,7 @@ class JsonRpcAppServer implements CodexAppServer {
 		});
 		const thread = result?.thread;
 		if (!thread || typeof thread.id !== "string" || !thread.id || thread.ephemeral !== true
-			|| !Array.isArray(result.instructionSources) || result.approvalPolicy !== "never"
+			|| !instructionSourcesAreGlobal(result.instructionSources, handshake.codexHome) || result.approvalPolicy !== "never"
 			|| !result.sandbox || result.sandbox.type !== "readOnly" || result.sandbox.networkAccess !== false) {
 			throw new Error("Codex App Server is incompatible: thread/start did not return a thread id");
 		}
