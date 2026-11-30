@@ -53,3 +53,18 @@ test("a compatible app-server remains authoritative when the numeric version is 
  assert.equal(result.status.protocolVersion, "codex/0.172.0");
  assert.deepEqual(result.models.map((model) => model.id), ["gpt"]);
 });
+
+test("a compatible app-server remains authoritative when the numeric version is unknown", async () => {
+ const result = await inspectCodexRuntime({
+  findBinary: () => "codex",
+  readVersion: async () => "codex-cli development-build",
+  openAppServer: async () => ({
+   probeCompatibility: async () => ({ serverUserAgent: "codex/0.172.0", models: [{ id: "gpt", name: "GPT", reasoningEfforts: ["medium"], defaultReasoningEffort: "medium", inputModalities: ["text"] }], ephemeralThread: true, dynamicTools: true, toolIsolation: true, isolationEvidence: "effective-tool-surface", cancellation: true }),
+   isSignedIn: async () => true,
+   close: async () => {},
+  } as never),
+ });
+ assert.equal(result.status.state, "available");
+ assert.equal(result.status.version, null);
+ assert.equal(result.status.protocolVersion, "codex/0.172.0");
+});
