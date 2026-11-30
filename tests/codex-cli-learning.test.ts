@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
 import test from "node:test";
 import { Type } from "typebox";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { createCodexCliStreamFunction } from "../src/agent/codex-cli/stream.ts";
 import type { CodexAppServer } from "../src/agent/codex-cli/app-server.ts";
 
-const model = { id: "gpt-test", name: "Test", provider: "codex-cli", api: "codex-cli", baseUrl: "", input: ["text"], reasoning: true, contextWindow: 1000, maxTokens: 100, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } as never;
+const model = { id: "gpt-test", name: "Test", provider: "codex-cli", api: "codex-cli", baseUrl: "", input: ["text", "image"], reasoning: true, contextWindow: 1000, maxTokens: 100, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } as never;
 class FakeServer {
   notifyListener?: (method: string, params: unknown) => void;
   requestHandler?: (method: string, params: unknown) => Promise<unknown>;
@@ -13,7 +15,8 @@ class FakeServer {
   status: unknown[] = [];
   exitListener?: (error: Error) => void;
   requests: { method: string; params: any }[] = [];
-  async request(method: string, params: any) { this.requests.push({ method, params }); if (method === "config/read") return { config: { mcp_servers: {} } }; if (method === "mcpServerStatus/list") return { data: this.status, nextCursor: null }; if (method === "thread/start") return { thread: { id: "t1" }, instructionSources: [] }; if (method === "turn/start") return { turn: { id: "turn1" } }; return {}; }
+  threadStartResult: unknown = { thread: { id: "t1", ephemeral: true }, instructionSources: [] };
+  async request(method: string, params: any) { this.requests.push({ method, params }); if (method === "config/read") return { config: { mcp_servers: {} } }; if (method === "mcpServerStatus/list") return { data: this.status, nextCursor: null }; if (method === "thread/start") return this.threadStartResult; if (method === "turn/start") return { turn: { id: "turn1" } }; return {}; }
   notify() {}
   onExit(fn: (error: Error) => void) { this.exitListener = fn; return () => {}; }
   onNotification(fn: (method: string, params: unknown) => void) { this.notifyListener = fn; return () => {}; }
@@ -91,5 +94,62 @@ test("learning session does not start when a configured external tool remains en
  const collected = []; for await (const event of events) collected.push(event);
  assert.equal(app.requests.some(r => r.method === "turn/start"), false);
  assert.equal(collected.find(e => e.type === "error")?.reason, "error");
+ assert.equal(app.closed, true);
+});
+
+test("learning session reconstructs transcript into an ephemeral thread with native image input", async () => {
+ const app = new FakeServer();
+ const stream = createCodexCliStreamFunction(async () => app as unknown as CodexAppServer);
+ const image = { type: "image" as const, data: Buffer.from("png").toString("base64"), mimeType: "image/png" };
+ const messages = [
+  { role: "user" as const, content: "First", timestamp: 1 },
+  { role: "assistant" as const, content: [{ type: "text" as const, text: "Prior" }, { type: "toolCall" as const, id: "old", name: "quiz", arguments: { q: "x" } }], api: "codex-cli" as never, provider: "codex-cli", model: "gpt-test", timestamp: 2, stopReason: "toolUse" as const, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } },
+  { role: "toolResult" as const, toolCallId: "old", toolName: "quiz", content: [{ type: "text" as const, text: "Answer" }, image], isError: false, timestamp: 3 },
+  { role: "user" as const, content: [{ type: "text" as const, text: "Continue" }, image], timestamp: 4 },
+ ] as never;
+ const events = stream(model, normalizeContext({ systemPrompt: "System", messages, tools }), { sessionId: "transcript" });
+ await waitFor(() => app.requests.some((r) => r.method === "turn/start"));
+ const thread = app.requests.find((r) => r.method === "thread/start")!.params;
+ const turn = app.requests.find((r) => r.method === "turn/start")!.params;
+ assert.equal(thread.ephemeral, true);
+ assert.equal(typeof thread.cwd, "string");
+ assert.notEqual(thread.cwd, tmpdir());
+ assert.ok(thread.cwd.startsWith(tmpdir()));
+ assert.equal(thread.baseInstructions, "System");
+ assert.equal(turn.input.filter((item: any) => item.type === "image").length, 2);
+ const transcriptText = turn.input.filter((item: any) => item.type === "text").map((item: any) => item.text).join("\n");
+ assert.match(transcriptText, /\[assistant\]/);
+ assert.match(transcriptText, /Answer/);
+ app.emit("turn/completed", { threadId: "t1", turn: { id: "turn1", status: "completed", error: null } });
+ for await (const _event of events) { /* drain */ }
+ await new Promise((resolve) => setTimeout(resolve, 10));
+ assert.equal(existsSync(thread.cwd), false);
+});
+
+test("learning session forwards reasoning deltas and Codex token usage", async () => {
+ const app = new FakeServer(); const stream = createCodexCliStreamFunction(async () => app as unknown as CodexAppServer);
+ const events = stream(model, normalizeContext({ systemPrompt: "", messages: [user], tools }), { sessionId: "usage" });
+ await waitFor(() => app.requests.some((r) => r.method === "turn/start"));
+ app.emit("item/reasoning/summaryTextDelta", { threadId: "t1", turnId: "turn1", delta: "Because " });
+ app.emit("thread/tokenUsage/updated", { threadId: "t1", turnId: "turn1", tokenUsage: { last: { inputTokens: 11, outputTokens: 7, cachedInputTokens: 2, cacheWriteInputTokens: 3, totalTokens: 18, reasoningOutputTokens: 4 } } });
+ app.emit("item/agentMessage/delta", { threadId: "t1", turnId: "turn1", delta: "answer" });
+ app.emit("turn/completed", { threadId: "t1", turn: { id: "turn1", status: "completed", error: null } });
+ const collected = []; for await (const event of events) collected.push(event);
+ const done = collected.find((event) => event.type === "done")!;
+ assert.equal(done.message.content.find((content) => content.type === "thinking")?.thinking, "Because ");
+ assert.equal(done.message.usage.input, 11);
+ assert.equal(done.message.usage.output, 7);
+ assert.equal(done.message.usage.reasoning, 4);
+ assert.equal(done.message.usage.cacheRead, 2);
+ assert.equal(done.message.usage.cacheWrite, 3);
+});
+
+test("malformed ephemeral thread response fails before starting a turn", async () => {
+ const app = new FakeServer(); app.threadStartResult = { thread: { id: "t1", ephemeral: false }, instructionSources: [] };
+ const stream = createCodexCliStreamFunction(async () => app as unknown as CodexAppServer);
+ const events = stream(model, normalizeContext({ systemPrompt: "", messages: [user], tools }), { sessionId: "malformed" });
+ const collected = []; for await (const event of events) collected.push(event);
+ assert.equal(app.requests.some((r) => r.method === "turn/start"), false);
+ assert.equal(collected.find((event) => event.type === "error")?.reason, "error");
  assert.equal(app.closed, true);
 });
