@@ -1,3 +1,6 @@
+import { CODEX_CLI_PROVIDER } from "../core/contracts/codex-cli.ts";
+import { codexCliAvailable } from "./codex-cli-config.ts";
+import { refreshCodexModels } from "./codex-cli.ts";
 /**
  * The model catalog's server surface (model-control wave, 2026-09-12;
  * federated since the model-slots wave, 2026-09-20): pi-ai's catalog for
@@ -28,6 +31,7 @@ import { nativeSubscriptionId, nativeSubscriptionConnected, nativeSubscriptionMo
 
 export async function refreshConnectionCatalog(provider?: string): Promise<void> {
 	await Promise.all([
+		!provider || provider === CODEX_CLI_PROVIDER ? refreshCodexModels() : Promise.resolve(),
 		// The subscription bridge still trusts only the bundled OpenAI catalog.
 		!provider || provider === "chatgpt" ? refreshChatGPTModels(getBuiltinModels("openai").filter((m): m is Model<"openai-responses"> => m.api === "openai-responses")) : Promise.resolve(),
 		!provider || nativeSubscriptionId(provider) ? refreshSubscriptionModels() : Promise.resolve(),
@@ -36,6 +40,7 @@ export async function refreshConnectionCatalog(provider?: string): Promise<void>
 function connectionModel(provider: string, id: string): Model<Api> | undefined {
 	if (provider === CLAUDE_CODE_PROVIDER && !claudeCodeAvailable()) return undefined;
 	if (provider === ANTIGRAVITY_CLI_PROVIDER && !antigravityCliAvailable()) return undefined;
+	if (provider === CODEX_CLI_PROVIDER && !codexCliAvailable()) return undefined;
 	return provider === "chatgpt" ? chatGPTModel(id) : nativeSubscriptionId(provider) ? nativeSubscriptionModel(provider, id) : piModels().getModel(provider, id);
 }
 function connectionProviderIds(): string[] { return [...piModels().getProviders().map((p) => p.id), "chatgpt", ...NATIVE_SUBSCRIPTIONS.map((p) => p.logicalId)]; }
@@ -161,6 +166,7 @@ export function catalogProviders(): CatalogProvider[] {
 		{ id: "chatgpt", envVar: "", keyPresent: chatGPTConnected() },
 		{ id: CLAUDE_CODE_PROVIDER, envVar: "", keyPresent: claudeCodeAvailable() },
 		{ id: ANTIGRAVITY_CLI_PROVIDER, envVar: "", keyPresent: antigravityCliAvailable() },
+		{ id: CODEX_CLI_PROVIDER, envVar: "", keyPresent: codexCliAvailable() },
 		...NATIVE_SUBSCRIPTIONS.map((p) => ({ id: p.logicalId, envVar: "", keyPresent: nativeSubscriptionConnected(p.providerId) })),
 		// The custom endpoint: a row only when usable (base URL set). keyPresent
 		// reflects usability, not key presence (keyless local servers are allowed).
@@ -179,7 +185,7 @@ function keyedProviderIds(): Set<string> {
 
 /** Project one catalog model to the client DTO. */
 export function toModelDto(model: Model<Api>): ModelDto {
-	const isExternalCli = model.provider === CLAUDE_CODE_PROVIDER || model.provider === ANTIGRAVITY_CLI_PROVIDER;
+	const isExternalCli = model.provider === CLAUDE_CODE_PROVIDER || model.provider === ANTIGRAVITY_CLI_PROVIDER || model.provider === CODEX_CLI_PROVIDER;
 	return {
 		id: model.id,
 		name: model.name,
@@ -210,7 +216,7 @@ export function catalogContextLimits(): Map<string, number> {
 	const keyed = keyedProviderIds();
 	const index = new Map<string, number>();
 	for (const provider of piModels().getProviders()) {
-		if (!keyed.has(provider.id) || provider.id === CLAUDE_CODE_PROVIDER || provider.id === ANTIGRAVITY_CLI_PROVIDER) continue;
+		if (!keyed.has(provider.id) || provider.id === CLAUDE_CODE_PROVIDER || provider.id === ANTIGRAVITY_CLI_PROVIDER || provider.id === CODEX_CLI_PROVIDER) continue;
 		for (const model of piModels().getModels(provider.id)) {
 			index.set(`${provider.id}:${model.id}`, model.contextWindow);
 		}

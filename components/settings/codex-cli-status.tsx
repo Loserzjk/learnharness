@@ -1,0 +1,125 @@
+"use client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { type CodexInstallationStatus, type UserSettings } from "@/src/core";
+import { notifySettingsSaved, useSettingsSaved } from "@/components/settings-signal";
+import { Button } from "@/components/ui/button";
+import { Toggle } from "./controls";
+
+export function codexCliStatusLabel(status: (CodexInstallationStatus & { signedIn?: boolean | null; error?: string }) | null): string {
+	switch (status?.state) {
+		case "not-found": return "Not found";
+		case "meets-minimum": return status.signedIn === false ? "Sign in to Codex CLI in your terminal" : status.signedIn === true ? `Version ${status.version} - signed in` : status.error ?? "Login status could not be checked";
+		case "update-required": return `Update to ${status.minimumVersion} or newer`;
+		default: return "Version could not be checked";
+	}
+}
+
+export function CodexCliInstallationStatus() {
+	const [enabled, setEnabled] = useState(false);
+	const [loaded, setLoaded] = useState(false);
+	const [saving, setSaving] = useState(false);
+	const [error, setError] = useState<string | null>(null);
+	const [status, setStatus] = useState<(CodexInstallationStatus & { signedIn?: boolean | null; error?: string }) | null>(null);
+	const [busy, setBusy] = useState(false);
+	const request = useRef<AbortController | null>(null);
+	const settingsRead = useRef<AbortController | null>(null);
+	const settingsWrite = useRef<AbortController | null>(null);
+
+	const read = useCallback(async () => {
+		settingsRead.current?.abort();
+		const controller = new AbortController();
+		settingsRead.current = controller;
+		setLoaded(false);
+		try {
+			const response = await fetch("/api/settings", { cache: "no-store", signal: controller.signal });
+			if (!response.ok) throw new Error("settings unavailable");
+			const body = await response.json() as { settings: UserSettings | null };
+			if (!controller.signal.aborted) {
+				setEnabled(body.settings?.codexCli?.enabled === true);
+				setLoaded(true);
+				setError(null);
+			}
+		} catch {
+			if (!controller.signal.aborted) setError("Could not load Codex CLI settings.");
+		}
+	}, []);
+	useEffect(() => {
+		void read();
+		return () => { settingsRead.current?.abort(); settingsWrite.current?.abort(); };
+	}, [read]);
+	useSettingsSaved((section) => { if (section === "codexCli") void read(); });
+
+	const save = async (next: boolean) => {
+		const controller = new AbortController();
+		settingsWrite.current = controller;
+		settingsRead.current?.abort();
+		setSaving(true);
+		setError(null);
+		try {
+			const response = await fetch("/api/settings/codexCli", {
+				method: "PUT",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ enabled: next }),
+				signal: controller.signal,
+			});
+			if (!response.ok) throw new Error("settings write failed");
+			const body = await response.json() as { settings: UserSettings };
+			if (typeof body.settings?.codexCli?.enabled !== "boolean") throw new Error("invalid settings response");
+			if (!controller.signal.aborted) {
+				setEnabled(body.settings.codexCli.enabled);
+				notifySettingsSaved("codexCli");
+			}
+		} catch {
+			if (!controller.signal.aborted) setError("Could not save Codex CLI settings.");
+		} finally {
+			if (!controller.signal.aborted) setSaving(false);
+		}
+	};
+
+	const refresh = useCallback(async () => {
+		if (!enabled) return;
+		request.current?.abort();
+		const controller = new AbortController();
+		request.current = controller;
+		setBusy(true);
+		try {
+			const response = await fetch("/api/codex-cli", {
+				cache: "no-store",
+				signal: controller.signal,
+				headers: { "x-learnharness-codex-cli": "1" },
+			});
+			if (!response.ok) throw new Error("status unavailable");
+			const value = await response.json() as CodexInstallationStatus & { signedIn?: boolean | null; error?: string };
+			if (!["not-found", "meets-minimum", "update-required", "version-unchecked"].includes(value.state)
+				|| (value.version !== null && (typeof value.version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(value.version)))) {
+				throw new Error("invalid status");
+			}
+			if (!controller.signal.aborted) setStatus(value);
+		} catch {
+			if (!controller.signal.aborted) setStatus(null);
+		} finally {
+			if (!controller.signal.aborted) setBusy(false);
+		}
+	}, [enabled]);
+	useEffect(() => {
+		if (enabled) void refresh();
+		else { request.current?.abort(); setStatus(null); setBusy(false); }
+		return () => request.current?.abort();
+	}, [enabled, refresh]);
+
+	return <div className="space-y-2" data-testid="codex-cli-installation">
+		<div className="flex items-center gap-3">
+			<span className="font-prose text-(length:--lh-prose-size) text-foreground">Codex CLI</span>
+			<Toggle label="Codex CLI" checked={enabled} disabled={!loaded || saving} onChange={(next) => void save(next)} />
+		</div>
+		{error && <p role="alert" className="text-xs text-error">{error}</p>}
+		{enabled && <>
+			<div className="flex flex-wrap items-center gap-3">
+				<span role="status" className="text-xs text-muted-foreground">{busy ? "Checking…" : codexCliStatusLabel(status)}</span>
+				<Button type="button" size="xs" variant="outline" className="cursor-pointer disabled:cursor-not-allowed" disabled={busy} onClick={() => void refresh()} data-testid="codex-cli-check-again">Check again</Button>
+			</div>
+			<p className="text-xs leading-relaxed text-muted-foreground">Learning sessions are unavailable until Codex tool isolation can be verified.</p>
+			<p className="text-xs leading-relaxed text-muted-foreground">Sign in to <code className="font-mono">codex</code> in your terminal, then select a Codex CLI model for your session.</p>
+		</>}
+	</div>;
+}

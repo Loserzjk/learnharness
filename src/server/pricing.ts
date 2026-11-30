@@ -1,3 +1,4 @@
+import { CODEX_CLI_PROVIDER } from "../core/contracts/codex-cli.ts";
 /** Read-time API-dollar estimates. Pi owns both rates and arithmetic.
  * Catalog resolution is key-independent; no provider dispatch/auth is needed.
  * Never mutate saved native messages: calculateCost mutates its usage.cost.
@@ -14,7 +15,7 @@ function catalogModel(id: string) {
 	const colon = id.indexOf(":");
 	// Native CLI routing determines billing. Adapter zero-rate placeholders
 	// must never become an apparent $0 estimate or subscription classification.
-	if (colon < 0 || isSubscriptionModel(id) || [CLAUDE_CODE_PROVIDER, ANTIGRAVITY_CLI_PROVIDER, CUSTOM_PROVIDER.id].includes(id.slice(0, colon))) return undefined;
+	if (colon < 0 || isSubscriptionModel(id) || [CLAUDE_CODE_PROVIDER, ANTIGRAVITY_CLI_PROVIDER, CODEX_CLI_PROVIDER, CUSTOM_PROVIDER.id].includes(id.slice(0, colon))) return undefined;
 	return piModels().getModel(id.slice(0, colon), id.slice(colon + 1));
 }
 

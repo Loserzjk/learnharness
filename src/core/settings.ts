@@ -1,3 +1,4 @@
+import { CODEX_CLI_PROVIDER } from "./contracts/codex-cli.ts";
 /**
  * THE USER SETTINGS RECORD's shape + sanitizer (settings-storage wave,
  * 2026-09-19): one versioned, DELTA-shaped record at the data-dir seam
@@ -168,12 +169,15 @@ export interface ProviderKeyMissing {
  * (the label prefix varies by provider). */
 const PROVIDER_KEY_MISSING_TAIL = "key is set — add one in Settings → Keys";
 const CLAUDE_CODE_UNAVAILABLE = "Claude Code is unavailable. Enable and set it up in Settings → Providers.";
+const CODEX_CLI_UNAVAILABLE = "Codex CLI is unavailable. Enable and set it up in Settings > Providers.";
 const ANTIGRAVITY_CLI_UNAVAILABLE = "Antigravity CLI is unavailable. Enable and set it up in Settings → Providers.";
 export function providerKeyMissing(provider: string, slots: ModelSlotName[]): ProviderKeyMissing {
 	const label = AUTH_PROVIDER_KEYS.find((p) => p.id === provider)?.label ?? provider;
 	return {
 		error: provider === CLAUDE_CODE_PROVIDER
 			? CLAUDE_CODE_UNAVAILABLE
+			: provider === CODEX_CLI_PROVIDER
+				? CODEX_CLI_UNAVAILABLE
 			: provider === ANTIGRAVITY_CLI_PROVIDER
 				? ANTIGRAVITY_CLI_UNAVAILABLE
 				: `No ${label} ${PROVIDER_KEY_MISSING_TAIL}`,
@@ -187,7 +191,7 @@ export function providerKeyMissing(provider: string, slots: ModelSlotName[]): Pr
  * scary-error) — the envelope's home module owns the string so the
  * writer and the matcher can never drift. */
 export function isProviderKeyRefusal(error: string | undefined): boolean {
-	return !!error && (error.endsWith(PROVIDER_KEY_MISSING_TAIL) || error === CLAUDE_CODE_UNAVAILABLE || error === ANTIGRAVITY_CLI_UNAVAILABLE);
+	return !!error && (error.endsWith(PROVIDER_KEY_MISSING_TAIL) || error === CLAUDE_CODE_UNAVAILABLE || error === ANTIGRAVITY_CLI_UNAVAILABLE || error === CODEX_CLI_UNAVAILABLE);
 }
 /** The typed throw for in-process seams (extraction pipeline) — the
  * ProviderKeyMissing sibling of ModelsNotConfiguredError: callers catch
@@ -534,6 +538,7 @@ export interface UserSettings {
 	claudeCode?: { enabled?: boolean };
 	/** Explicit app-wide opt-in for Antigravity CLI (`agy`); absent/invalid is off. */
 	antigravityCli?: { enabled?: boolean };
+	codexCli?: { enabled?: boolean };
 	agent?: AgentSettings;
 	/** The strong/cheap/vision model slots (model slots wave, 2026-09-20). */
 	models?: ModelsSettings;
@@ -936,6 +941,12 @@ export function sanitizeUserSettings(raw: unknown): UserSettings | null {
 	if (r.antigravityCli !== undefined) {
 		const raw = r.antigravityCli;
 		out.antigravityCli = raw !== null && typeof raw === "object" && !Array.isArray(raw)
+			&& typeof (raw as Record<string, unknown>).enabled === "boolean"
+			? { enabled: (raw as { enabled: boolean }).enabled } : {};
+	}
+	if (r.codexCli !== undefined) {
+		const raw = r.codexCli;
+		out.codexCli = raw !== null && typeof raw === "object" && !Array.isArray(raw)
 			&& typeof (raw as Record<string, unknown>).enabled === "boolean"
 			? { enabled: (raw as { enabled: boolean }).enabled } : {};
 	}
