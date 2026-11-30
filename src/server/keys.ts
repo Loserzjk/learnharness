@@ -1,3 +1,5 @@
+import { codexCliAvailable } from "./codex-cli-config.ts";
+import { CODEX_CLI_PROVIDER } from "../core/contracts/codex-cli.ts";
 /**
  * The auth/keys composition (auth-keys wave, 2026-09-19): the server-side
  * key manager behind GET/PUT/DELETE /api/keys.
@@ -204,6 +206,7 @@ export function providerKeyPresent(provider: string): boolean {
 	// Consulted at admission, not inside already-running agent loops.
 	if (provider === CLAUDE_CODE_PROVIDER) return claudeCodeAvailable();
 	if (provider === ANTIGRAVITY_CLI_PROVIDER) return antigravityCliAvailable();
+	if (provider === CODEX_CLI_PROVIDER) return codexCliAvailable();
 	if (isSubscriptionProvider(provider)) return subscriptionConnected(provider);
 	const info = AUTH_PROVIDER_KEYS.find((p) => p.id === provider);
 	return info ? keyValue(info.envVar) !== undefined : true;

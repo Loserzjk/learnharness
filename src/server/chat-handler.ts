@@ -1,3 +1,4 @@
+import { CODEX_CLI_PROVIDER } from "../core/contracts/codex-cli.ts";
 import type { Usage } from "@earendil-works/pi-ai";
 import {
 	createPracticeAgent,
@@ -103,7 +104,8 @@ import type {CallUsage} from "../core/contracts.ts";
 function connectionBackgroundAllowed(provider: string): boolean {
 	return subscriptionBackgroundAllowed(provider)
 		&& (provider !== CLAUDE_CODE_PROVIDER || providerKeyPresent(provider))
-		&& (provider !== ANTIGRAVITY_CLI_PROVIDER || providerKeyPresent(provider));
+		&& (provider !== ANTIGRAVITY_CLI_PROVIDER || providerKeyPresent(provider))
+		&& (provider !== CODEX_CLI_PROVIDER || providerKeyPresent(provider));
 }
 
 function settlementErrorText(error: unknown): string {

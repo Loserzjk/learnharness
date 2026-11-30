@@ -21,6 +21,8 @@ import { chatGPTStream } from "./chatgpt-stream.ts";
 import type { ChatGPTDispatchLifecycle } from "./chatgpt-request-cycle.ts";
 import { createClaudeCodeProvider } from "./claude-code/provider.ts";
 import { streamClaudeCode } from "./claude-code/stream.ts";
+import { createCodexCliProvider } from "./codex-cli/provider.ts";
+import { streamCodexCli } from "./codex-cli/stream.ts";
 import { createAntigravityCliProvider } from "./antigravity-cli/provider.ts";
 import { streamAntigravityCli } from "./antigravity-cli/stream.ts";
 import { nativeSubscriptionId, nativeSubscriptionModel } from "./subscription-bridge.ts";
@@ -120,6 +122,7 @@ export function piModels() {
 		}
 		collection.setProvider(createClaudeCodeProvider(streamClaudeCode));
 		collection.setProvider(createAntigravityCliProvider(streamAntigravityCli));
+		collection.setProvider(createCodexCliProvider(streamCodexCli));
 	}
 	providerSource?.sync(collection);
 	return collection;
