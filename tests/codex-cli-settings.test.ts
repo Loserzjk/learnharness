@@ -10,6 +10,7 @@ const { PUT } = await import("../app/api/settings/[section]/route.ts");
 const { sanitizeUserSettings } = await import("../src/core/settings.ts");
 const { codexCliAvailable } = await import("../src/server/codex-cli-config.ts");
 const { codexCliInstallationResponse } = await import("../src/server/codex-cli.ts");
+const { inspectCodexRuntime } = await import("../src/server/codex-cli.ts");
 test("Codex CLI can be enabled in settings while unsafe learning execution remains unavailable", async () => {
  const response = await PUT(new Request("http://test/api/settings/codexCli", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: true }) }), { params: Promise.resolve({ section: "codexCli" }) });
  assert.equal(response.status, 200);
@@ -20,4 +21,19 @@ test("Codex CLI can be enabled in settings while unsafe learning execution remai
 test("Codex CLI installation check rejects cross-site requests", async () => {
  const response = await codexCliInstallationResponse(new Request("http://test/api/codex-cli", { headers: { "x-learnharness-codex-cli": "1", "sec-fetch-site": "cross-site" } }));
  assert.equal(response.status, 403);
+});
+
+test("Codex CLI remains unavailable when app-server tool isolation is only configuration evidence", async () => {
+ const result = await inspectCodexRuntime({
+  findBinary: () => "codex",
+  readVersion: async () => "0.172.0",
+  openAppServer: async () => ({
+   probeCompatibility: async () => ({ serverUserAgent: "codex/0.172.0", models: [{ id: "gpt", name: "GPT", reasoningEfforts: [], supportsImages: false }], ephemeralThread: true, dynamicTools: true, toolIsolation: false, isolationEvidence: "configuration-only", cancellation: true }),
+   isSignedIn: async () => true,
+   close: async () => {},
+  } as never),
+ });
+ assert.equal(result.status.state, "protocol-incompatible");
+ assert.match(result.status.message ?? "", /tool isolation/i);
+ assert.deepEqual(result.models, []);
 });
