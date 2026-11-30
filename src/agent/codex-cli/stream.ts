@@ -83,8 +83,12 @@ class Run {
  private threadId = "";
  private workingDirectory?: string;
  private closed = false;
+ private cancelling?: Promise<void>;
  private signal?: AbortSignal;
- private readonly abort = () => { this.turn.fail("Request was aborted", true); this.kill(); };
+ private readonly abort = () => {
+  this.turn.fail("Request was aborted", true);
+  this.cancelling ??= this.interruptAndKill();
+ };
  constructor(readonly app: CodexAppServer, readonly owner: symbol, readonly sessionId: string | undefined, private turn: Turn, private readonly configuration: unknown, private conversation: unknown[], private readonly tools: Set<string>) {}
  async start(model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions | undefined) {
   this.setSignal(options?.signal);
@@ -150,6 +154,20 @@ class Run {
    offerWorkerContinuation(request, { message: parked.message, handoff: owner => { if (this.closed || this.turn !== parked) return; this.setSignal(owner); return () => { if (this.turn === parked) this.kill(); }; } });
   } else this.kill();
   return wait;
+ }
+ private async interruptAndKill(): Promise<void> {
+  if (this.closed) return;
+  const threadId = this.threadId;
+  const turnId = this.currentTurnId;
+  if (threadId && turnId) {
+   try {
+    await Promise.race([
+     this.app.request("turn/interrupt", { threadId, turnId }),
+     new Promise((resolve) => setTimeout(resolve, 1_000)),
+    ]);
+   } catch {}
+  }
+  this.kill();
  }
  canContinue(configuration: unknown, messages: Message[], results: ToolResultMessage[]): boolean {
   return !this.closed && isDeepStrictEqual(configuration, this.configuration) && results.length === 1 && results[0]?.toolCallId === this.toolCallIds[0] && isDeepStrictEqual(conversationForReuse(messages.slice(0, -1)), this.conversation);
