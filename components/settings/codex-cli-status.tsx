@@ -13,7 +13,7 @@ export function codexCliStatusLabel(status: (CodexInstallationStatus & { signedI
 		case "update-required": return `Update to ${status.minimumVersion} or newer`;
 		case "protocol-incompatible": return status.message ?? "Codex App Server protocol is incompatible";
 		case "not-signed-in": return "Sign in to Codex CLI in your terminal";
-		case "available": return `Version ${status.version} · ready`;
+		case "available": return status.version ? `Version ${status.version} · ready` : "Codex CLI ready";
 		default: return "Version could not be checked";
 	}
 }
