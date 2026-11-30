@@ -1,4 +1,4 @@
 import { settingsStore } from "../store/settings.ts";
+import { getCodexModels } from "../agent/codex-cli/provider.ts";
 export function codexCliEnabled(): boolean { return settingsStore.readSettings()?.codexCli?.enabled === true; }
-// Fail closed until App Server can isolate user MCP configuration and instructions.
-export function codexCliAvailable(): boolean { return false; }
+export function codexCliAvailable(): boolean { return codexCliEnabled() && getCodexModels().length > 0; }

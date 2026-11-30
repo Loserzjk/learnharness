@@ -7,9 +7,13 @@ import { Toggle } from "./controls";
 
 export function codexCliStatusLabel(status: (CodexInstallationStatus & { signedIn?: boolean | null; error?: string }) | null): string {
 	switch (status?.state) {
+		case "disabled": return "Disabled";
 		case "not-found": return "Not found";
 		case "meets-minimum": return status.signedIn === false ? "Sign in to Codex CLI in your terminal" : status.signedIn === true ? `Version ${status.version} - signed in` : status.error ?? "Login status could not be checked";
 		case "update-required": return `Update to ${status.minimumVersion} or newer`;
+		case "protocol-incompatible": return status.message ?? "Codex App Server protocol is incompatible";
+		case "not-signed-in": return "Sign in to Codex CLI in your terminal";
+		case "available": return `Version ${status.version} · ready`;
 		default: return "Version could not be checked";
 	}
 }
@@ -90,7 +94,7 @@ export function CodexCliInstallationStatus() {
 			});
 			if (!response.ok) throw new Error("status unavailable");
 			const value = await response.json() as CodexInstallationStatus & { signedIn?: boolean | null; error?: string };
-			if (!["not-found", "meets-minimum", "update-required", "version-unchecked"].includes(value.state)
+			if (!["disabled", "not-found", "meets-minimum", "update-required", "version-unchecked", "protocol-incompatible", "not-signed-in", "available"].includes(value.state)
 				|| (value.version !== null && (typeof value.version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(value.version)))) {
 				throw new Error("invalid status");
 			}

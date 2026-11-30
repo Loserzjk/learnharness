@@ -6,8 +6,19 @@ import { externalCliEnv } from "../../core/auth-env.ts";
 type RpcId = string | number;
 type RpcMessage = Record<string, unknown>;
 type Child = Pick<ChildProcessWithoutNullStreams, "stdin" | "stdout" | "stderr" | "once" | "kill">;
+class AppServerRequestError extends Error {
+	constructor(message: string, readonly code: number | undefined) { super(message); }
+}
 export type SpawnAppServer = (binary: string, args: string[], options: SpawnOptions) => Child;
 export type CodexAppModel = { id: string; name: string; reasoningEfforts: string[]; supportsImages: boolean };
+export type CodexCompatibility = {
+	serverUserAgent: string;
+	models: CodexAppModel[];
+	ephemeralThread: true;
+	dynamicTools: true;
+	toolIsolation: true;
+	cancellation: true;
+};
 export interface CodexAppServer {
 	request<T = unknown>(method: string, params?: unknown): Promise<T>;
 	notify(method: string, params?: unknown): void;
@@ -16,6 +27,7 @@ export interface CodexAppServer {
 	onRequest(handler: (method: string, params: unknown) => Promise<unknown>): () => void;
 	listModels(): Promise<CodexAppModel[]>;
 	isSignedIn(): Promise<boolean>;
+	probeCompatibility(): Promise<CodexCompatibility>;
 	close(): Promise<void>;
 }
 
@@ -29,6 +41,7 @@ function key(id: RpcId): string {
 class JsonRpcAppServer implements CodexAppServer {
 	private id = 0;
 	private closed = false;
+	private handshake?: { userAgent: string; codexHome: string };
 	private pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
 	private exitListeners = new Set<(error: Error) => void>();
 	private listeners = new Set<(method: string, params: unknown) => void>();
@@ -46,11 +59,63 @@ class JsonRpcAppServer implements CodexAppServer {
 	}
 
 	async initialize(): Promise<void> {
-		await this.request("initialize", {
+		const result = await this.request<{ userAgent?: unknown; codexHome?: unknown; platformFamily?: unknown; platformOs?: unknown }>("initialize", {
 			clientInfo: { name: "learnharness", title: "LearnHarness", version: "0.7.0" },
 			capabilities: { experimentalApi: true, requestAttestation: false },
 		});
+		if (!result || typeof result.userAgent !== "string" || !result.userAgent.trim()
+			|| typeof result.codexHome !== "string" || !result.codexHome.trim()
+			|| typeof result.platformFamily !== "string" || !result.platformFamily.trim()
+			|| typeof result.platformOs !== "string" || !result.platformOs.trim()) {
+			throw new Error("Codex App Server protocol handshake was incompatible");
+		}
+		this.handshake = { userAgent: result.userAgent, codexHome: result.codexHome };
 		this.notify("initialized");
+	}
+
+	async probeCompatibility(): Promise<CodexCompatibility> {
+		const handshake = this.handshake;
+		if (!handshake) throw new Error("Codex App Server protocol handshake is unavailable");
+		const models = await this.listModels();
+		if (models.length === 0) throw new Error("Codex App Server is incompatible: model/list returned no usable model metadata");
+		const result = await this.request<{
+			thread?: { id?: unknown; ephemeral?: unknown };
+			instructionSources?: unknown;
+			approvalPolicy?: unknown;
+			sandbox?: { type?: unknown; networkAccess?: unknown };
+		}>("thread/start", {
+			model: models[0]!.id,
+			cwd: tmpdir(),
+			ephemeral: true,
+			approvalPolicy: "never",
+			sandbox: "read-only",
+			dynamicTools: [],
+		});
+		const thread = result?.thread;
+		if (!thread || typeof thread.id !== "string" || !thread.id || thread.ephemeral !== true
+			|| !Array.isArray(result.instructionSources) || result.approvalPolicy !== "never"
+			|| !result.sandbox || result.sandbox.type !== "readOnly" || result.sandbox.networkAccess !== false) {
+			throw new Error("Codex App Server is incompatible: thread/start did not return a thread id");
+		}
+		const mcp = await this.request<{ data?: unknown; nextCursor?: unknown }>("mcpServerStatus/list", { threadId: thread.id, detail: "full" });
+		if (!Array.isArray(mcp.data) || mcp.data.length !== 0 || mcp.nextCursor !== null) {
+			throw new Error("Codex App Server is incompatible: configured MCP tools could not be proven disabled");
+		}
+		try {
+			await this.request("turn/interrupt", { threadId: thread.id, turnId: "learnharness-compatibility-probe-no-turn" });
+		} catch (error) {
+			if (!(error instanceof AppServerRequestError) || error.code === -32601) {
+				throw new Error("Codex App Server is incompatible: turn/interrupt support could not be verified");
+			}
+		}
+		return {
+			serverUserAgent: handshake.userAgent,
+			models,
+			ephemeralThread: true,
+			dynamicTools: true,
+			toolIsolation: true,
+			cancellation: true,
+		};
 	}
 
 	request<T = unknown>(method: string, params?: unknown): Promise<T> {
@@ -106,11 +171,18 @@ class JsonRpcAppServer implements CodexAppServer {
 			const result = await this.request<{ data?: unknown; nextCursor?: unknown }>("model/list", params);
 			if (!Array.isArray(result.data)) throw new Error("Codex App Server returned an invalid model page");
 			for (const raw of result.data) {
-				if (!raw || typeof raw !== "object") continue;
+				if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Codex App Server returned invalid model metadata");
 				const row = raw as {
-					id?: unknown; displayName?: unknown; hidden?: unknown; inputModalities?: unknown;
-					supportedReasoningEfforts?: unknown;
+					id?: unknown; displayName?: unknown; hidden?: unknown; inputModalities?: unknown; model?: unknown;
+					defaultReasoningEffort?: unknown; supportedReasoningEfforts?: unknown;
 				};
+				if (typeof row.id !== "string" || !row.id || typeof row.displayName !== "string"
+					|| typeof row.model !== "string" || !Array.isArray(row.inputModalities)
+					|| !row.inputModalities.every((value) => typeof value === "string")
+					|| typeof row.defaultReasoningEffort !== "string"
+					|| !Array.isArray(row.supportedReasoningEfforts) || typeof row.hidden !== "boolean") {
+					throw new Error("Codex App Server returned incomplete model metadata");
+				}
 				if (row.hidden === true || typeof row.id !== "string" || !row.id || seen.has(row.id)) continue;
 				seen.add(row.id);
 				const efforts = Array.isArray(row.supportedReasoningEfforts)
@@ -127,7 +199,8 @@ class JsonRpcAppServer implements CodexAppServer {
 					supportsImages: Array.isArray(row.inputModalities) && row.inputModalities.includes("image"),
 				});
 			}
-			if (typeof result.nextCursor !== "string" || !result.nextCursor) return models;
+				if (result.nextCursor === null) return models;
+				if (typeof result.nextCursor !== "string" || !result.nextCursor) throw new Error("Codex App Server returned an invalid model cursor");
 			if (cursors.has(result.nextCursor)) throw new Error("Codex App Server repeated a model cursor");
 			cursors.add(result.nextCursor);
 			cursor = result.nextCursor;
@@ -189,8 +262,11 @@ class JsonRpcAppServer implements CodexAppServer {
 		this.pending.delete(requestKey);
 		clearTimeout(pending.timer);
 		if (message.error && typeof message.error === "object") {
-			const error = message.error as { message?: unknown };
-			pending.reject(new Error(typeof error.message === "string" ? error.message : "Codex App Server request failed"));
+			const error = message.error as { code?: unknown; message?: unknown };
+			pending.reject(new AppServerRequestError(
+				typeof error.message === "string" ? error.message : "Codex App Server request failed",
+				typeof error.code === "number" ? error.code : undefined,
+			));
 		} else {
 			pending.resolve(message.result);
 		}

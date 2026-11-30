@@ -1,8 +1,32 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { tmpdir } from "node:os";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { openCodexAppServer, type CodexAppServer } from "../src/agent/codex-cli/app-server.ts";
+
+const INITIALIZE_RESPONSE = {
+	userAgent: "codex-app-server/0.172.0",
+	codexHome: "C:\\Users\\learner\\.codex",
+	platformFamily: "windows",
+	platformOs: "windows",
+} as const;
+const THREAD_START_RESPONSE = {
+	thread: { id: "probe-thread", ephemeral: true },
+	model: "gpt-test-1",
+	modelProvider: "openai",
+	serviceTier: null,
+	disabledPluginIds: [],
+	cwd: "C:\\Temp",
+	runtimeWorkspaceRoots: [],
+	instructionSources: [],
+	approvalPolicy: "never",
+	approvalsReviewer: { mode: "none" },
+	sandbox: { type: "readOnly", networkAccess: false },
+	activePermissionProfile: null,
+	reasoningEffort: "medium",
+	multiAgentMode: "explicitRequestOnly",
+} as const;
 
 class ControlledAppServerProcess extends EventEmitter {
 	readonly stdin = new PassThrough();
@@ -13,9 +37,17 @@ class ControlledAppServerProcess extends EventEmitter {
 	readonly killed: string[] = [];
 	private pending = "";
 	private modelPage = 0;
+	private mcpServers: unknown[] = [];
+	private interruptAvailable = true;
 
-	constructor() {
+	constructor(
+		private readonly initializeResult: unknown = INITIALIZE_RESPONSE,
+		private readonly threadStartResult: unknown = THREAD_START_RESPONSE,
+		options: { mcpServers?: unknown[]; interruptAvailable?: boolean } = {},
+	) {
 		super();
+		this.mcpServers = options.mcpServers ?? [];
+		this.interruptAvailable = options.interruptAvailable ?? true;
 		this.stdin.on("data", (chunk: Buffer) => {
 			this.pending += chunk.toString("utf8");
 			for (;;) {
@@ -42,6 +74,15 @@ class ControlledAppServerProcess extends EventEmitter {
 		if (message.id === undefined) return;
 		this.requests.push({ method: message.method!, params: message.params });
 		let result: unknown = {};
+		if (message.method === "initialize") result = this.initializeResult;
+		if (message.method === "thread/start") result = this.threadStartResult;
+		if (message.method === "mcpServerStatus/list") result = { data: this.mcpServers, nextCursor: null };
+		if (message.method === "turn/interrupt") {
+			this.stdout.write(`${JSON.stringify(this.interruptAvailable
+				? { jsonrpc: "2.0", id: message.id, error: { code: -32004, message: "Turn not found" } }
+				: { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } })}\n`);
+			return;
+		}
 		if (message.method === "model/list") {
 			const params = message.params as { cursor?: string };
 			if (params.cursor === "page-2") {
@@ -59,7 +100,7 @@ class ControlledAppServerProcess extends EventEmitter {
 
 function model(id: string, displayName: string) {
 	return {
-		id, model: id, displayName, description: "", upgrade: null, upgradeInfo: null, availabilityNux: null,
+			id, model: id, displayName, description: "", upgrade: null, upgradeInfo: null, availabilityNux: null,
 		modelSpecialty: null, hidden: false, supportedReasoningEfforts: [{ reasoningEffort: "medium", description: null }],
 		defaultReasoningEffort: "medium", inputModalities: ["text"], supportsPersonality: false,
 		multiAgentVersion: null, additionalSpeedTiers: [], serviceTiers: [], defaultServiceTier: null,
@@ -79,6 +120,58 @@ async function fixture() {
 	});
 	return { app, child, spawnCalls };
 }
+
+test("compatible App Server proves the required protocol methods and capabilities", async () => {
+	const { app, child } = await fixture();
+	try {
+		assert.deepEqual(await app.probeCompatibility(), {
+			serverUserAgent: "codex-app-server/0.172.0",
+			models: [
+				{ id: "gpt-test-1", name: "Reasoning One", reasoningEfforts: ["medium"], supportsImages: false },
+				{ id: "gpt-test-2", name: "Reasoning Two", reasoningEfforts: ["medium"], supportsImages: false },
+			],
+			ephemeralThread: true,
+			dynamicTools: true,
+			toolIsolation: true,
+			cancellation: true,
+		});
+		assert.deepEqual(child.requests.filter((request) => ["initialize", "thread/start", "model/list", "mcpServerStatus/list", "turn/interrupt"].includes(request.method)).map((request) => request.method), ["initialize", "model/list", "model/list", "thread/start", "mcpServerStatus/list", "turn/interrupt"]);
+		assert.deepEqual(child.requests.find((request) => request.method === "thread/start")?.params, {
+			model: "gpt-test-1", cwd: tmpdir(), ephemeral: true, approvalPolicy: "never", sandbox: "read-only", dynamicTools: [],
+		});
+	} finally {
+		await app.close();
+	}
+});
+
+test("App Server handshake fails closed when a required capability is missing", async () => {
+	const child = new ControlledAppServerProcess({ ...INITIALIZE_RESPONSE, codexHome: undefined });
+	await assert.rejects(
+		openCodexAppServer({ binary: "C:\\Codex\\codex.exe", spawnProcess: (() => child) as never }),
+		/error|handshake/i,
+	);
+});
+
+test("compatibility probe fails closed when thread/start cannot prove its response", async () => {
+	const child = new ControlledAppServerProcess(INITIALIZE_RESPONSE, { ...THREAD_START_RESPONSE, thread: { id: "probe-thread", ephemeral: false } });
+	const app = await openCodexAppServer({ binary: "C:\\Codex\\codex.exe", spawnProcess: (() => child) as never });
+	try { await assert.rejects(app.probeCompatibility(), /thread\/start|thread id/i); }
+	finally { await app.close(); }
+});
+
+test("compatibility remains unavailable when an MCP tool surface is reported", async () => {
+	const child = new ControlledAppServerProcess(INITIALIZE_RESPONSE, THREAD_START_RESPONSE, { mcpServers: [{ name: "configured", tools: { shell: {} } }] });
+	const app = await openCodexAppServer({ binary: "C:\\Codex\\codex.exe", spawnProcess: (() => child) as never });
+	try { await assert.rejects(app.probeCompatibility(), /configured MCP tools/i); }
+	finally { await app.close(); }
+});
+
+test("compatibility remains unavailable when turn/interrupt is unsupported", async () => {
+	const child = new ControlledAppServerProcess(INITIALIZE_RESPONSE, THREAD_START_RESPONSE, { interruptAvailable: false });
+	const app = await openCodexAppServer({ binary: "C:\\Codex\\codex.exe", spawnProcess: (() => child) as never });
+	try { await assert.rejects(app.probeCompatibility(), /turn\/interrupt support/i); }
+	finally { await app.close(); }
+});
 
 test("App Server startup uses stdio and disables native tools and configured MCP servers", async () => {
 	const { app, child, spawnCalls } = await fixture();
