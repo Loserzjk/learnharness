@@ -1,17 +1,33 @@
 import { isDeepStrictEqual } from "node:util";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { mkdtemp, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createAssistantMessageEventStream, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type StreamFunction, type ToolResultMessage, type ToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
 import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import { addLiveProcess, getLiveProcess, removeLiveProcess } from "../claude-code/live-processes.ts";
 import { configurationForReuse, conversationForReuse } from "../claude-code/reuse-context.ts";
 import { offerWorkerContinuation } from "../worker-request-admission.ts";
-import type { CodexAppServer } from "./app-server.ts";
+import { openCodexAppServer, type CodexAppServer } from "./app-server.ts";
+import { getCodexBinary } from "./binary.ts";
 
 type CodexInput =
 	| { type: "text"; text: string; text_elements: [] }
 	| { type: "image"; url: string };
+
+function globalCodexHome(): string {
+	return resolve(process.env.CODEX_HOME || join(homedir(), ".codex"));
+}
+
+function instructionSourcesAreGlobal(sources: unknown): sources is string[] {
+	if (!Array.isArray(sources)) return false;
+	const root = globalCodexHome();
+	return sources.every((source) => {
+		if (typeof source !== "string" || !isAbsolute(source)) return false;
+		const path = resolve(source);
+		const rel = relative(root, path);
+		return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+	});
+}
 
 function appendMessageParts(out: CodexInput[], label: string, content: string | readonly { type: string; text?: string; data?: string; mimeType?: string }[]): void {
 	if (typeof content === "string") {
@@ -108,7 +124,7 @@ class Run {
   if (this.closed) return;
   if (!started?.thread || typeof started.thread.id !== "string" || !started.thread.id || started.thread.ephemeral !== true) throw new Error("Codex App Server did not create an ephemeral thread.");
   this.threadId = started.thread.id;
-  if (!Array.isArray(started.instructionSources) || started.instructionSources.length !== 0) throw new Error("Codex CLI loaded external instructions; the learning request was stopped.");
+  if (!instructionSourcesAreGlobal(started.instructionSources)) throw new Error("Codex CLI loaded project-level instructions; the learning request was stopped.");
   const seen = new Set<string>(); let cursor: string | undefined;
   for (let page = 0; ; page++) {
    if (page >= 100) throw new Error("Could not verify Codex CLI tool isolation.");
@@ -196,8 +212,24 @@ export function createCodexCliStreamFunction(open: OpenCodex): StreamFunction<Ap
   return stream;
  };
 }
-// Disabled until ordinary learning turns can exclude configured native capabilities
-// and user instructions without altering the user's Codex credentials.
-export const streamCodexCli = createCodexCliStreamFunction(async () => {
- throw new Error("Codex CLI learning is unavailable until tool isolation can be verified.");
-});
+/** Open one production app-server only after the same compatibility gate used
+ * by the installation check. A future Codex release must expose effective
+ * tool-surface evidence before ordinary learning turns are admitted. */
+async function openProductionCodex(): Promise<CodexAppServer> {
+ const binary = getCodexBinary();
+ if (!binary) throw new Error("Codex CLI executable was not found.");
+ const app = await openCodexAppServer({ binary });
+ try {
+  const compatibility = await app.probeCompatibility();
+  if (!compatibility.toolIsolation || compatibility.isolationEvidence !== "effective-tool-surface") {
+   throw new Error("Codex App Server tool isolation could not be verified.");
+  }
+  if (!await app.isSignedIn()) throw new Error("Codex CLI is not signed in.");
+  return app;
+ } catch (error) {
+  await app.close();
+  throw error;
+ }
+}
+
+export const streamCodexCli = createCodexCliStreamFunction(openProductionCodex);

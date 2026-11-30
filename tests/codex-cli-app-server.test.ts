@@ -140,7 +140,10 @@ test("compatible App Server proves the required protocol methods and capabilitie
 		});
 		assert.deepEqual(child.requests.filter((request) => ["initialize", "thread/start", "model/list", "mcpServerStatus/list", "turn/interrupt"].includes(request.method)).map((request) => request.method), ["initialize", "model/list", "model/list", "thread/start", "mcpServerStatus/list", "turn/interrupt"]);
 		assert.deepEqual(child.requests.find((request) => request.method === "thread/start")?.params, {
-			model: "gpt-test-1", cwd: tmpdir(), ephemeral: true, approvalPolicy: "never", sandbox: "read-only", dynamicTools: [],
+			model: "gpt-test-1", cwd: tmpdir(), ephemeral: true, approvalPolicy: "never", sandbox: "read-only", dynamicTools: [{
+				type: "function", name: "__learnharness_compatibility_probe", description: "Compatibility probe; never call this tool.",
+				inputSchema: { type: "object", properties: {}, additionalProperties: false },
+			}],
 		});
 	} finally {
 		await app.close();

@@ -90,7 +90,12 @@ class JsonRpcAppServer implements CodexAppServer {
 			ephemeral: true,
 			approvalPolicy: "never",
 			sandbox: "read-only",
-			dynamicTools: [],
+			dynamicTools: [{
+				type: "function",
+				name: "__learnharness_compatibility_probe",
+				description: "Compatibility probe; never call this tool.",
+				inputSchema: { type: "object", properties: {}, additionalProperties: false },
+			}],
 		});
 		const thread = result?.thread;
 		if (!thread || typeof thread.id !== "string" || !thread.id || thread.ephemeral !== true
