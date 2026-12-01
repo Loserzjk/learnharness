@@ -56,6 +56,7 @@ import {
 	firstSourceTextParts,
 	cliContextWindowOf,
 	derivePaperOutlineStatuses,
+	isPaperContinueReady,
 	latestPaperOutline,
 	messageAnchorId,
 	sideEntryPoints,
@@ -645,7 +646,7 @@ export function Chat({
 	// A pending question can never precede its phase's seam in the transcript (the teacher's turn
 	// ends at the question call), so the session's current phase IS the
 	// question's phase.
-	const requiresReveal = pendingPlugin ? pendingPlugin.variant === "teach" && pendingPlugin.input.type === "check" : pending !== null && questionNeedsReveal(pending.tool, pending.input, phaseAt3(messages));
+	const requiresReveal = pendingPlugin ? pendingPlugin.variant === "teach" && pendingPlugin.input.type === "check" : pending !== null && questionNeedsReveal(pending.tool, pending.input, kind === "paper" ? "teach" : phaseAt3(messages));
 
 	/* The READING-THINKING channel (owner 2026-10-03): a draft field for
 	 * thinking while reading the teaching prose, mounted while a check waits
@@ -1143,21 +1144,6 @@ export function Chat({
 					(b, contentIndex) => b.type === "toolCall" && !!practiceProblemForCall(nativeMessages, { messageId: m.id, contentIndex, toolCallId: b.id, toolName: b.name }),
 				),
 		);
-	const sendNext = useCallback(() => {
-		if (!nextReady || submissionRunner.occupied) return;
-		if (pendingTextInput) { void prepareText(); return; }
-		void send({ type: "next" });
-	}, [nextReady, send, submissionRunner, pendingTextInput]);
-
-	/* ENTER FROM ANYWHERE (owner round 16 refinement, 2026-10-06 —
-	 * keyboard-first): the move-on must not require composer focus. The
-	 * window-level Enter (typing surfaces and buttons excluded — a
-	 * focused composer/button keeps its own lane, so no double fire)
-	 * fires the signal from body focus, a scroll, anywhere. sendNext
-	 * self-guards on nextReady, so the listener is inert outside the
-	 * pause — the dock-mounted listeners are gone by then (docks unmount
-	 * when nothing is active; the two never overlap). */
-	useEnterSubmits(sendNext, sessionFindScopeRef);
 
 	const syncFromServer = useCallback(async () => {
 		const record = await readRecord().catch(() => undefined);
@@ -1293,6 +1279,33 @@ export function Chat({
 		() => (paperOutline ? derivePaperOutlineStatuses(paperOutline, messages) : null),
 		[paperOutline, messages],
 	);
+
+	const paperContinueReady = isPaperContinueReady({
+		kind,
+		paperStatus: paperState?.status,
+		hasPendingQuestion: !!pending || pluginOwnsDock,
+		busy,
+		compacting,
+		hasAssistantTurn: nativeMessages.some((m) => m.role === "assistant"),
+		outline: paperOutline ?? undefined,
+		statuses: paperOutlineStatuses ?? undefined,
+	});
+	const continueReady = nextReady || paperContinueReady;
+	const sendNext = useCallback(() => {
+		if (!continueReady || submissionRunner.occupied) return;
+		if (pendingTextInput) { void prepareText(); return; }
+		void send({ type: paperContinueReady ? "paper-continue" : "next" });
+	}, [continueReady, paperContinueReady, send, submissionRunner, pendingTextInput]);
+
+	/* ENTER FROM ANYWHERE (owner round 16 refinement, 2026-10-06 —
+	 * keyboard-first): the move-on must not require composer focus. The
+	 * window-level Enter (typing surfaces and buttons excluded — a
+	 * focused composer/button keeps its own lane, so no double fire)
+	 * fires the signal from body focus, a scroll, anywhere. sendNext
+	 * self-guards on continueReady, so the listener is inert outside the
+	 * pause — the dock-mounted listeners are gone by then (docks unmount
+	 * when nothing is active; the two never overlap). */
+	useEnterSubmits(sendNext, sessionFindScopeRef);
 	const submitPaperJump = useCallback(
 		(sectionId: string) => {
 			if (busy || pending || pluginOwnsDock) return;
@@ -1888,6 +1901,17 @@ export function Chat({
 													</div>
 												);
 											}
+											case "data-paper-continue":
+												return (
+													<div
+														key={pi}
+														data-testid="paper-continue-line"
+														className="my-4 flex items-center justify-center gap-1.5 font-ui text-xs font-medium tracking-wide text-muted-foreground"
+													>
+														<ArrowRightIcon className="size-3" />
+														继续 / 下一节
+													</div>
+												);
 											default:
 												return null;
 										}
@@ -2202,9 +2226,17 @@ export function Chat({
 							// The pause affordance (owner round 16): the placeholder
 							// IS the hint — empty state, exactly where Enter-on-empty
 							// applies.
-							nextProblem={nextReady}
+							nextProblem={continueReady}
 							onNext={sendNext}
-							placeholder={nextReady ? "Ask anything, or press Enter for the next one." : undefined}
+							nextLabel={paperContinueReady ? "继续 / 下一节" : undefined}
+							nextTestId={paperContinueReady ? "paper-continue-button" : undefined}
+							placeholder={
+								nextReady
+									? "Ask anything, or press Enter for the next one."
+									: paperContinueReady
+										? "随时输入追问，或按 Enter 继续 / 下一节…"
+										: undefined
+							}
 						/>
 					}
 					onSubmitAnswer={(output) => {

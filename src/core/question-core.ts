@@ -267,6 +267,17 @@ export const quizInputObject = Type.Object({
 	...quizInputBase.properties,
 });
 
+export const paperQuizInputObject = Type.Object({
+	type: predictCheckType,
+	sectionId: Type.String({
+		description:
+			"REQUIRED paper-outline section id this check is about — must EXACTLY match one of this session's " +
+			"paper_set_outline sectionIds (validated at call time; a mismatched id is rejected back to you). " +
+			"For off-outline preference questions (such as opening background calibration or appendix opt-in), use ask_user_question.",
+	}),
+	...quizInputBase.properties,
+});
+
 /** The PROBE-side quiz declaration: the shared authoring contract, no
  *  nodeId and no `type` field at all — the session's map doesn't exist
  *  yet, and probing has exactly ONE question role (owner 2026-10-03: the
@@ -332,6 +343,17 @@ export const explainInputObject = Type.Object({
 			"where the map stands; earlier ones count as visited). A node takes as many questions as it deserves: stay on " +
 			"one node for as many turns as the understanding needs — one reasoning step at a time, never rush forward. " +
 			"For off-map checks use ask_user_question.",
+	}),
+	...explainInputBase.properties,
+});
+
+export const paperExplainInputObject = Type.Object({
+	type: predictCheckType,
+	sectionId: Type.String({
+		description:
+			"REQUIRED paper-outline section id this check is about — must EXACTLY match one of this session's " +
+			"paper_set_outline sectionIds (validated at call time; a mismatched id is rejected back to you). " +
+			"For off-outline preference questions (such as opening background calibration or appendix opt-in), use ask_user_question.",
 	}),
 	...explainInputBase.properties,
 });

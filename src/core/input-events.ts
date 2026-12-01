@@ -41,6 +41,7 @@ import {
 	danglingQuestionOf,
 	newAnswerResult,
 	newNextMessage,
+	newPaperContinueMessage,
 	newPaperJumpMessage,
 	newProblemDismissedMarker,
 	newThinkingMessage,
@@ -50,6 +51,7 @@ import {
 	pluginQuestionCallsOf,
 	pendingProblemDismissalOf,
 } from "./native-messages.ts";
+import { derivePaperOutlineStatusesLh, isPaperOutlineComplete } from "./paper-outline.ts";
 import { QUESTION_TOOLS, toolQuestionKind } from "./pending.ts";
 import { isPluginQuestionJson, type JsonValue, type PluginQuestionOccurrence } from "./plugin-questions.ts";
 import { preparePluginProblemSubmissionImages, type PluginProblemSubmissionImages } from "./plugin-submissions.ts";
@@ -83,7 +85,11 @@ export type ChatInput =
 	 *  section in the hierarchical reading outline when idle and no check
 	 *  is pending switches the active reading section while preserving
 	 *  remaining upcoming sections. */
-	| { type: "paper-jump"; sectionId: string };
+	| { type: "paper-jump"; sectionId: string }
+	/** Paper deep-reading one-click continue (Ticket 05): advances to the
+	 *  next logical block or section when idle, main paper is ready, no check
+	 *  is pending, and reading is not yet finished. */
+	| { type: "paper-continue" };
 
 /** A wake-pipeline steer delivery — same turn composition, server-origin.
  *  Wave C (2026-09-26): the idle wake carries EVERY queued marker as its
@@ -295,6 +301,8 @@ export function parseChatInput(input: unknown): ChatInput {
 			}
 			return { type: "paper-jump", sectionId: i.sectionId.trim() };
 		}
+		case "paper-continue":
+			return { type: "paper-continue" };
 		default:
 			throw new ChatInputError(`unknown input type: ${String(i.type)}`);
 	}
@@ -370,6 +378,24 @@ export function inputAppends(
 				throw new ChatInputError(`Unknown paper outline section: ${input.sectionId}`);
 			}
 			return [...dismissalConclusion(record), newPaperJumpMessage(section)];
+		}
+		case "paper-continue": {
+			if (record.kind !== "paper") {
+				throw new ChatInputError("paper-continue input is a paper-session affordance");
+			}
+			if (record.paper?.status !== "ready") {
+				throw new ChatInputError("Main paper is not ready yet");
+			}
+			if (danglingQuestionOf(record.messages)) {
+				throw new ChatInputError("Answer or dismiss the pending question before continuing");
+			}
+			if (record.paper.outline) {
+				const statuses = derivePaperOutlineStatusesLh(record.paper.outline, record.messages);
+				if (isPaperOutlineComplete(record.paper.outline, statuses)) {
+					throw new ChatInputError("Paper reading is already finished");
+				}
+			}
+			return [...dismissalConclusion(record), newPaperContinueMessage()];
 		}
 	}
 }

@@ -496,6 +496,14 @@ function projectMarker(marker: LhMarkerMessage, out: LhViewMessage[]): void {
 			});
 			return;
 		}
+		case "paper-continue": {
+			out.push({
+				id: marker.id,
+				role: "user",
+				parts: [{ type: "data-paper-continue", id: `pc_${marker.id}`, data: null }],
+			});
+			return;
+		}
 		case "side-question":
 		case "side-question-told":
 			// Raw context entries do not split the teaching segment or render

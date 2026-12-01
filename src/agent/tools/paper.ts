@@ -7,7 +7,13 @@ import { createPaperOutline, PaperOutlineError } from "../../core/paper-outline.
 import type { EnabledTools } from "../../core/pending.ts";
 import type { ChatStore, JobStore } from "../../core/ports.ts";
 import type { MineruPageEntry } from "../subagents/mineru.ts";
-import { serverExecute } from "../tool-execute.ts";
+import {
+	explainInputProblems,
+	paperExplainInputObject,
+	paperQuizInputObject,
+	quizInputProblems,
+} from "../../core/question-core.ts";
+import { invalidInputResult, questionResult, serverExecute } from "../tool-execute.ts";
 import { filterEnabledTools } from "../../core/pending.ts";
 import { resolveSourcePath } from "./fs-shared.ts";
 import { findTool } from "./find.ts";
@@ -16,7 +22,14 @@ import { lsTool } from "./ls.ts";
 import { readTool } from "./read.ts";
 import { healToolRecord } from "./heal.ts";
 import { jobTools, type JobToolContext } from "./jobs.ts";
-import { askUserQuestionTool } from "../tools.ts";
+import {
+	askUserQuestionTool,
+	explainDescription,
+	prepareQuestionArguments,
+	quizDescription,
+	quizMechanics,
+	withoutMechanics,
+} from "../tools.ts";
 import { createShowImageTool } from "./show-image.ts";
 
 export interface PaperToolContext {
@@ -243,6 +256,56 @@ const paperAdvanceSectionInput = Type.Object({
 	action: Type.Optional(Type.Union([Type.Literal("enter"), Type.Literal("complete")], { description: "'enter' (default) sets this section as current; 'complete' marks it visited." })),
 });
 
+function sectionIdProblem(ctx: Pick<PaperToolContext, "chatId" | "chatStore">, sectionId: string): string | null {
+	const record = ctx.chatStore.getChat(ctx.chatId);
+	const known = record?.paper?.outline?.sections.map((s) => s.id) ?? [];
+	if (!known.includes(sectionId)) {
+		return (
+			`sectionId "${sectionId}" matches no section in this session's reading outline. ` +
+			(known.length > 0
+				? `Copy one of your paper_set_outline sectionIds exactly (${known.slice(0, 5).join(", ")}${known.length > 5 ? ", …" : ""}).`
+				: "No reading outline exists yet — call paper_set_outline before posing understanding checks.")
+		);
+	}
+	return null;
+}
+
+function paperQuizToolFor(ctx: Pick<PaperToolContext, "chatId" | "chatStore">): AgentTool<typeof paperQuizInputObject> {
+	return {
+		name: "quiz",
+		label: "quiz",
+		description: quizDescription({ name: "quiz", nodeId: false, types: true, positionField: "sectionId" }),
+		parameters: paperQuizInputObject,
+		prepareArguments: prepareQuestionArguments,
+		executionMode: "sequential",
+		execute: async (_toolCallId, input) => {
+			const problems = [...quizInputProblems(input)];
+			const sectionProblem = sectionIdProblem(ctx, input.sectionId);
+			if (sectionProblem) problems.push(sectionProblem);
+			if (problems.length > 0) return invalidInputResult("quiz", problems);
+			return questionResult();
+		},
+	};
+}
+
+function paperExplainToolFor(ctx: Pick<PaperToolContext, "chatId" | "chatStore">): AgentTool<typeof paperExplainInputObject> {
+	return {
+		name: "explain",
+		label: "explain",
+		description: explainDescription("explain", false, "sectionId"),
+		parameters: paperExplainInputObject,
+		prepareArguments: prepareQuestionArguments,
+		executionMode: "sequential",
+		execute: async (_toolCallId, input) => {
+			const problems = [...explainInputProblems(input)];
+			const sectionProblem = sectionIdProblem(ctx, input.sectionId);
+			if (sectionProblem) problems.push(sectionProblem);
+			if (problems.length > 0) return invalidInputResult("explain", problems);
+			return questionResult();
+		},
+	};
+}
+
 export function createPaperTools(
 	ctx: PaperToolContext,
 	enabled?: EnabledTools,
@@ -455,9 +518,14 @@ export function createPaperTools(
 		searchAvailable: ctx.searchAvailable,
 	});
 
+	const mechanics = quizMechanics(enabled);
+	const quizzing: Record<string, AgentTool<any>> =
+		mechanics === "free" ? { explain: paperExplainToolFor(ctx) } : { quiz: paperQuizToolFor(ctx) };
+
 	return healToolRecord(
 		filterEnabledTools(
 			{
+				...quizzing,
 				paper_outline,
 				paper_read,
 				paper_search,
@@ -471,7 +539,7 @@ export function createPaperTools(
 				show_image: createShowImageTool(ctx),
 				...paperJobTools,
 			},
-			enabled,
+			withoutMechanics(enabled),
 		),
 	);
 }
