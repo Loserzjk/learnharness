@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { homedir, tmpdir } from "node:os";
 import { mkdtemp, rm } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { join, resolve } from "node:path";
 import { createAssistantMessageEventStream, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type StreamFunction, type ToolResultMessage, type ToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
 import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import { addLiveProcess, getLiveProcess, removeLiveProcess } from "../claude-code/live-processes.ts";
@@ -9,6 +9,8 @@ import { configurationForReuse, conversationForReuse } from "../claude-code/reus
 import { offerWorkerContinuation } from "../worker-request-admission.ts";
 import { openCodexAppServer, type CodexAppServer } from "./app-server.ts";
 import { getCodexBinary } from "./binary.ts";
+import { instructionSourcesAreGlobal } from "./instructions.ts";
+import { readDisabledCodexMcpConfiguration, verifyConfiguredCodexMcpDisabled } from "./mcp-boundary.ts";
 
 type CodexInput =
 	| { type: "text"; text: string; text_elements: [] }
@@ -16,17 +18,6 @@ type CodexInput =
 
 function globalCodexHome(): string {
 	return resolve(process.env.CODEX_HOME || join(homedir(), ".codex"));
-}
-
-function instructionSourcesAreGlobal(sources: unknown): sources is string[] {
-	if (!Array.isArray(sources)) return false;
-	const root = globalCodexHome();
-	return sources.every((source) => {
-		if (typeof source !== "string" || !isAbsolute(source)) return false;
-		const path = resolve(source);
-		const rel = relative(root, path);
-		return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
-	});
 }
 
 function appendMessageParts(out: CodexInput[], label: string, content: string | readonly { type: string; text?: string; data?: string; mimeType?: string }[]): void {
@@ -115,25 +106,17 @@ class Run {
   const input = toCodexInputs(context.messages);
   if (input.length === 0) throw new Error("Codex CLI request has no transcript input.");
   if (input.some((item) => item.type === "image") && !model.input.includes("image")) throw new Error("The selected Codex CLI model does not support image input.");
-  const config = await this.app.request<{ config?: { mcp_servers?: unknown } }>("config/read", { includeLayers: false });
-  const servers = config.config?.mcp_servers;
-  if (!servers || typeof servers !== "object" || Array.isArray(servers)) throw new Error("Could not verify Codex CLI tool configuration.");
-  const disabled = Object.fromEntries(Object.keys(servers).map(name => [name, { enabled: false }]));
+  const mcpConfiguration = await readDisabledCodexMcpConfiguration(this.app);
   this.workingDirectory = await mkdtemp(join(tmpdir(), "learnharness-codex-turn-"));
-  const started = await this.app.request<{ thread: { id?: unknown; ephemeral?: unknown }; instructionSources?: unknown }>("thread/start", { model: model.id, cwd: this.workingDirectory, baseInstructions: getCurrentSystemPrompt(context.messages), ephemeral: true, sandbox: "read-only", approvalPolicy: "never", config: { mcp_servers: disabled, web_search: "disabled", project_doc_max_bytes: 0, features: { shell_tool: false, browser_use: false, js_repl: false, memories: false, remote_plugin: false, tool_suggest: false, codex_apps_mcp_2026_07_28: false } }, dynamicTools: getCurrentTools(context.messages).map(t => ({ type: "function", name: t.name, description: t.description, inputSchema: JSON.parse(JSON.stringify(t.parameters)) })) });
+  const started = await this.app.request<{ thread: { id?: unknown; ephemeral?: unknown }; instructionSources?: unknown; approvalPolicy?: unknown; sandbox?: { type?: unknown; networkAccess?: unknown } }>("thread/start", { model: model.id, cwd: this.workingDirectory, baseInstructions: getCurrentSystemPrompt(context.messages), ephemeral: true, sandbox: "read-only", approvalPolicy: "never", config: { mcp_servers: mcpConfiguration.disabledServers, web_search: "disabled", project_doc_max_bytes: 0, features: { apps: false, shell_tool: true, browser_use: false, js_repl: false, memories: false, remote_plugin: false, tool_suggest: false, codex_apps_mcp_2026_07_28: false } }, dynamicTools: getCurrentTools(context.messages).map(t => ({ type: "function", name: t.name, description: t.description, inputSchema: JSON.parse(JSON.stringify(t.parameters)) })) });
   if (this.closed) return;
   if (!started?.thread || typeof started.thread.id !== "string" || !started.thread.id || started.thread.ephemeral !== true) throw new Error("Codex App Server did not create an ephemeral thread.");
   this.threadId = started.thread.id;
-  if (!instructionSourcesAreGlobal(started.instructionSources)) throw new Error("Codex CLI loaded project-level instructions; the learning request was stopped.");
-  const seen = new Set<string>(); let cursor: string | undefined;
-  for (let page = 0; ; page++) {
-   if (page >= 100) throw new Error("Could not verify Codex CLI tool isolation.");
-   const status = await this.app.request<{ data?: unknown; nextCursor?: unknown }>("mcpServerStatus/list", { threadId: this.threadId, ...(cursor ? { cursor } : {}) });
-   if (!Array.isArray(status.data) || status.data.some((row: any) => !row || row.runtimeStatus !== "disabled" || !row.tools || typeof row.tools !== "object" || Array.isArray(row.tools) || Object.keys(row.tools).length !== 0)) throw new Error("Codex CLI has external tools enabled; the learning request was stopped.");
-   if (status.nextCursor === null || status.nextCursor === undefined) break;
-   if (typeof status.nextCursor !== "string" || !status.nextCursor || seen.has(status.nextCursor)) throw new Error("Could not verify Codex CLI tool isolation.");
-   seen.add(status.nextCursor); cursor = status.nextCursor;
+  if (!instructionSourcesAreGlobal(started.instructionSources, globalCodexHome())) throw new Error("Codex CLI loaded project-level instructions; the learning request was stopped.");
+  if (started.approvalPolicy !== "never" || started.sandbox?.type !== "readOnly" || started.sandbox.networkAccess !== false) {
+   throw new Error("Codex CLI did not apply the required read-only, no-network sandbox.");
   }
+  await verifyConfiguredCodexMcpDisabled(this.app, this.threadId, mcpConfiguration.serverNames);
   if (this.closed) return;
   const result = await this.app.request<{ turn: { id: string } }>("turn/start", { threadId: this.threadId, input, ...(options?.reasoning ? { effort: options.reasoning } : {}) });
   this.currentTurnId = result.turn.id;
@@ -198,6 +181,37 @@ class Run {
  private setSignal(signal?: AbortSignal) { this.signal?.removeEventListener("abort", this.abort); this.signal = signal; signal?.addEventListener("abort", this.abort, { once: true }); if (signal?.aborted) this.abort(); }
 }
 export type OpenCodex = () => Promise<CodexAppServer>;
+export type ProductionCodexOpenerDependencies = {
+ findBinary: () => string | null;
+ openAppServer: (binary: string) => Promise<CodexAppServer>;
+};
+
+/** Opens Codex only after the transport, turn and login checks pass. Native
+ * Codex tools are intentionally allowed here; each learning thread separately
+ * verifies its read-only/no-network sandbox and disabled MCP surface. */
+export function createProductionCodexOpener(
+ deps: ProductionCodexOpenerDependencies = {
+  findBinary: getCodexBinary,
+  openAppServer: (binary) => openCodexAppServer({ binary }),
+ },
+): OpenCodex {
+ return async () => {
+  const binary = deps.findBinary();
+  if (!binary) throw new Error("Codex CLI executable was not found.");
+  const app = await deps.openAppServer(binary);
+  try {
+   const compatibility = await app.probeCompatibility();
+   if (!compatibility.ephemeralThread || !compatibility.dynamicTools || !compatibility.cancellation) {
+    throw new Error("Codex App Server is missing a required LearnHarness runtime capability.");
+   }
+   if (!await app.isSignedIn()) throw new Error("Codex CLI is not signed in.");
+   return app;
+  } catch (error) {
+   await app.close();
+   throw error;
+  }
+ };
+}
 export function createCodexCliStreamFunction(open: OpenCodex): StreamFunction<Api, SimpleStreamOptions> {
  const owner = Symbol("codex-cli stream owner");
  return (model, context, options) => {
@@ -212,24 +226,4 @@ export function createCodexCliStreamFunction(open: OpenCodex): StreamFunction<Ap
   return stream;
  };
 }
-/** Open one production app-server only after the same compatibility gate used
- * by the installation check. A future Codex release must expose effective
- * tool-surface evidence before ordinary learning turns are admitted. */
-async function openProductionCodex(): Promise<CodexAppServer> {
- const binary = getCodexBinary();
- if (!binary) throw new Error("Codex CLI executable was not found.");
- const app = await openCodexAppServer({ binary });
- try {
-  const compatibility = await app.probeCompatibility();
-  if (!compatibility.toolIsolation || compatibility.isolationEvidence !== "effective-tool-surface") {
-   throw new Error("Codex App Server tool isolation could not be verified.");
-  }
-  if (!await app.isSignedIn()) throw new Error("Codex CLI is not signed in.");
-  return app;
- } catch (error) {
-  await app.close();
-  throw error;
- }
-}
-
-export const streamCodexCli = createCodexCliStreamFunction(openProductionCodex);
+export const streamCodexCli = createCodexCliStreamFunction(createProductionCodexOpener());

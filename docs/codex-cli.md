@@ -7,16 +7,16 @@ LearnHarness can use an externally installed **Codex CLI app-server** as a model
 1. Install Codex CLI on the machine running the LearnHarness server. The server process must be able to discover a directly runnable executable; on Windows this means a native `codex.exe`, not only a shell shim.
 2. Sign in and select the account outside LearnHarness by running `codex` in a terminal as the same OS user that runs LearnHarness.
 3. Keep the intended global configuration in `CODEX_HOME` (or the Codex default home). Global configuration and global `AGENTS.md` files remain available to the provider.
-4. Enable **Settings → Providers → External CLI → Codex CLI**, then choose **Check again**. LearnHarness performs a local executable/version check, the app-server handshake, model metadata discovery, login check, cancellation check, and tool-isolation check.
+4. Enable **Settings → Providers → External CLI → Codex CLI**, then choose **Check again**. LearnHarness performs a local executable/version check, the app-server handshake, model metadata discovery, login check, cancellation check, MCP-disabled check, and sandbox check.
 5. Select only models reported by the app-server. Reasoning efforts and image input are taken from the reported metadata; a model is not Vision-selectable because of its name.
 
-The request itself runs from a fresh temporary working directory. Project-local instructions and state are rejected. Each request uses a new ephemeral Codex thread and rebuilds context from the LearnHarness transcript. LearnHarness registers only the current turn's dynamic tools and verifies the app-server tool surface before starting the turn.
+The request itself runs from a fresh temporary working directory. Project-local instructions and state are rejected. Each request uses a new ephemeral Codex thread and rebuilds context from the LearnHarness transcript. LearnHarness registers the current turn's dynamic tools, but **Codex native tools may also be used without LearnHarness tool authorization**. Tool access is therefore not limited to LearnHarness-declared tools. User-configured MCP servers remain disabled. Each thread must report the required read-only sandbox with network access disabled before its turn starts.
 
 ## Compatibility and fail-closed behavior
 
-The protocol check is authoritative. A numeric `--version` result is retained for status display, but a version string alone does not prove compatibility. The provider requires the app-server `initialize`/`initialized` handshake, model metadata, ephemeral `thread/start`, dynamic tools, cancellation, global-only instruction sources, and effective evidence that configured MCP/native tools are unavailable. If any required field or capability is missing, the provider remains unavailable and its models are removed from the catalog.
+The protocol check is authoritative. A numeric `--version` result is retained for status display, but a version string alone does not prove compatibility. The provider requires the app-server `initialize`/`initialized` handshake, model metadata, ephemeral `thread/start`, dynamic tools, cancellation, global-only instruction sources, disabled configured MCP servers, and a per-thread read-only sandbox with network access disabled. If any required field or capability is missing, the provider remains unavailable and its models are removed from the catalog.
 
-Some Codex releases expose only configuration evidence for tool isolation. That is not sufficient for a LearnHarness learning turn; the status will explain that isolation could not be verified until a compatible release exposes effective tool-surface evidence.
+LearnHarness does not verify or promise an effective Codex tool allowlist. Codex may use its own built-in tools inside the reported sandbox, and these native calls do not go through LearnHarness tool authorization; therefore a learning turn is not limited to LearnHarness-declared tools. The sandbox and disabled-MCP checks reduce the available capabilities, but do not make Codex's tool surface equivalent to the Claude Code or Antigravity CLI integrations.
 
 ## Troubleshooting
 

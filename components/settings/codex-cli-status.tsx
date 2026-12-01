@@ -129,7 +129,7 @@ export function CodexCliInstallationStatus() {
 				<span role="status" className="text-xs text-muted-foreground">{busy ? "Checking…" : codexCliStatusLabel(status)}</span>
 				<Button type="button" size="xs" variant="outline" className="cursor-pointer disabled:cursor-not-allowed" disabled={busy} onClick={() => void refresh()} data-testid="codex-cli-check-again">Check again</Button>
 			</div>
-			<p className="text-xs leading-relaxed text-muted-foreground">Learning sessions are unavailable until Codex tool isolation can be verified.</p>
+			<p className="text-xs leading-relaxed text-muted-foreground" data-testid="codex-cli-tool-boundary-warning">Codex native tools may be used during learning turns without LearnHarness tool authorization, so available tools are not limited to LearnHarness tools. Each turn uses a temporary working directory with a read-only sandbox and network access disabled; user-configured MCP servers are disabled.</p>
 			<p className="text-xs leading-relaxed text-muted-foreground">Install and sign in to <code className="font-mono">codex</code> in your terminal, then select a verified model. See the Codex CLI setup guide for <code className="font-mono">CODEX_HOME</code>, protocol status, and troubleshooting.</p>
 		</>}
 	</div>;

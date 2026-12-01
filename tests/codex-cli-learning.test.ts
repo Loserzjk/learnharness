@@ -8,15 +8,17 @@ import { createCodexCliStreamFunction } from "../src/agent/codex-cli/stream.ts";
 import type { CodexAppServer } from "../src/agent/codex-cli/app-server.ts";
 
 const model = { id: "gpt-test", name: "Test", provider: "codex-cli", api: "codex-cli", baseUrl: "", input: ["text", "image"], reasoning: true, contextWindow: 1000, maxTokens: 100, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } as never;
+const { createProductionCodexOpener } = await import("../src/agent/codex-cli/stream.ts");
 class FakeServer {
   notifyListener?: (method: string, params: unknown) => void;
   requestHandler?: (method: string, params: unknown) => Promise<unknown>;
   closed = false;
   status: unknown[] = [];
+  configuredMcpServers: Record<string, unknown> = {};
   exitListener?: (error: Error) => void;
   requests: { method: string; params: any }[] = [];
-  threadStartResult: unknown = { thread: { id: "t1", ephemeral: true }, instructionSources: [] };
-  async request(method: string, params: any) { this.requests.push({ method, params }); if (method === "config/read") return { config: { mcp_servers: {} } }; if (method === "mcpServerStatus/list") return { data: this.status, nextCursor: null }; if (method === "thread/start") return this.threadStartResult; if (method === "turn/start") return { turn: { id: "turn1" } }; return {}; }
+  threadStartResult: unknown = { thread: { id: "t1", ephemeral: true }, instructionSources: [], approvalPolicy: "never", sandbox: { type: "readOnly", networkAccess: false } };
+  async request(method: string, params: any) { this.requests.push({ method, params }); if (method === "config/read") return { config: { mcp_servers: this.configuredMcpServers } }; if (method === "mcpServerStatus/list") return { data: this.status, nextCursor: null }; if (method === "thread/start") return this.threadStartResult; if (method === "turn/start") return { turn: { id: "turn1" } }; return {}; }
   notify() {}
   onExit(fn: (error: Error) => void) { this.exitListener = fn; return () => {}; }
   onNotification(fn: (method: string, params: unknown) => void) { this.notifyListener = fn; return () => {}; }
@@ -29,6 +31,17 @@ class FakeServer {
 const user = { role: "user" as const, content: "Teach me", timestamp: 1 };
 const tools = [{ name: "quiz", description: "Ask a quiz", parameters: Type.Object({ q: Type.String() }) }];
 async function waitFor(predicate: () => boolean) { for (let i=0;i<100 && !predicate();i++) await new Promise(r => setTimeout(r, 2)); assert.ok(predicate()); }
+
+test("production opener accepts native-tool mode only after runtime compatibility and login checks", async () => {
+ const app = new FakeServer();
+ Object.assign(app, {
+  probeCompatibility: async () => ({ serverUserAgent: "codex/0.172.0", models: [], ephemeralThread: true, dynamicTools: true, toolIsolation: false, isolationEvidence: "configuration-only", cancellation: true }),
+ });
+ const open = createProductionCodexOpener({ findBinary: () => "codex", openAppServer: async () => app as unknown as CodexAppServer });
+ assert.equal(await open(), app);
+ assert.equal(app.closed, false);
+ await app.close();
+});
 
 test("learning session streams text, returns a teaching tool result, and continues the same turn", async () => {
   const app = new FakeServer();
@@ -155,12 +168,58 @@ test("an unexpected Codex process exit ends the learning request", async () => {
 });
 
 test("learning session does not start when a configured external tool remains enabled", async () => {
- const app = new FakeServer(); app.status = [{ name: "external", runtimeStatus: "ready", tools: { dangerous: {} } }];
+ const app = new FakeServer(); app.configuredMcpServers = { external: { command: "user-mcp" } }; app.status = [{ name: "external", runtimeStatus: "ready", tools: { dangerous: {} } }];
  const stream = createCodexCliStreamFunction(async () => app as unknown as CodexAppServer);
  const events = stream(model, normalizeContext({ systemPrompt: "", messages: [user], tools }), { sessionId: "isolation" });
  const collected = []; for await (const event of events) collected.push(event);
  assert.equal(app.requests.some(r => r.method === "turn/start"), false);
  assert.equal(collected.find(e => e.type === "error")?.reason, "error");
+ assert.equal(app.closed, true);
+});
+
+test("learning requests allow sandboxed Codex tools but disable configured MCP and networking", async () => {
+ const app = new FakeServer();
+ app.configuredMcpServers = { configured: { command: "user-mcp" } };
+ app.status = [
+  { name: "configured", runtimeStatus: "disabled", tools: {} },
+  { name: "codex-native-plugin", pluginId: "codex-native", runtimeStatus: "connected", tools: { native: {} } },
+ ];
+ const stream = createCodexCliStreamFunction(async () => app as unknown as CodexAppServer);
+ const events = stream(model, normalizeContext({ systemPrompt: "", messages: [user], tools }), { sessionId: "native-tools" });
+ await waitFor(() => app.requests.some((request) => request.method === "turn/start"));
+ const thread = app.requests.find((request) => request.method === "thread/start")!.params;
+ assert.equal(thread.approvalPolicy, "never");
+ assert.equal(thread.sandbox, "read-only");
+ assert.deepEqual(thread.config.mcp_servers, { configured: { enabled: false } });
+ assert.equal(thread.config.features.shell_tool, true);
+ assert.equal(thread.config.features.apps, false);
+ assert.equal(thread.config.web_search, "disabled");
+ assert.equal(thread.config.features.browser_use, false);
+ assert.equal(thread.config.features.js_repl, false);
+ assert.equal(thread.config.features.remote_plugin, false);
+ app.emit("turn/completed", { threadId: "t1", turn: { id: "turn1", status: "completed", error: null } });
+ for await (const _event of events) { /* drain */ }
+});
+
+test("learning request fails closed when configured MCP status is incomplete", async () => {
+ const app = new FakeServer();
+ app.configuredMcpServers = { configured: { command: "user-mcp" } };
+ const stream = createCodexCliStreamFunction(async () => app as unknown as CodexAppServer);
+ const events = stream(model, normalizeContext({ systemPrompt: "", messages: [user], tools }), { sessionId: "missing-mcp-status" });
+ const collected = []; for await (const event of events) collected.push(event);
+ assert.equal(app.requests.some((request) => request.method === "turn/start"), false);
+ assert.match(collected.find((event) => event.type === "error")?.error.errorMessage ?? "", /mcp/i);
+ assert.equal(app.closed, true);
+});
+
+test("learning request stops before turn/start when the Codex sandbox differs from the approved boundary", async () => {
+ const app = new FakeServer();
+ app.threadStartResult = { thread: { id: "t1", ephemeral: true }, instructionSources: [], approvalPolicy: "never", sandbox: { type: "workspaceWrite", networkAccess: true } };
+ const stream = createCodexCliStreamFunction(async () => app as unknown as CodexAppServer);
+ const events = stream(model, normalizeContext({ systemPrompt: "", messages: [user], tools }), { sessionId: "unsafe-sandbox" });
+ const collected = []; for await (const event of events) collected.push(event);
+ assert.equal(app.requests.some((request) => request.method === "turn/start"), false);
+ assert.match(collected.find((event) => event.type === "error")?.error.errorMessage ?? "", /sandbox|network/i);
  assert.equal(app.closed, true);
 });
 

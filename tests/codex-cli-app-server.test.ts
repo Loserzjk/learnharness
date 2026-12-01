@@ -38,15 +38,19 @@ class ControlledAppServerProcess extends EventEmitter {
 	private pending = "";
 	private modelPage = 0;
 	private mcpServers: unknown[] = [];
+	private mcpNextCursor: unknown = null;
+	private configuredMcpServers: Record<string, unknown> = {};
 	private interruptAvailable = true;
 
 	constructor(
 		private readonly initializeResult: unknown = INITIALIZE_RESPONSE,
 		private readonly threadStartResult: unknown = THREAD_START_RESPONSE,
-		options: { mcpServers?: unknown[]; interruptAvailable?: boolean } = {},
+		options: { mcpServers?: unknown[]; mcpNextCursor?: unknown; configuredMcpServers?: Record<string, unknown>; interruptAvailable?: boolean } = {},
 	) {
 		super();
 		this.mcpServers = options.mcpServers ?? [];
+		this.mcpNextCursor = Object.prototype.hasOwnProperty.call(options, "mcpNextCursor") ? options.mcpNextCursor : null;
+		this.configuredMcpServers = options.configuredMcpServers ?? {};
 		this.interruptAvailable = options.interruptAvailable ?? true;
 		this.stdin.on("data", (chunk: Buffer) => {
 			this.pending += chunk.toString("utf8");
@@ -75,8 +79,9 @@ class ControlledAppServerProcess extends EventEmitter {
 		this.requests.push({ method: message.method!, params: message.params });
 		let result: unknown = {};
 		if (message.method === "initialize") result = this.initializeResult;
+		if (message.method === "config/read") result = { config: { mcp_servers: this.configuredMcpServers } };
 		if (message.method === "thread/start") result = this.threadStartResult;
-		if (message.method === "mcpServerStatus/list") result = { data: this.mcpServers, nextCursor: null };
+		if (message.method === "mcpServerStatus/list") result = { data: this.mcpServers, nextCursor: this.mcpNextCursor };
 		if (message.method === "turn/interrupt") {
 			this.stdout.write(`${JSON.stringify(this.interruptAvailable
 				? { jsonrpc: "2.0", id: message.id, error: { code: -32004, message: "Turn not found" } }
@@ -138,9 +143,9 @@ test("compatible App Server proves the required protocol methods and capabilitie
 			isolationEvidence: "configuration-only",
 			cancellation: true,
 		});
-		assert.deepEqual(child.requests.filter((request) => ["initialize", "thread/start", "model/list", "mcpServerStatus/list", "turn/interrupt"].includes(request.method)).map((request) => request.method), ["initialize", "model/list", "model/list", "thread/start", "mcpServerStatus/list", "turn/interrupt"]);
+		assert.deepEqual(child.requests.filter((request) => ["initialize", "config/read", "thread/start", "model/list", "mcpServerStatus/list", "turn/interrupt"].includes(request.method)).map((request) => request.method), ["initialize", "model/list", "model/list", "config/read", "thread/start", "mcpServerStatus/list", "turn/interrupt"]);
 		assert.deepEqual(child.requests.find((request) => request.method === "thread/start")?.params, {
-			model: "gpt-test-1", cwd: tmpdir(), ephemeral: true, approvalPolicy: "never", sandbox: "read-only", dynamicTools: [{
+			model: "gpt-test-1", cwd: tmpdir(), ephemeral: true, approvalPolicy: "never", sandbox: "read-only", config: { mcp_servers: {}, features: { apps: false } }, dynamicTools: [{
 				type: "function", name: "__learnharness_compatibility_probe", description: "Compatibility probe; never call this tool.",
 				inputSchema: { type: "object", properties: {}, additionalProperties: false },
 			}],
@@ -173,9 +178,56 @@ test("compatibility rejects project-level instruction sources while allowing onl
 });
 
 test("compatibility remains unavailable when an MCP tool surface is reported", async () => {
-	const child = new ControlledAppServerProcess(INITIALIZE_RESPONSE, THREAD_START_RESPONSE, { mcpServers: [{ name: "configured", tools: { shell: {} } }] });
+	const child = new ControlledAppServerProcess(INITIALIZE_RESPONSE, THREAD_START_RESPONSE, {
+		configuredMcpServers: { configured: { command: "user-mcp" } },
+		mcpServers: [{ name: "configured", runtimeStatus: "connected", tools: { shell: {} } }],
+	});
 	const app = await openCodexAppServer({ binary: "C:\\Codex\\codex.exe", spawnProcess: (() => child) as never });
-	try { await assert.rejects(app.probeCompatibility(), /configured MCP tools/i); }
+	try { await assert.rejects(app.probeCompatibility(), /configured Codex MCP servers/i); }
+	finally { await app.close(); }
+});
+
+test("compatibility accepts user MCP servers only when the server reports them disabled with no tools", async () => {
+	const child = new ControlledAppServerProcess(INITIALIZE_RESPONSE, THREAD_START_RESPONSE, {
+		configuredMcpServers: { configured: { command: "user-mcp" } },
+		mcpServers: [
+			{ name: "configured", runtimeStatus: "disabled", tools: {} },
+			{ name: "codex-native-plugin", pluginId: "codex-native", runtimeStatus: "connected", tools: { native: {} } },
+		],
+	});
+	const app = await openCodexAppServer({ binary: "C:\\Codex\\codex.exe", spawnProcess: (() => child) as never });
+	try {
+		const result = await app.probeCompatibility();
+		assert.equal(result.toolIsolation, false);
+		assert.equal(result.isolationEvidence, "configuration-only");
+		assert.deepEqual((child.requests.find((request) => request.method === "thread/start")?.params as { config?: unknown }).config, {
+			mcp_servers: { configured: { enabled: false } }, features: { apps: false },
+		});
+	} finally { await app.close(); }
+});
+
+test("compatibility fails closed when an unclassified MCP server appears in status", async () => {
+	const child = new ControlledAppServerProcess(INITIALIZE_RESPONSE, THREAD_START_RESPONSE, {
+		mcpServers: [{ name: "unexpected", runtimeStatus: "connected", tools: { dangerous: {} } }],
+	});
+	const app = await openCodexAppServer({ binary: "C:\\Codex\\codex.exe", spawnProcess: (() => child) as never });
+	try { await assert.rejects(app.probeCompatibility(), /unclassified|MCP server status/i); }
+	finally { await app.close(); }
+});
+
+test("compatibility fails closed when MCP status pagination omits its terminal cursor", async () => {
+	const child = new ControlledAppServerProcess(INITIALIZE_RESPONSE, THREAD_START_RESPONSE, { mcpNextCursor: undefined });
+	const app = await openCodexAppServer({ binary: "C:\\Codex\\codex.exe", spawnProcess: (() => child) as never });
+	try { await assert.rejects(app.probeCompatibility(), /configured Codex MCP servers|verify/i); }
+	finally { await app.close(); }
+});
+
+test("compatibility fails closed when a configured MCP server is missing from status", async () => {
+	const child = new ControlledAppServerProcess(INITIALIZE_RESPONSE, THREAD_START_RESPONSE, {
+		configuredMcpServers: { configured: { command: "user-mcp" } },
+	});
+	const app = await openCodexAppServer({ binary: "C:\\Codex\\codex.exe", spawnProcess: (() => child) as never });
+	try { await assert.rejects(app.probeCompatibility(), /configured Codex MCP servers/i); }
 	finally { await app.close(); }
 });
 
@@ -186,13 +238,13 @@ test("compatibility remains unavailable when turn/interrupt is unsupported", asy
 	finally { await app.close(); }
 });
 
-test("App Server startup uses stdio and disables native tools and configured MCP servers", async () => {
+test("App Server startup enables sandboxed native tools and disables configured MCP servers", async () => {
 	const { app, child, spawnCalls } = await fixture();
 	try {
 		assert.deepEqual(spawnCalls[0]?.args.slice(0, 3), ["app-server", "--listen", "stdio://"]);
 		const args = spawnCalls[0]?.args.join(" ") ?? "";
 		assert.match(args, /mcp_servers=\{\}/);
-		assert.match(args, /features\.shell_tool=false/);
+		assert.match(args, /features\.shell_tool=true/);
 		assert.match(args, /web_search="disabled"/);
 		assert.match(args, /features\.browser_use=false/);
 		assert.deepEqual(child.requests[0]?.method, "initialize");

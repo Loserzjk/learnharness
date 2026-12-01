@@ -15,7 +15,7 @@ const { codexCliInstallationStatus } = await import("../src/server/codex-cli.ts"
 const { getCodexModels, setCodexModels } = await import("../src/agent/codex-cli/provider.ts");
 const { readSettings, writeSettings } = await import("../src/store/settings.ts");
 after(() => { setCodexModels([]); rmSync(data, { recursive: true, force: true }); });
-test("Codex CLI can be enabled in settings while unsafe learning execution remains unavailable", async () => {
+test("Codex CLI can be enabled before its runtime compatibility check", async () => {
  const response = await PUT(new Request("http://test/api/settings/codexCli", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: true }) }), { params: Promise.resolve({ section: "codexCli" }) });
  assert.equal(response.status, 200);
  assert.equal((await response.json()).settings.codexCli.enabled, true);
@@ -27,7 +27,7 @@ test("Codex CLI installation check rejects cross-site requests", async () => {
  assert.equal(response.status, 403);
 });
 
-test("Codex CLI remains unavailable when app-server tool isolation is only configuration evidence", async () => {
+test("Codex CLI is available when the protocol is compatible even if Codex native tools cannot be hidden", async () => {
  const result = await inspectCodexRuntime({
   findBinary: () => "codex",
   readVersion: async () => "0.172.0",
@@ -37,9 +37,8 @@ test("Codex CLI remains unavailable when app-server tool isolation is only confi
    close: async () => {},
   } as never),
  });
- assert.equal(result.status.state, "protocol-incompatible");
- assert.match(result.status.message ?? "", /tool isolation/i);
- assert.deepEqual(result.models, []);
+ assert.equal(result.status.state, "available");
+ assert.deepEqual(result.models.map((model) => model.id), ["gpt"]);
 });
 
 test("a compatible app-server remains authoritative when the numeric version is old", async () => {
@@ -73,7 +72,7 @@ test("a compatible app-server remains authoritative when the numeric version is 
  assert.equal(result.status.protocolVersion, "codex/0.172.0");
 });
 
-test("the installation status check publishes models only when isolation is verified", async () => {
+test("the installation status check publishes models only after a successful compatibility check", async () => {
  writeSettings({ ...(readSettings() ?? { version: 1 }), codexCli: { enabled: true } });
  const model: CodexAppModel = { id: "verified-model", name: "Verified", reasoningEfforts: ["medium"], defaultReasoningEffort: "medium", inputModalities: ["text"] };
  const available = await codexCliInstallationStatus(async () => ({

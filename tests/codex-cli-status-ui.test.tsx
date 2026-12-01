@@ -54,3 +54,26 @@ test("a failed settings read offers retry and unlocks the Codex toggle after rec
 	assert.equal(toggle().disabled, false);
 	assert.equal(toggle().getAttribute("aria-checked"), "false");
 });
+
+test("settings explains that Codex native tools are allowed inside the restricted sandbox", async () => {
+	globalThis.fetch = (async (url) => {
+		if (url === "/api/settings") return Response.json({ settings: { version: 1, codexCli: { enabled: true } } });
+		if (url === "/api/codex-cli") return Response.json({ state: "available", version: "0.172.0", minimumVersion: "0.171.0" });
+		throw new Error(`Unexpected request: ${String(url)}`);
+	}) as typeof fetch;
+
+	host = document.createElement("div");
+	document.body.append(host);
+	root = createRoot(host);
+	await act(async () => {
+		root!.render(<CodexCliInstallationStatus />);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	});
+
+	assert.match(host.textContent ?? "", /Codex native tools may be used/i);
+	assert.match(host.textContent ?? "", /without LearnHarness tool authorization/i);
+	assert.match(host.textContent ?? "", /read-only sandbox/i);
+	assert.match(host.textContent ?? "", /network access disabled/i);
+	assert.match(host.textContent ?? "", /configured MCP servers are disabled/i);
+	assert.match(host.textContent ?? "", /not limited to LearnHarness tools/i);
+});

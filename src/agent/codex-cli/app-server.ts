@@ -1,8 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process";
 import { tmpdir } from "node:os";
-import { isAbsolute, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { externalCliEnv } from "../../core/auth-env.ts";
+import { instructionSourcesAreGlobal } from "./instructions.ts";
+import { readDisabledCodexMcpConfiguration, verifyConfiguredCodexMcpDisabled } from "./mcp-boundary.ts";
 
 type RpcId = string | number;
 type RpcMessage = Record<string, unknown>;
@@ -35,16 +36,6 @@ export interface CodexAppServer {
 
 const MODEL_EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "max"]);
 const REQUEST_TIMEOUT_MS = 30_000;
-
-function instructionSourcesAreGlobal(sources: unknown, codexHome: string): sources is string[] {
-	if (!Array.isArray(sources)) return false;
-	const root = resolve(codexHome);
-	return sources.every((source) => {
-		if (typeof source !== "string" || !isAbsolute(source)) return false;
-		const rel = relative(root, resolve(source));
-		return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
-	});
-}
 
 function key(id: RpcId): string {
 	return String(typeof id) + ":" + String(id);
@@ -90,6 +81,7 @@ class JsonRpcAppServer implements CodexAppServer {
 		if (!handshake) throw new Error("Codex App Server protocol handshake is unavailable");
 		const models = await this.listModels();
 		if (models.length === 0) throw new Error("Codex App Server is incompatible: model/list returned no usable model metadata");
+		const mcpConfiguration = await readDisabledCodexMcpConfiguration(this);
 		const result = await this.request<{
 			thread?: { id?: unknown; ephemeral?: unknown };
 			instructionSources?: unknown;
@@ -101,6 +93,7 @@ class JsonRpcAppServer implements CodexAppServer {
 			ephemeral: true,
 			approvalPolicy: "never",
 			sandbox: "read-only",
+			config: { mcp_servers: mcpConfiguration.disabledServers, features: { apps: false } },
 			dynamicTools: [{
 				type: "function",
 				name: "__learnharness_compatibility_probe",
@@ -114,10 +107,7 @@ class JsonRpcAppServer implements CodexAppServer {
 			|| !result.sandbox || result.sandbox.type !== "readOnly" || result.sandbox.networkAccess !== false) {
 			throw new Error("Codex App Server is incompatible: thread/start did not return a thread id");
 		}
-		const mcp = await this.request<{ data?: unknown; nextCursor?: unknown }>("mcpServerStatus/list", { threadId: thread.id, detail: "full" });
-		if (!Array.isArray(mcp.data) || mcp.data.length !== 0 || mcp.nextCursor !== null) {
-			throw new Error("Codex App Server is incompatible: configured MCP tools could not be proven disabled");
-		}
+		await verifyConfiguredCodexMcpDisabled(this, thread.id, mcpConfiguration.serverNames);
 		try {
 			await this.request("turn/interrupt", { threadId: thread.id, turnId: "learnharness-compatibility-probe-no-turn" });
 		} catch (error) {
@@ -130,9 +120,9 @@ class JsonRpcAppServer implements CodexAppServer {
 			models,
 			ephemeralThread: true,
 			dynamicTools: true,
-			// Codex 0.172.0 exposes no effective-tool-surface RPC. The
-			// request/response checks above prove the requested configuration,
-			// but not that the server applied it, so callers must fail closed.
+			// Codex 0.172.0 exposes no effective-tool-surface RPC. LearnHarness
+			// intentionally permits Codex native tools within the verified
+			// read-only, no-network sandbox; only MCP tools must be disabled.
 			toolIsolation: false,
 			isolationEvidence: "configuration-only",
 			cancellation: true,
@@ -340,7 +330,7 @@ export async function openCodexAppServer({
 	const args = [
 		"app-server", "--listen", "stdio://",
 		"--config", "mcp_servers={}",
-		"--config", "features.shell_tool=false",
+		"--config", "features.shell_tool=true",
 		"--config", "web_search=\"disabled\"",
 		"--config", "project_doc_max_bytes=0",
 		"--config", "features.js_repl=false",

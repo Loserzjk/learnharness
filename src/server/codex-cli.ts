@@ -29,8 +29,8 @@ function probeFailureMessage(error: unknown): string {
 	if (message.includes("start")) {
 		return "Codex App Server could not start. Check executable discovery and the CLI installation.";
 	}
-	if (message.includes("mcp") || message.includes("tool isolation") || message.includes("external tools")) {
-		return "Codex CLI tool isolation could not be verified for LearnHarness.";
+	if (message.includes("mcp") || message.includes("external tools")) {
+		return "Codex CLI's configured MCP servers could not be disabled for LearnHarness.";
 	}
 	return "Codex App Server protocol capabilities could not be verified. Check the CLI version and native login.";
 }
@@ -46,8 +46,8 @@ export async function inspectCodexRuntime(deps: CodexRuntimeDeps = defaultRuntim
 	try {
 		app = await deps.openAppServer(binary);
 		const compatibility = await app.probeCompatibility();
-		if (!compatibility.toolIsolation || compatibility.isolationEvidence !== "effective-tool-surface") {
-			return { status: { ...install, state: "protocol-incompatible", message: "Codex App Server tool isolation could not be verified." }, models: [] };
+		if (!compatibility.ephemeralThread || !compatibility.dynamicTools || !compatibility.cancellation) {
+			return { status: { ...install, state: "protocol-incompatible", message: "Codex App Server is missing a required LearnHarness runtime capability." }, models: [] };
 		}
 		if (!await app.isSignedIn()) return { status: { ...install, state: "not-signed-in" }, models: [] };
 		return {
