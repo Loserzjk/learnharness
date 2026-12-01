@@ -1302,7 +1302,6 @@ export function Chat({
 	// The live plan popup (wave 4): opened by any transcript plan block, the
 	// top-bar plan chip, and the dock band's marginalia.
 	const [planOpen, setPlanOpen] = useState(false);
-	const [paperState, setPaperState] = useState<PaperSessionState | undefined>(initialPaper);
 	const [paperOutlineOpen, setPaperOutlineOpen] = useState(false);
 	// Real plan presence — gates the marginalia's clickable flank. A JSX
 	// element is always truthy; gating on the node alone mounted a phantom
