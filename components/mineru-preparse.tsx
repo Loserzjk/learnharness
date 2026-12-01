@@ -33,6 +33,7 @@ import {
 	MINERU_TIERS,
 	directoryReferencePath,
 	filePathLabel,
+	formatMineruProgressLabel,
 	isMineruSupportedPath,
 	quoteFilePath,
 	type MineruCacheEntrySummary,
@@ -504,17 +505,7 @@ function formatDurationMs(ms: number): string {
 function jobStatusLabel(job: MineruPreparseJobSnapshot): string {
 	if (job.status === "queued") return "Queued";
 	if (job.status === "running") {
-		if (job.progress) {
-			const pctSuffix =
-				job.progress.percent !== undefined && !job.progress.label.includes("%")
-					? ` (${job.progress.percent}%)`
-					: "";
-			const detailSuffix =
-				job.progress.detail && !job.progress.label.includes(job.progress.detail)
-					? ` · ${job.progress.detail}`
-					: "";
-			return `${job.progress.label}${pctSuffix}${detailSuffix}`;
-		}
+		if (job.progress) return formatMineruProgressLabel(job.progress);
 		return job.activity || "Parsing…";
 	}
 	if (job.status === "completed") {

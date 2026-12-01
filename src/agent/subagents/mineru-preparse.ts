@@ -45,6 +45,7 @@ export interface ActivePreparseActivity {
 	status: "queued" | "running";
 	source: "manual" | "auto";
 	activity: string;
+	progress?: MineruProgress;
 	startedAt: number;
 }
 
@@ -720,6 +721,7 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				status: job.status,
 				source: job.source,
 				activity: job.activity ?? (job.status === "queued" ? `queued (${job.tier})` : `mineru (${job.tier}): preprocessing`),
+				...(job.progress ? { progress: job.progress } : {}),
 				startedAt: Date.parse(job.startedAt ?? job.createdAt) || Date.now(),
 			});
 		}
@@ -777,6 +779,8 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 					path: rawPath,
 					status: matchedActive.status === "running" ? "running" : "queued",
 					tier: effectiveTier,
+					...(matchedActive.activity ? { activity: matchedActive.activity } : {}),
+					...(matchedActive.progress ? { progress: matchedActive.progress } : {}),
 				});
 				continue;
 			}
