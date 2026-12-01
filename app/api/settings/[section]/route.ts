@@ -46,6 +46,7 @@ import {
 	validateChatSettings,
 	validateModelsSettings,
 	writeSettingsRecord,
+	codexCliSettingsChanged,
 	type SettingsBodyResult,
 } from "@/src/server";
 
@@ -146,6 +147,11 @@ export async function PUT(request: Request, ctx: { params: Promise<{ section: st
 	// along untouched (other sections, unknown keys — sanitize preserves).
 	const next = { ...record, [section]: sectionOut };
 	const stored = writeSettingsRecord(next);
+	if (section === "codexCli") {
+		const previousEnabled = record.codexCli?.enabled === true;
+		const nextEnabled = (sectionOut as { enabled?: boolean }).enabled === true;
+		if (previousEnabled !== nextEnabled) codexCliSettingsChanged(nextEnabled);
+	}
 	// Only a successful durable write changes admission. Increasing the
 	// limit immediately drains queued requests; decreasing never cancels active work.
 	refreshWorkerRequestAdmission();

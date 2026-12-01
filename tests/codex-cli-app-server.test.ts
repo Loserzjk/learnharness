@@ -41,17 +41,19 @@ class ControlledAppServerProcess extends EventEmitter {
 	private mcpNextCursor: unknown = null;
 	private configuredMcpServers: Record<string, unknown> = {};
 	private interruptAvailable = true;
+	private modelPageResult?: unknown;
 
 	constructor(
 		private readonly initializeResult: unknown = INITIALIZE_RESPONSE,
 		private readonly threadStartResult: unknown = THREAD_START_RESPONSE,
-		options: { mcpServers?: unknown[]; mcpNextCursor?: unknown; configuredMcpServers?: Record<string, unknown>; interruptAvailable?: boolean } = {},
+		options: { mcpServers?: unknown[]; mcpNextCursor?: unknown; configuredMcpServers?: Record<string, unknown>; interruptAvailable?: boolean; modelPageResult?: unknown } = {},
 	) {
 		super();
 		this.mcpServers = options.mcpServers ?? [];
 		this.mcpNextCursor = Object.prototype.hasOwnProperty.call(options, "mcpNextCursor") ? options.mcpNextCursor : null;
 		this.configuredMcpServers = options.configuredMcpServers ?? {};
 		this.interruptAvailable = options.interruptAvailable ?? true;
+		this.modelPageResult = options.modelPageResult;
 		this.stdin.on("data", (chunk: Buffer) => {
 			this.pending += chunk.toString("utf8");
 			for (;;) {
@@ -90,7 +92,9 @@ class ControlledAppServerProcess extends EventEmitter {
 		}
 		if (message.method === "model/list") {
 			const params = message.params as { cursor?: string };
-			if (params.cursor === "page-2") {
+			if (this.modelPageResult !== undefined) {
+				result = this.modelPageResult;
+			} else if (params.cursor === "page-2") {
 				this.modelPage++;
 				result = { data: [model("gpt-test-sparse", "Sparse Metadata", { efforts: [], defaultEffort: "high", modalities: [] })], nextCursor: null };
 			} else {
@@ -278,6 +282,37 @@ test("model discovery follows all App Server pages and omits hidden models", asy
 		]);
 	} finally {
 		await app.close();
+	}
+});
+
+test("model discovery rejects rows with missing identity or capability metadata", async () => {
+	const complete = model("incomplete", "Complete Model");
+	const incompleteRows = [
+		{ ...complete, displayName: "  " },
+		{ ...complete, defaultReasoningEffort: "" },
+		{ ...complete, supportedReasoningEfforts: [{ description: null }] },
+		{ id: complete.id, displayName: complete.displayName, model: complete.model, hidden: false },
+	];
+	for (const row of incompleteRows) {
+		const child = new ControlledAppServerProcess(INITIALIZE_RESPONSE, THREAD_START_RESPONSE, {
+			modelPageResult: { data: [row], nextCursor: null },
+		});
+		const app = await openCodexAppServer({ binary: "C:\\Codex\\codex.exe", spawnProcess: (() => child) as never });
+		try { await assert.rejects(app.listModels(), /incomplete model metadata/i); }
+		finally { await app.close(); }
+	}
+});
+
+test("app-server process inherits the configured CODEX_HOME from LearnHarness", async () => {
+	const original = process.env.CODEX_HOME;
+	process.env.CODEX_HOME = "C:\\Learner\\CodexHome";
+	const { app, spawnCalls } = await fixture();
+	try {
+		assert.equal((spawnCalls[0]?.options as { env?: NodeJS.ProcessEnv }).env?.CODEX_HOME, "C:\\Learner\\CodexHome");
+	} finally {
+		await app.close();
+		if (original === undefined) delete process.env.CODEX_HOME;
+		else process.env.CODEX_HOME = original;
 	}
 });
 

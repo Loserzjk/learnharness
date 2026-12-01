@@ -32,8 +32,20 @@ const user = { role: "user" as const, content: "Teach me", timestamp: 1 };
 const tools = [{ name: "quiz", description: "Ask a quiz", parameters: Type.Object({ q: Type.String() }) }];
 async function waitFor(predicate: () => boolean) { for (let i=0;i<100 && !predicate();i++) await new Promise(r => setTimeout(r, 2)); assert.ok(predicate()); }
 
-test("production opener accepts native-tool mode only after runtime compatibility and login checks", async () => {
+test("production opener accepts native-tool mode only after runtime compatibility checks", async () => {
  const app = new FakeServer();
+ Object.assign(app, {
+  probeCompatibility: async () => ({ serverUserAgent: "codex/0.172.0", models: [], ephemeralThread: true, dynamicTools: true, toolIsolation: false, isolationEvidence: "configuration-only", cancellation: true }),
+ });
+ const open = createProductionCodexOpener({ findBinary: () => "codex", openAppServer: async () => app as unknown as CodexAppServer });
+ assert.equal(await open(), app);
+ assert.equal(app.closed, false);
+ await app.close();
+});
+
+test("production opener accepts compatible custom-provider setup without an official account", async () => {
+ const app = new FakeServer();
+ app.isSignedIn = async () => false;
  Object.assign(app, {
   probeCompatibility: async () => ({ serverUserAgent: "codex/0.172.0", models: [], ephemeralThread: true, dynamicTools: true, toolIsolation: false, isolationEvidence: "configuration-only", cancellation: true }),
  });

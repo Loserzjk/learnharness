@@ -63,6 +63,7 @@ import { composeInstructions } from "../agent/teacher-agent.ts";
 import { ensureCompacted, kickCompaction, effectiveThresholdTokens, projectedContextTokens, compactionInFlight } from "./compaction.ts";
 import { COMPACTION_RESERVE_TOKENS } from "../core/compaction.ts";
 import { catalogContextLimits, refreshConnectionCatalog } from "./model-catalog.ts";
+import { codexModelUnavailableError } from "../agent/codex-cli/provider.ts";
 import { emit } from "../core/events.ts";
 import { settledTurnResponse } from "./turn-runs.ts";
 import { asAgentMessages, type LhMessage } from "../core/native-messages.ts";
@@ -106,6 +107,11 @@ function connectionBackgroundAllowed(provider: string): boolean {
 		&& (provider !== CLAUDE_CODE_PROVIDER || providerKeyPresent(provider))
 		&& (provider !== ANTIGRAVITY_CLI_PROVIDER || providerKeyPresent(provider))
 		&& (provider !== CODEX_CLI_PROVIDER || providerKeyPresent(provider));
+}
+
+function codexModelUnavailable(provider: string, id: string): Response | null {
+	const error = codexModelUnavailableError(provider, id);
+	return error ? Response.json({ error: error.message }, { status: 503 }) : null;
 }
 
 function settlementErrorText(error: unknown): string {
@@ -171,6 +177,7 @@ setTurnRunner(async (chatId, input) => {
  *  FRESH so a settings PUT between dispatch and spawn lands. */
 function resolveEngine(role: ModelRole): PiEngine | undefined {
 	const spec = resolveRoleSpec(role, stores.settingsStore.readSettings());
+	if (spec && codexModelUnavailable(spec.provider, spec.id)) return undefined;
 	return spec ? piEngineForSpec(spec, true, undefined, retentionForSlot(ROLE_SLOT[role])) : undefined;
 }
 
@@ -313,6 +320,8 @@ export async function handleChatInput(
 			return Response.json({ error: "Background use is off for this connection. Automatic follow-up remains deferred in its queue." }, { status: 403 });
 		}
 	}
+	const staleCodex = codexModelUnavailable(conversation.provider, conversation.id);
+	if (staleCodex) return staleCodex;
 	if (!providerKeyPresent(conversation.provider)) {
 		const envelope = providerKeyMissingEnvelope(conversation.provider, ["strong"]);
 		console.info(`[chat ${chatId}] turn refused — ${JSON.stringify(envelope)}`);

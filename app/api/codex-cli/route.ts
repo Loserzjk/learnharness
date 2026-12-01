@@ -1,3 +1,4 @@
-﻿import { codexCliInstallationResponse } from "@/src/server";
+import { codexCliStatusResponse } from "@/src/server";
 export const runtime = "nodejs";
-export async function GET(request: Request) { return codexCliInstallationResponse(request); }
+export async function GET(request: Request) { return codexCliStatusResponse(request); }
+export async function POST(request: Request) { return codexCliStatusResponse(request); }

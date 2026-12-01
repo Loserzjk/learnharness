@@ -113,4 +113,4 @@ export type * from "./plugin-ui.ts";
 export type * from "./plugin-tree.ts";
 export * from "./plugin-agents.ts";
 
-export { CODEX_CLI_PROVIDER, type CodexInstallationStatus } from "./contracts/codex-cli.ts";
+export { CODEX_CLI_PROVIDER, type CodexCliRuntimeStatus, type CodexInstallationStatus, type CodexProviderConnectivity } from "./contracts/codex-cli.ts";

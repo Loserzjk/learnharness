@@ -7,3 +7,10 @@ export interface CodexInstallationStatus {
 	protocolVersion?: string;
 	message?: string;
 }
+
+export type CodexProviderConnectivity = "unverified" | "verified";
+export type CodexCliRuntimeStatus = CodexInstallationStatus & {
+	providerConnectivity: CodexProviderConnectivity;
+	lastRequestError: string | null;
+	checking: boolean;
+};

@@ -21,6 +21,7 @@ import { composeSideChatInstructions, streamSideAnswer } from "../agent/side-cha
 import { effectiveSettings, stores } from "./stores.ts";
 import { providerKeyPresent } from "./keys.ts";
 import { refreshConnectionCatalog } from "./model-catalog.ts";
+import { codexModelUnavailableError } from "../agent/codex-cli/provider.ts";
 import { awaitCompaction } from "./compaction.ts";
 
 export type SideStreamEvent =
@@ -268,6 +269,8 @@ async function productionEngineFor(record: ChatRecord): Promise<SideEngine | Res
 	const spec = resolveSideQuestionSpec(record.settings, stores.settingsStore.readSettings());
 	if (!spec) return Response.json(modelsNotConfigured(["strong"]), { status: 503 });
 	if (isSubscriptionProvider(spec.provider)) await refreshConnectionCatalog(spec.provider);
+	const unavailable = codexModelUnavailableError(spec.provider, spec.id);
+	if (unavailable) return Response.json({ error: unavailable.message }, { status: 503 });
 	if (!providerKeyPresent(spec.provider)) return Response.json(providerKeyMissingEnvelope(spec.provider, ["strong"]), { status: 503 });
 	try {
 		let denied = false;

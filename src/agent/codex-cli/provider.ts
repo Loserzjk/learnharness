@@ -34,6 +34,21 @@ export function setCodexModels(models: CodexAppModel[]): void {
 
 export function getCodexModels(): CodexModel[] { return shared[KEY] ?? []; }
 
+/** A saved identity can be executed only while that exact model is present
+ * in the app-server catalog published for the active Codex configuration. */
+export function codexModelAvailable(provider: string, id: string): boolean {
+	return provider !== CODEX_CLI_PROVIDER || getCodexModels().some((model) => model.id === id);
+}
+
+const CODEX_MODEL_UNAVAILABLE_MESSAGE = "The selected Codex model is unavailable. Run Check again and select an available model.";
+
+/** Return the shared stale-model failure while leaving each caller free to
+ * present it through its own boundary (HTTP response, thrown error, or stream
+ * result). Non-Codex providers are never gated by the Codex catalog. */
+export function codexModelUnavailableError(provider: string, id: string): Error | undefined {
+	return codexModelAvailable(provider, id) ? undefined : new Error(CODEX_MODEL_UNAVAILABLE_MESSAGE);
+}
+
 export function createCodexCliProvider(stream: StreamFunction): Provider {
 	const base = createProvider({ id: CODEX_CLI_PROVIDER, name: "Codex CLI", auth: { apiKey: { name: "Codex CLI", resolve: async () => ({ auth: {}, source: "Codex CLI" }) } }, models: [], api: { stream, streamSimple: stream } });
 	return { ...base, getModels: getCodexModels, getAllModels: getCodexModels };
