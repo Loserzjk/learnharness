@@ -1,12 +1,9 @@
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
 import { Type } from "typebox";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { PaperArtifacts, PaperOutlineSection } from "../../core/contracts.ts";
 import { createPaperOutline, PaperOutlineError } from "../../core/paper-outline.ts";
 import type { EnabledTools } from "../../core/pending.ts";
 import type { ChatStore, JobStore } from "../../core/ports.ts";
-import type { MineruPageEntry } from "../subagents/mineru.ts";
 import {
 	explainInputProblems,
 	paperExplainInputObject,
@@ -17,6 +14,12 @@ import type { BilingualExcerptDetails } from "../../core/paper-excerpt.ts";
 import { invalidInputResult, questionResult, runWithAbortGuard, serverExecute } from "../tool-execute.ts";
 import { filterEnabledTools } from "../../core/pending.ts";
 import { resolveSourcePath } from "./fs-shared.ts";
+import {
+	loadPaperDocument,
+	type PaperDocumentIndex,
+	type PaperIndexedSection,
+	type PaperParagraph,
+} from "./paper-document.ts";
 import { findTool } from "./find.ts";
 import { grepTool } from "./grep.ts";
 import { lsTool } from "./ls.ts";
@@ -35,6 +38,8 @@ import {
 } from "../tools.ts";
 import { createShowImageTool } from "./show-image.ts";
 
+export { loadPaperDocument, type PaperDocumentIndex, type PaperIndexedSection, type PaperParagraph };
+
 export interface PaperToolContext {
 	chatId: string;
 	chatStore: Pick<ChatStore, "getChat" | "saveImageSnapshot" | "savePaperState">;
@@ -43,240 +48,8 @@ export interface PaperToolContext {
 	searchAvailable?: JobToolContext["searchAvailable"];
 }
 
-export interface PaperParagraph {
-	index: number;
-	id: string;
-	page: number;
-	sectionId: string | null;
-	sectionTitle: string | null;
-	text: string;
-	images: string[];
-}
-
-export interface PaperIndexedSection {
-	id: string;
-	title: string;
-	depth: number;
-	pageStart: number;
-	pageEnd: number;
-	paragraphStart: number;
-	paragraphEnd: number;
-	images: string[];
-}
-
-export interface PaperDocumentIndex {
-	title: string;
-	pageCount: number;
-	paragraphs: PaperParagraph[];
-	sections: PaperIndexedSection[];
-	imagesDir?: string;
-	hasPdf: boolean;
-}
-
-const IMAGE_REF_RE = /!\[[^\]]*\]\(([^)\s]+)\)|<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi;
-const HEADING_RE = /^(#{1,6})\s+(.+?)\s*$/;
-const PAGE_COMMENT_RE = /^<!--\s*(?:mineru-)?page\s*:?\s*(\d+)\s*-->$/i;
 const DEFAULT_MAX_CHARS = 12_000;
 const HARD_MAX_CHARS = 24_000;
-const VIRTUAL_BLOCK_PARAGRAPHS = 10;
-
-function extractRefs(text: string, imagesDir?: string, markdownDir?: string): string[] {
-	const refs = new Set<string>();
-	for (const match of text.matchAll(IMAGE_REF_RE)) {
-		const raw = (match[1] ?? match[2] ?? "").trim();
-		if (!raw || /^(?:https?:|data:)/i.test(raw)) continue;
-		const cleaned = raw.replace(/^\.[\\/]/, "");
-		let resolvedCandidate: string;
-		if (imagesDir && cleaned.startsWith("images/")) {
-			resolvedCandidate = path.join(imagesDir, cleaned.slice("images/".length));
-		} else if (markdownDir && !path.isAbsolute(raw)) {
-			resolvedCandidate = path.resolve(markdownDir, cleaned);
-		} else if (imagesDir && !path.isAbsolute(raw)) {
-			resolvedCandidate = path.join(imagesDir, cleaned);
-		} else {
-			resolvedCandidate = raw;
-		}
-		try {
-			refs.add(resolveSourcePath(resolvedCandidate));
-		} catch {
-			// Skip or fail-closed on protected paths.
-		}
-	}
-	return [...refs];
-}
-
-function splitByPageComments(markdown: string): Array<{ page: number; markdown: string }> | null {
-	const lines = markdown.replace(/\r\n/g, "\n").split("\n");
-	const entries: Array<{ page: number; lines: string[] }> = [];
-	let currentPage: number | null = null;
-	let currentLines: string[] = [];
-	let foundMarker = false;
-
-	for (const line of lines) {
-		const m = PAGE_COMMENT_RE.exec(line.trim());
-		if (m?.[1]) {
-			foundMarker = true;
-			if (currentPage !== null && currentLines.some((l) => l.trim().length > 0)) {
-				entries.push({ page: currentPage, lines: currentLines });
-			}
-			currentPage = Number.parseInt(m[1], 10);
-			currentLines = [];
-			continue;
-		}
-		if (currentPage === null) currentPage = 1;
-		currentLines.push(line);
-	}
-	if (!foundMarker) return null;
-	if (currentPage !== null && currentLines.some((l) => l.trim().length > 0)) {
-		entries.push({ page: currentPage, lines: currentLines });
-	}
-	return entries.map((e) => ({ page: e.page, markdown: e.lines.join("\n") }));
-}
-
-/** Split markdown into blank-line-separated blocks while keeping fenced code
- *  blocks and `$$...$$` display math blocks intact. */
-function splitMarkdownBlocks(markdown: string): string[] {
-	const lines = markdown.replace(/\r\n/g, "\n").split("\n");
-	const blocks: string[] = [];
-	let current: string[] = [];
-	let inFence = false;
-	let inMath = false;
-
-	const flush = () => {
-		const text = current.join("\n").trim();
-		if (text.length > 0) blocks.push(text);
-		current = [];
-	};
-
-	for (const line of lines) {
-		const trimmed = line.trim();
-		if (/^```/.test(trimmed)) {
-			inFence = !inFence;
-			current.push(line);
-			continue;
-		}
-		if (!inFence && trimmed === "$$") {
-			inMath = !inMath;
-			current.push(line);
-			continue;
-		}
-		if (!inFence && !inMath && trimmed === "") {
-			flush();
-			continue;
-		}
-		// Keep headings as their own blocks so section boundaries stay crisp.
-		if (!inFence && !inMath && HEADING_RE.test(trimmed)) {
-			flush();
-			blocks.push(trimmed);
-			continue;
-		}
-		current.push(line);
-	}
-	flush();
-	return blocks;
-}
-
-export async function loadPaperDocument(artifacts: PaperArtifacts): Promise<PaperDocumentIndex> {
-	const resolvedMd = resolveSourcePath(artifacts.markdownPath);
-	const markdown = await fs.readFile(resolvedMd, "utf8");
-
-	let pages: MineruPageEntry[] | null = null;
-	if (artifacts.pagesJsonPath) {
-		const resolvedPages = resolveSourcePath(artifacts.pagesJsonPath);
-		const raw = JSON.parse(await fs.readFile(resolvedPages, "utf8")) as { pages?: MineruPageEntry[] };
-		if (Array.isArray(raw?.pages) && raw.pages.length > 0) {
-			pages = raw.pages;
-		}
-	}
-
-	const pageEntries: Array<{ page: number; markdown: string }> = pages
-		? pages.map((p) => ({ page: p.page, markdown: p.markdown }))
-		: splitByPageComments(markdown) ?? [{ page: 1, markdown }];
-
-	const markdownDir = path.dirname(resolvedMd);
-	const paragraphs: PaperParagraph[] = [];
-	const sections: PaperIndexedSection[] = [];
-	let currentSection: PaperIndexedSection | null = null;
-	let detectedTitle = artifacts.title?.trim() || "";
-
-	for (const entry of pageEntries) {
-		const blocks = splitMarkdownBlocks(entry.markdown);
-		for (const block of blocks) {
-			const pIndex = paragraphs.length + 1;
-			const headingMatch = HEADING_RE.exec(block);
-			if (headingMatch) {
-				const depth = headingMatch[1]!.length;
-				const title = headingMatch[2]!.trim();
-				if (!detectedTitle && depth === 1) detectedTitle = title;
-				if (currentSection) {
-					currentSection.paragraphEnd = pIndex - 1;
-				}
-				currentSection = {
-					id: `sec-${sections.length + 1}`,
-					title,
-					depth,
-					pageStart: entry.page,
-					pageEnd: entry.page,
-					paragraphStart: pIndex,
-					paragraphEnd: pIndex,
-					images: [],
-				};
-				sections.push(currentSection);
-			}
-			const images = extractRefs(block, artifacts.imagesDir, markdownDir);
-			if (currentSection) {
-				currentSection.pageEnd = entry.page;
-				currentSection.paragraphEnd = pIndex;
-				for (const img of images) {
-					if (!currentSection.images.includes(img)) currentSection.images.push(img);
-				}
-			}
-			paragraphs.push({
-				index: pIndex,
-				id: `p${pIndex}`,
-				page: entry.page,
-				sectionId: currentSection?.id ?? null,
-				sectionTitle: currentSection?.title ?? null,
-				text: block,
-				images,
-			});
-		}
-	}
-
-	if (sections.length === 0 && paragraphs.length > 0) {
-		for (let start = 0; start < paragraphs.length; start += VIRTUAL_BLOCK_PARAGRAPHS) {
-			const slice = paragraphs.slice(start, start + VIRTUAL_BLOCK_PARAGRAPHS);
-			const first = slice[0]!;
-			const last = slice[slice.length - 1]!;
-			const secId = `sec-${sections.length + 1}`;
-			const title = `Block ${sections.length + 1} (${first.id}..${last.id})`;
-			const images = Array.from(new Set(slice.flatMap((p) => p.images)));
-			for (const p of slice) {
-				p.sectionId = secId;
-				p.sectionTitle = title;
-			}
-			sections.push({
-				id: secId,
-				title,
-				depth: 1,
-				pageStart: first.page,
-				pageEnd: last.page,
-				paragraphStart: first.index,
-				paragraphEnd: last.index,
-				images,
-			});
-		}
-	}
-
-	return {
-		title: detectedTitle || path.basename(artifacts.markdownPath, path.extname(artifacts.markdownPath)),
-		pageCount: artifacts.pageCount ?? pageEntries.length,
-		paragraphs,
-		sections,
-		imagesDir: artifacts.imagesDir,
-		hasPdf: Boolean(artifacts.pdfPath),
-	};
-}
 
 function requireReadyPaperArtifacts(ctx: PaperToolContext): PaperArtifacts {
 	const record = ctx.chatStore.getChat(ctx.chatId);
@@ -358,37 +131,27 @@ function sectionIdProblem(ctx: Pick<PaperToolContext, "chatId" | "chatStore">, s
 	return null;
 }
 
-function paperQuizToolFor(ctx: Pick<PaperToolContext, "chatId" | "chatStore">): AgentTool<typeof paperQuizInputObject> {
+function paperQuestionToolFor<T extends typeof paperQuizInputObject | typeof paperExplainInputObject>(
+	ctx: Pick<PaperToolContext, "chatId" | "chatStore">,
+	spec: {
+		name: "quiz" | "explain";
+		description: string;
+		parameters: T;
+		inputProblems: (input: Parameters<AgentTool<T>["execute"]>[1]) => readonly string[];
+	},
+): AgentTool<T> {
 	return {
-		name: "quiz",
-		label: "quiz",
-		description: quizDescription({ name: "quiz", nodeId: false, types: true, positionField: "sectionId" }),
-		parameters: paperQuizInputObject,
+		name: spec.name,
+		label: spec.name,
+		description: spec.description,
+		parameters: spec.parameters,
 		prepareArguments: prepareQuestionArguments,
 		executionMode: "sequential",
 		execute: async (_toolCallId, input) => {
-			const problems = [...quizInputProblems(input)];
+			const problems = [...spec.inputProblems(input)];
 			const sectionProblem = sectionIdProblem(ctx, input.sectionId);
 			if (sectionProblem) problems.push(sectionProblem);
-			if (problems.length > 0) return invalidInputResult("quiz", problems);
-			return questionResult();
-		},
-	};
-}
-
-function paperExplainToolFor(ctx: Pick<PaperToolContext, "chatId" | "chatStore">): AgentTool<typeof paperExplainInputObject> {
-	return {
-		name: "explain",
-		label: "explain",
-		description: explainDescription("explain", false, "sectionId"),
-		parameters: paperExplainInputObject,
-		prepareArguments: prepareQuestionArguments,
-		executionMode: "sequential",
-		execute: async (_toolCallId, input) => {
-			const problems = [...explainInputProblems(input)];
-			const sectionProblem = sectionIdProblem(ctx, input.sectionId);
-			if (sectionProblem) problems.push(sectionProblem);
-			if (problems.length > 0) return invalidInputResult("explain", problems);
+			if (problems.length > 0) return invalidInputResult(spec.name, problems);
 			return questionResult();
 		},
 	};
@@ -785,7 +548,23 @@ export function createPaperTools(
 
 	const mechanics = quizMechanics(enabled);
 	const quizzing: Record<string, AgentTool<any>> =
-		mechanics === "free" ? { explain: paperExplainToolFor(ctx) } : { quiz: paperQuizToolFor(ctx) };
+		mechanics === "free"
+			? {
+					explain: paperQuestionToolFor(ctx, {
+						name: "explain",
+						description: explainDescription("explain", false, "sectionId"),
+						parameters: paperExplainInputObject,
+						inputProblems: explainInputProblems,
+					}),
+				}
+			: {
+					quiz: paperQuestionToolFor(ctx, {
+						name: "quiz",
+						description: quizDescription({ name: "quiz", nodeId: false, types: true, positionField: "sectionId" }),
+						parameters: paperQuizInputObject,
+						inputProblems: quizInputProblems,
+					}),
+				};
 
 	return healToolRecord(
 		filterEnabledTools(

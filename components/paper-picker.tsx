@@ -2,7 +2,24 @@
 
 import { useEffect, useState } from "react";
 import { BookOpenIcon, XIcon } from "lucide-react";
-import { filePathLabel, type MineruCacheEntrySummary } from "@/src/core";
+import { filePathLabel, parseFilePaths, type MineruCacheEntrySummary } from "@/src/core";
+
+export function extractPaperPathFromDraft(text: string): { sourcePath: string; remainingText: string } | null {
+	const parts = parseFilePaths(text);
+	const firstPath = parts.find((p): p is Extract<typeof p, { kind: "path" }> => p.kind === "path");
+	if (!firstPath) return null;
+	const remainingText = (text.slice(0, firstPath.start) + text.slice(firstPath.end)).trim();
+	return { sourcePath: firstPath.path, remainingText };
+}
+
+export function MineruConfigNotice({ code }: { code?: string }) {
+	if (code !== "mineru_disabled" && code !== "mineru_unavailable") return null;
+	return (
+		<a href="/settings" className="mt-1 inline-block text-xs underline hover:opacity-80">
+			前往 Settings → Agent → Tools 配置 MinerU
+		</a>
+	);
+}
 
 export interface SelectedPaper {
 	cacheKey?: string;

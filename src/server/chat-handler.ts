@@ -120,6 +120,20 @@ function settlementErrorText(error: unknown): string {
 	return error instanceof TurnPersistenceError ? error.message : "An error occurred.";
 }
 
+const INSTRUCTION_ROLE_BY_KIND = {
+	practice: "practice",
+	paper: "paper",
+} as const;
+
+function instructionRoleForKind(kind: string | undefined): "practice" | "paper" | "teacher" {
+	return kind === "practice" || kind === "paper" ? INSTRUCTION_ROLE_BY_KIND[kind] : "teacher";
+}
+
+function compactionKindForRecord(record: { kind?: string; messages: readonly LhMessage[] }): "practice" | "paper" | "teach" | "probe" {
+	if (record.kind === "practice" || record.kind === "paper") return record.kind;
+	return hasProbeDone(record.messages) ? "teach" : "probe";
+}
+
 const jobRunner = createJobRunner({
 	chatStore: stores.chatStore,
 	jobStore: stores.jobStore,
@@ -396,9 +410,7 @@ export async function handleChatInput(
 	const modelIdForCompaction = `${conversationEngine.model.provider}:${conversationEngine.model.id}`;
 	const contextWindow = catalogContextLimits().get(modelIdForCompaction);
 	const thresholdTokens = effectiveThresholdTokens(effective.compaction?.thresholdTokens, contextWindow);
-	const systemPromptTokens = Math.ceil(
-		composeInstructions(record.kind === "practice" ? "practice" : record.kind === "paper" ? "paper" : "teacher").length / 4,
-	);
+	const systemPromptTokens = Math.ceil(composeInstructions(instructionRoleForKind(record.kind)).length / 4);
 	const estimateModel = effective.compaction.includeReasoning ? conversationEngine.model : undefined;
 	const fitsSideContext = (messages: readonly LhMessage[]) => {
 		const live = messages.filter((message) => (message as { role: string }).role !== "system");
@@ -423,7 +435,7 @@ export async function handleChatInput(
 			engine: compactionEngine,
 			canStart: () => !isTurnRunning(chatId) && connectionBackgroundAllowed(conversation.provider),
 			modelId: modelIdForCompaction,
-			kind: record.kind === "practice" ? "practice" : record.kind === "paper" ? "paper" : hasProbeDone(record.messages) ? "teach" : "probe",
+			kind: compactionKindForRecord(record),
 			includeReasoning: effective.compaction.includeReasoning,
 			thresholdTokens,
 			systemPromptTokens,
@@ -982,15 +994,13 @@ export async function handleChatInput(
 							engine: kickEngine,
 							canStart: () => !isTurnRunning(chatId) && connectionBackgroundAllowed(spec.provider),
 							modelId: kickModelId,
-							kind: freshRecord.kind === "practice" ? "practice" : freshRecord.kind === "paper" ? "paper" : hasProbeDone(freshRecord.messages) ? "teach" : "probe",
+							kind: compactionKindForRecord(freshRecord),
 							includeReasoning: fresh.compaction.includeReasoning,
 							thresholdTokens: effectiveThresholdTokens(
 								fresh.compaction?.thresholdTokens,
 								catalogContextLimits().get(kickModelId),
 							),
-							systemPromptTokens: Math.ceil(
-								composeInstructions(freshRecord.kind === "practice" ? "practice" : freshRecord.kind === "paper" ? "paper" : "teacher").length / 4,
-							),
+							systemPromptTokens: Math.ceil(composeInstructions(instructionRoleForKind(freshRecord.kind)).length / 4),
 						};
 					}, chatId);
 			},

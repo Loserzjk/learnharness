@@ -5,6 +5,7 @@ import { isValidMineruCacheKey, type ChatRecord, type PaperSessionState, type Pa
 import { inspectMineruPathCache, readMineruCacheEntryMeta } from "../agent/subagents/mineru.ts";
 import { abortPreparseJob, getMineruPreparseManager } from "../agent/subagents/mineru-preparse.ts";
 import { resolveSourcePath } from "../agent/tools/fs-shared.ts";
+import { resolveMarkdownImageCandidates } from "../agent/tools/paper-document.ts";
 import { effectiveSettings, stores } from "./stores.ts";
 
 export type PaperCreationResolution =
@@ -80,24 +81,10 @@ async function resolveCacheKeyCreation(
 	};
 }
 
-const IMAGE_REF_RE = /!\[[^\]]*\]\(([^)\s]+)\)|<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi;
 const PREFERRED_MD_NAMES = ["full.md", "markdown.md", "main.md", "index.md"];
 
-function isRemoteOrDataUri(ref: string): boolean {
-	return /^(?:https?:|data:)/i.test(ref);
-}
-
 async function validateMarkdownImageRefs(markdown: string, markdownDir: string, imagesDir?: string): Promise<void> {
-	for (const match of markdown.matchAll(IMAGE_REF_RE)) {
-		const raw = (match[1] ?? match[2] ?? "").trim();
-		if (!raw || isRemoteOrDataUri(raw)) continue;
-		const cleaned = raw.replace(/^\.[\\/]/, "");
-		const candidate =
-			imagesDir && cleaned.startsWith("images/")
-				? path.join(imagesDir, cleaned.slice("images/".length))
-				: path.isAbsolute(raw)
-					? raw
-					: path.resolve(markdownDir, cleaned);
+	for (const candidate of resolveMarkdownImageCandidates(markdown, { markdownDir, imagesDir })) {
 		resolveSourcePath(candidate);
 	}
 }

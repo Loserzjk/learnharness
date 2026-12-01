@@ -5,6 +5,24 @@ import { Loader2Icon, RefreshCwIcon, XCircleIcon } from "lucide-react";
 import type { MineruPreparseJobSnapshot, PaperSessionState } from "@/src/core";
 import { PaperPickerControl, type SelectedPaper } from "@/components/paper-picker";
 
+function extractProgressPercent(activity?: string): number | null {
+	if (!activity) return null;
+	const pctMatch = /(\d+(?:\.\d+)?)\s*%/.exec(activity);
+	if (pctMatch?.[1]) {
+		const pct = Number.parseFloat(pctMatch[1]);
+		if (Number.isFinite(pct)) return Math.max(0, Math.min(100, Math.round(pct)));
+	}
+	const ratioMatch = /(\d+)\s*\/\s*(\d+)/.exec(activity);
+	if (ratioMatch?.[1] && ratioMatch?.[2]) {
+		const done = Number.parseInt(ratioMatch[1], 10);
+		const total = Number.parseInt(ratioMatch[2], 10);
+		if (total > 0 && done >= 0 && done <= total) {
+			return Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+		}
+	}
+	return null;
+}
+
 export function PaperStatusBanner({
 	paper,
 	job,
@@ -27,32 +45,53 @@ export function PaperStatusBanner({
 	if (paper.status === "parsing") {
 		const activityText = job?.activity || "排队等待 MinerU 解析…";
 		const label = paper.source.label || paper.source.sourcePath || "主论文";
+		const progressPercent = extractProgressPercent(job?.activity);
 		return (
 			<div
 				data-testid="paper-parsing-banner"
-				className="mx-auto my-3 flex w-full max-w-[46rem] items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 text-sm shadow-sm"
+				className="mx-auto my-3 flex w-full max-w-[46rem] flex-col gap-2 rounded-xl border border-border bg-card px-4 py-3 text-sm shadow-sm"
 			>
-				<div className="flex min-w-0 items-center gap-2.5">
-					<Loader2Icon className="size-4 shrink-0 animate-spin text-muted-foreground" aria-hidden="true" />
-					<div className="min-w-0">
-						<div className="truncate font-medium text-foreground">
-							MinerU 正在解析主论文：{label}
-						</div>
-						<div className="truncate text-xs text-muted-foreground">
-							{activityText}
-							{job?.tier ? ` · tier: ${job.tier}` : ""}
+				<div className="flex items-center justify-between gap-3">
+					<div className="flex min-w-0 items-center gap-2.5">
+						<Loader2Icon className="size-4 shrink-0 animate-spin text-muted-foreground" aria-hidden="true" />
+						<div className="min-w-0">
+							<div className="truncate font-medium text-foreground">
+								MinerU 正在解析主论文：{label}
+							</div>
+							<div className="truncate text-xs text-muted-foreground">
+								{activityText}
+								{job?.tier ? ` · tier: ${job.tier}` : ""}
+							</div>
 						</div>
 					</div>
+					<button
+						type="button"
+						data-testid="paper-cancel-parse"
+						disabled={busy}
+						onClick={onCancel}
+						className="shrink-0 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent disabled:opacity-50 cursor-pointer"
+					>
+						取消解析
+					</button>
 				</div>
-				<button
-					type="button"
-					data-testid="paper-cancel-parse"
-					disabled={busy}
-					onClick={onCancel}
-					className="shrink-0 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent disabled:opacity-50 cursor-pointer"
+				<div
+					role="progressbar"
+					data-testid="paper-parse-progress"
+					aria-label="主论文解析进度"
+					aria-valuemin={0}
+					aria-valuemax={100}
+					{...(progressPercent !== null ? { "aria-valuenow": progressPercent } : {})}
+					className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
 				>
-					取消解析
-				</button>
+					{progressPercent !== null ? (
+						<div
+							className="h-full rounded-full bg-primary transition-[width] duration-300"
+							style={{ width: `${progressPercent}%` }}
+						/>
+					) : (
+						<div className="h-full w-1/3 animate-pulse rounded-full bg-primary/70" />
+					)}
+				</div>
 			</div>
 		);
 	}
