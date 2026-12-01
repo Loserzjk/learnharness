@@ -51,6 +51,8 @@ import { isInteractionScopeEligible } from "./plugin-input-focus";
 import { JobsContext } from "@/components/jobs-context";
 import { StatsBar } from "@/components/stats-bar";
 import { useServerEvent, useServerResync } from "@/components/server-events";
+import { PaperStatusBanner } from "@/components/paper-status-banner";
+import type { SelectedPaper } from "@/components/paper-picker";
 import {
 	isProviderKeyRefusal,
 	firstSourceTextParts,
@@ -65,6 +67,7 @@ import {
 	type ChatInput,
 	type ChatSettings,
 	type LhMessage,
+	type MineruPreparseJobSnapshot,
 	type ModelSlotName,
 	type PaperOutlineSection,
 	type PaperSessionState,
@@ -309,6 +312,56 @@ export function Chat({
 	// settled terminal's callback — a stable ref assigned below, once
 	// syncFromServer exists (refs, not closures: no stale capture).
 	const reattachSettledRef = useRef<() => void>(() => {});
+	const [paperState, setPaperState] = useState<PaperSessionState | undefined>(initialPaper);
+	const [paperJob, setPaperJob] = useState<MineruPreparseJobSnapshot | null>(null);
+	const [paperActionBusy, setPaperActionBusy] = useState(false);
+
+	const refreshPaperState = useCallback(async () => {
+		if (kind !== "paper") return;
+		try {
+			const res = await fetch(`/api/chats/${chatId}`, { cache: "no-store" });
+			if (!res.ok) return;
+			const data = (await res.json()) as { paper?: PaperSessionState; paperJob?: MineruPreparseJobSnapshot };
+			if (data.paper) setPaperState(data.paper);
+			setPaperJob(data.paperJob ?? null);
+		} catch {
+			/* transient poll failure */
+		}
+	}, [chatId, kind]);
+
+	useServerEvent("mineru-changed", () => {
+		if (kind === "paper" && paperState?.status === "parsing") {
+			void refreshPaperState();
+		}
+	});
+
+	useEffect(() => {
+		if (kind === "paper" && paperState?.status === "parsing") {
+			void refreshPaperState();
+		}
+	}, [kind, paperState?.status, refreshPaperState]);
+
+	const handlePaperAction = useCallback(
+		async (payload: { action: "cancel" | "retry" } | { action: "replace"; paper: { cacheKey?: string; sourcePath?: string } }) => {
+			setPaperActionBusy(true);
+			try {
+				const res = await fetch(`/api/chats/${chatId}/paper`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(payload),
+				});
+				const data = (await res.json().catch(() => null)) as { paper?: PaperSessionState; title?: string; error?: string } | null;
+				if (data?.paper) setPaperState(data.paper);
+				if (data?.title) setTitleText(data.title);
+				if (!res.ok && data?.error) {
+					setPaperState((prev) => (prev ? { ...prev, status: "error", error: data.error } : prev));
+				}
+			} finally {
+				setPaperActionBusy(false);
+			}
+		},
+		[chatId],
+	);
 
 	// THE SESSION HOOK (Wave D, owner-approved 2026-09-26): the app-owned
 	// replacement for useChat + the AI-SDK transport. The record is native
@@ -863,9 +916,10 @@ export function Chat({
 		});
 	};
 
+	const paperReady = kind !== "paper" || !paperState || paperState.status === "ready";
 	const sentInitial = useRef(false);
 	useEffect(() => {
-		if (sentInitial.current || !surfaceTarget) return;
+		if (sentInitial.current || !surfaceTarget || !paperReady) return;
 		return scheduleOpeningSubmission(
 			() => !sentInitial.current && submissionMounted.current && submissionLive.current.surfaceTarget === surfaceTarget && !!findSurfaceBoundary(surfaceTarget),
 			() => {
@@ -884,7 +938,7 @@ export function Chat({
 				deliverOpeningPrompt(prompt!);
 			},
 		);
-	}, [chatId, initialPrompt, initialMessages, initiallyInFlight, surfaceTarget, deliverOpeningPrompt, applyText]);
+	}, [chatId, initialPrompt, initialMessages, initiallyInFlight, surfaceTarget, paperReady, deliverOpeningPrompt, applyText]);
 
 	useEffect(() => {
 		if (!hasConfirmedConversation) return;
@@ -1248,7 +1302,6 @@ export function Chat({
 	// The live plan popup (wave 4): opened by any transcript plan block, the
 	// top-bar plan chip, and the dock band's marginalia.
 	const [planOpen, setPlanOpen] = useState(false);
-	const [paperState, setPaperState] = useState<PaperSessionState | undefined>(initialPaper);
 	const [paperOutlineOpen, setPaperOutlineOpen] = useState(false);
 	// Real plan presence — gates the marginalia's clickable flank. A JSX
 	// element is always truthy; gating on the node alone mounted a phantom
@@ -1814,6 +1867,24 @@ export function Chat({
 					<TranscriptElementReporter onElement={setTranscriptElement} />
 					<ConversationContent className="min-h-full gap-0 p-0">
 						<div data-session-find-root="" className={`${COLUMN} flex flex-1 flex-col gap-4 pt-4`}>
+							{kind === "paper" && paperState && paperState.status !== "ready" && (
+								<PaperStatusBanner
+									paper={paperState}
+									job={paperJob}
+									readingStarted={hasConfirmedConversation}
+									busy={paperActionBusy}
+									onCancel={() => void handlePaperAction({ action: "cancel" })}
+									onRetry={() => void handlePaperAction({ action: "retry" })}
+									onReplace={(selected: SelectedPaper) =>
+										void handlePaperAction({
+											action: "replace",
+											paper: selected.cacheKey
+												? { cacheKey: selected.cacheKey }
+												: { sourcePath: selected.sourcePath },
+										})
+									}
+								/>
+							)}
 							{messages.length === 0 && !busy && (
 								<ConversationEmptyState
 									title="New session"

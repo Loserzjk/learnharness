@@ -2,10 +2,11 @@
 
 import { useEffect, useState } from "react";
 import { BookOpenIcon, XIcon } from "lucide-react";
-import type { MineruCacheEntrySummary } from "@/src/core";
+import { filePathLabel, type MineruCacheEntrySummary } from "@/src/core";
 
 export interface SelectedPaper {
-	cacheKey: string;
+	cacheKey?: string;
+	sourcePath?: string;
 	label: string;
 	pageCount?: number;
 	tier?: string;
@@ -37,6 +38,7 @@ export function PaperPickerControl({
 	const [loading, setLoading] = useState(false);
 	const [entries, setEntries] = useState<MineruCacheEntrySummary[] | null>(null);
 	const [error, setError] = useState<string | null>(null);
+	const [pathInput, setPathInput] = useState("");
 
 	useEffect(() => {
 		if (!open || entries !== null) return;
@@ -154,6 +156,39 @@ export function PaperPickerControl({
 							})}
 						</ul>
 					)}
+					<div className="mt-2 border-t border-border pt-2">
+						<div className="mb-1 px-1 text-[11px] text-muted-foreground">
+							Or paste local PDF / MinerU .md / directory path:
+						</div>
+						<div className="flex items-center gap-1">
+							<input
+								type="text"
+								data-testid="paper-path-input"
+								value={pathInput}
+								onChange={(e) => setPathInput(e.target.value)}
+								placeholder="/path/to/paper.pdf or mineru-dir"
+								className="min-w-0 flex-1 rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground outline-none focus:border-foreground/40"
+							/>
+							<button
+								type="button"
+								data-testid="paper-path-submit"
+								disabled={!pathInput.trim()}
+								onClick={() => {
+									const trimmed = pathInput.trim();
+									if (!trimmed) return;
+									onSelect({
+										sourcePath: trimmed,
+										label: filePathLabel(trimmed),
+									});
+									setPathInput("");
+									setOpen(false);
+								}}
+								className="rounded-md border border-border bg-accent/60 px-2 py-1 text-xs font-medium text-foreground hover:bg-accent disabled:opacity-50 cursor-pointer"
+							>
+								使用
+							</button>
+						</div>
+					</div>
 				</div>
 			)}
 		</div>
