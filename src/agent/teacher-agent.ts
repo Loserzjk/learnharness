@@ -62,7 +62,7 @@ export type AgentKind = "prober" | "teacher" | "practice" | "paper";
 export const CONVERSATION_TOOL_NAMES = Object.freeze([
 	...QUESTION_TOOLS, ...TOGGLEABLE_TOOLS, "probe_done", "read", "ls", "find", "grep",
 	"plan_init", "list_sessions", "list_propositions", "problem", "conclude",
-	"paper_outline", "paper_read", "paper_search", "paper_set_outline", "paper_advance_section",
+	"paper_outline", "paper_read", "paper_search", "paper_bilingual_excerpt", "paper_render_page", "paper_set_outline", "paper_advance_section",
 	sendToUserTool.name,
 ] as const);
 
@@ -410,8 +410,9 @@ export function createPracticeAgent(ctx: PracticeToolContext, opts: AgentBuildOp
 }
 
 export function createPaperAgent(ctx?: PaperToolContext, opts: AgentBuildOptions = {}) {
-	const tools = opts.tools ?? (ctx ? createPaperTools(ctx, opts.toolToggles) : { ask_user_question: bareQuestionTools().ask_user_question! });
-	return baseAgentOptions("paper", opts, Object.values(tools));
+	const engine = opts.engine ?? piEngineFor("teacher");
+	const tools = opts.tools ?? (ctx ? createPaperTools(ctx, opts.toolToggles, engine.model) : { ask_user_question: bareQuestionTools().ask_user_question! });
+	return baseAgentOptions("paper", { ...opts, engine }, Object.values(tools));
 }
 
 export type ProberAgent = ReturnType<typeof createProberAgent>;

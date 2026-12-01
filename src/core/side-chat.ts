@@ -38,6 +38,7 @@ import {
 	userFacingTextOf,
 } from "./native-messages.ts";
 import { activeCompactionOf, keptIndexFor } from "./compaction.ts";
+import { formatBilingualExcerptMarkdown, parseBilingualExcerptDetails } from "./paper-excerpt.ts";
 import { citationsToReadableText, collectCitations } from "./citations.ts";
 import { messageMarkdown } from "./session-markdown.ts";
 import { answeredOptionLetters } from "./answer-presentation.ts";
@@ -553,6 +554,12 @@ export function sideChatLessonDocument(messages: readonly LhMessage[]): string {
 				// Concluded: the shared engine reveals the committed solution.
 				const md = messageMarkdown(m, m.id, false, { messages, calls, failedOutputCalls: failedOutputs });
 				if (md) blocks.push(md);
+			} else if (result.toolName === "paper_bilingual_excerpt") {
+				const excerpt = parseBilingualExcerptDetails(result.details);
+				if (excerpt) {
+					const heading = excerpt.bilingual ? "### Bilingual Excerpt" : "### Original Excerpt";
+					blocks.push(`${heading}\n\n${formatBilingualExcerptMarkdown(excerpt)}`);
+				}
 			}
 		} else if (m.role === "custom") {
 			const marker = m as LhMarkerMessage;

@@ -57,6 +57,7 @@ import {
 	NOTES_EXTRACTOR_INSTRUCTIONS,
 } from "../src/agent/subagents/extraction.ts";
 import { getGraph, simplifyChains } from "../src/core/graph.ts";
+import { deleteChatTraces } from "../src/core/graph-deletion.ts";
 import { ModelsNotConfiguredError, ProviderKeyMissingError, providerKeyMissing, type ModelSlotName } from "../src/core/settings.ts";
 import { coverageOf, coverageSlots, messageViewLines } from "../src/core/coverage.ts";
 import { chatStore } from "../src/store/chats.ts";
@@ -2702,5 +2703,133 @@ describe("notes import completion and retry reliability", () => {
 		assert.equal(ledgers.readSources().length, 1);
 		assert.equal(ledgers.readSources()[0]!.extractions?.length, 2);
 		assert.equal(ledgers.readNodes().length, 2);
+	});
+});
+
+describe("paper session extraction & bilingual excerpt deduplication (Ticket 06)", () => {
+	it("fingerprints and extracts only 精读拆解 and 收尾复盘 prose, completely excluding paper_bilingual_excerpt original & translation, and cleans up on delete", async () => {
+		const chat = chatStore.createChat("Transformer Paper Deep Reading", "paper", {
+			source: { kind: "mineru-cache", cacheKey: `${"c".repeat(64)}_standard`, label: "transformer.pdf" },
+			status: "ready",
+		});
+		createdChats.push(chat.id);
+
+		const ORIGINAL_SENTINEL = "EXCERPT_ONLY_ORIGINAL_SENTINEL_991";
+		const TRANSLATION_SENTINEL = "EXCERPT_ONLY_TRANSLATION_SENTINEL_992";
+		const DECONSTRUCTION_PROSE = "精读拆解：Scaled Dot-Product Attention 通过除以 sqrt(d_k) 来防止点积过大导致 softmax 进入梯度极小的饱和区。";
+		const WRAPUP_PROSE = "收尾复盘：Transformer 完全抛弃循环结构，仅依赖自注意力与位置编码实现并行序列建模。";
+
+		const msgs: LhMessage[] = [
+			user("u1", "开始精读"),
+			...assistant("a_excerpt_and_deconstruct", [
+				{
+					name: "paper_bilingual_excerpt",
+					toolCallId: "tc_excerpt_1",
+					input: {
+						paragraphStart: 1,
+						paragraphEnd: 1,
+						translations: [`译文：${TRANSLATION_SENTINEL}`],
+						sectionTitle: "2.1 Scaled Dot-Product Attention",
+					},
+					output: {
+						text: "Presented bilingual excerpt p1..p1 (1 paragraph(s), p. 4, 2.1 Scaled Dot-Product Attention). Proceed with 精读拆解 below without repeating the verbatim text.",
+						details: {
+							paragraphStart: 1,
+							paragraphEnd: 1,
+							pageStart: 4,
+							pageEnd: 4,
+							sectionTitle: "2.1 Scaled Dot-Product Attention",
+							bilingual: true,
+							items: [
+								{
+									id: "p1",
+									page: 4,
+									original: `We scale the dot products by 1/sqrt(d_k). ${ORIGINAL_SENTINEL}`,
+									translation: `译文：${TRANSLATION_SENTINEL}`,
+								},
+							],
+						},
+					},
+				},
+				{ type: "text", text: DECONSTRUCTION_PROSE },
+			]),
+			user("u2", "继续收尾"),
+			...assistant("a_wrapup", [{ type: "text", text: WRAPUP_PROSE }]),
+		];
+		chatStore.saveMessages(chat.id, msgs);
+
+		// 1. Coverage fingerprinting only counts assistant prose (精读拆解 + 收尾复盘), never tool results or excerpt args
+		const slots = coverageSlots(msgs);
+		const cov = coverageOf(msgs, [], chat.id);
+		assert.equal(cov.uncoveredCount, 2, "only the 2 assistant prose messages are visible to coverage");
+		const deconstructSlot = slots.find((s) => s.message.id === "a_excerpt_and_deconstruct")!;
+		assert.ok(deconstructSlot.tokens > 0);
+		assert.equal(
+			deconstructSlot.tokens,
+			Math.ceil(`TEACHER [a_excerpt_and_deconstruct] ${DECONSTRUCTION_PROSE}`.length / 4),
+			"excerpt toolCall translations and toolResult original text must not inflate coverage tokens",
+		);
+		const toolResultSlot = slots.find((s) => s.message.role === "toolResult")!;
+		assert.equal(toolResultSlot.tokens, 0, "paper_bilingual_excerpt toolResult is invisible to coverage");
+
+		// 2. Run extraction pipeline and inspect exact extractor prompt
+		const ledgers = memoryLedgers();
+		let seenExtractorPrompt = "";
+		const extractorEngine: PiEngine = fauxEngine([
+			(ctx) => {
+				seenExtractorPrompt = ctx.messages.map((m) => JSON.stringify(m)).join("\n");
+				return fauxAssistantMessage(
+					[
+						fauxToolCall("submit_findings", {
+							propositions: [
+								{
+									id: "p1",
+									name: "Scaled Dot-Product Attention 缩放因子",
+									statement: "在点积注意力中除以 sqrt(d_k) 可防止高维点积过大导致 softmax 梯度饱和。",
+									messageId: "a_excerpt_and_deconstruct",
+								},
+								{
+									id: "p2",
+									name: "Transformer 纯注意力序列建模",
+									statement: "Transformer 不依赖循环结构，仅通过自注意力与位置编码实现并行序列建模。",
+									messageId: "a_wrapup",
+								},
+							],
+							chains: [{ premises: ["p1"], conclusion: "p2" }],
+						}),
+					],
+					{ stopReason: "toolUse" },
+				);
+			},
+		]);
+
+		const verdict: AuditVerdicts = { links: [] };
+		const pipeline = createExtractionPipeline({
+			chatStore,
+			graphStore: ledgers,
+			extractor: extractorEngine,
+			auditor: submitModel("submit_review", verdict),
+		});
+		const stats = await pipeline.runExtraction(chat.id);
+		assert.deepEqual(stats, { nodes: 2, chains: 1 });
+
+		assert.ok(seenExtractorPrompt.includes(DECONSTRUCTION_PROSE), "extractor sees 精读拆解 prose");
+		assert.ok(seenExtractorPrompt.includes(WRAPUP_PROSE), "extractor sees 收尾复盘 prose");
+		assert.equal(seenExtractorPrompt.includes(ORIGINAL_SENTINEL), false, "extractor must NOT see bilingual excerpt original");
+		assert.equal(seenExtractorPrompt.includes(TRANSLATION_SENTINEL), false, "extractor must NOT see bilingual excerpt translation");
+
+		// 3. Source attribution & coverage checkpoint
+		const graph = getGraph(ledgers);
+		assert.equal(graph.nodes.length, 2);
+		assert.ok(graph.nodes.every((n) => n.provenance.some((p) => p.chatId === chat.id)), "nodes attributed to paper chatId");
+		assert.equal(coverageOf(msgs, ledgers.readCoverage(), chat.id).uncoveredCount, 0, "all prose covered after run");
+
+		// 4. Chat deletion cleans up paper session's graph traces & coverage
+		const deleted = deleteChatTraces(ledgers, chat.id, "delete-nodes");
+		assert.equal(deleted.nodesRemoved, 2);
+		assert.equal(deleted.chainsRemoved, 1);
+		assert.equal(ledgers.readNodes().length, 0);
+		assert.equal(ledgers.readChains().length, 0);
+		assert.equal(ledgers.readCoverage().length, 0);
 	});
 });
