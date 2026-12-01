@@ -26,7 +26,10 @@ export async function POST(req: Request) {
 	if (body.kind === "paper") {
 		const resolved = await resolvePaperCreation(body.paper);
 		if (!resolved.ok) {
-			return Response.json({ error: resolved.error }, { status: resolved.status });
+			return Response.json(
+				{ error: resolved.error, ...(resolved.code ? { code: resolved.code } : {}) },
+				{ status: resolved.status },
+			);
 		}
 		chat = createChat(resolved.defaultTitle || titleFromPrompt(title || "Untitled paper"), "paper", resolved.paper);
 	} else {

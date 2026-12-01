@@ -58,23 +58,62 @@ export interface PaperDocumentIndex {
 
 const IMAGE_REF_RE = /!\[[^\]]*\]\(([^)\s]+)\)|<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi;
 const HEADING_RE = /^(#{1,6})\s+(.+?)\s*$/;
+const PAGE_COMMENT_RE = /^<!--\s*(?:mineru-)?page\s*:?\s*(\d+)\s*-->$/i;
 const DEFAULT_MAX_CHARS = 12_000;
 const HARD_MAX_CHARS = 24_000;
+const VIRTUAL_BLOCK_PARAGRAPHS = 10;
 
-function extractRefs(text: string, imagesDir?: string): string[] {
+function extractRefs(text: string, imagesDir?: string, markdownDir?: string): string[] {
 	const refs = new Set<string>();
 	for (const match of text.matchAll(IMAGE_REF_RE)) {
-		const raw = match[1] ?? match[2];
-		if (!raw) continue;
-		if (imagesDir && raw.startsWith("images/")) {
-			refs.add(path.join(imagesDir, raw.slice("images/".length)));
+		const raw = (match[1] ?? match[2] ?? "").trim();
+		if (!raw || /^(?:https?:|data:)/i.test(raw)) continue;
+		const cleaned = raw.replace(/^\.[\\/]/, "");
+		let resolvedCandidate: string;
+		if (imagesDir && cleaned.startsWith("images/")) {
+			resolvedCandidate = path.join(imagesDir, cleaned.slice("images/".length));
+		} else if (markdownDir && !path.isAbsolute(raw)) {
+			resolvedCandidate = path.resolve(markdownDir, cleaned);
 		} else if (imagesDir && !path.isAbsolute(raw)) {
-			refs.add(path.join(imagesDir, raw));
+			resolvedCandidate = path.join(imagesDir, cleaned);
 		} else {
-			refs.add(raw);
+			resolvedCandidate = raw;
+		}
+		try {
+			refs.add(resolveSourcePath(resolvedCandidate));
+		} catch {
+			// Skip or fail-closed on protected paths.
 		}
 	}
 	return [...refs];
+}
+
+function splitByPageComments(markdown: string): Array<{ page: number; markdown: string }> | null {
+	const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+	const entries: Array<{ page: number; lines: string[] }> = [];
+	let currentPage: number | null = null;
+	let currentLines: string[] = [];
+	let foundMarker = false;
+
+	for (const line of lines) {
+		const m = PAGE_COMMENT_RE.exec(line.trim());
+		if (m?.[1]) {
+			foundMarker = true;
+			if (currentPage !== null && currentLines.some((l) => l.trim().length > 0)) {
+				entries.push({ page: currentPage, lines: currentLines });
+			}
+			currentPage = Number.parseInt(m[1], 10);
+			currentLines = [];
+			continue;
+		}
+		if (currentPage === null) currentPage = 1;
+		currentLines.push(line);
+	}
+	if (!foundMarker) return null;
+	if (currentPage !== null && currentLines.some((l) => l.trim().length > 0)) {
+		entries.push({ page: currentPage, lines: currentLines });
+	}
+	return entries.map((e) => ({ page: e.page, markdown: e.lines.join("\n") }));
 }
 
 /** Split markdown into blank-line-separated blocks while keeping fenced code
@@ -135,8 +174,9 @@ export async function loadPaperDocument(artifacts: PaperArtifacts): Promise<Pape
 
 	const pageEntries: Array<{ page: number; markdown: string }> = pages
 		? pages.map((p) => ({ page: p.page, markdown: p.markdown }))
-		: [{ page: 1, markdown }];
+		: splitByPageComments(markdown) ?? [{ page: 1, markdown }];
 
+	const markdownDir = path.dirname(resolvedMd);
 	const paragraphs: PaperParagraph[] = [];
 	const sections: PaperIndexedSection[] = [];
 	let currentSection: PaperIndexedSection | null = null;
@@ -166,7 +206,7 @@ export async function loadPaperDocument(artifacts: PaperArtifacts): Promise<Pape
 				};
 				sections.push(currentSection);
 			}
-			const images = extractRefs(block, artifacts.imagesDir);
+			const images = extractRefs(block, artifacts.imagesDir, markdownDir);
 			if (currentSection) {
 				currentSection.pageEnd = entry.page;
 				currentSection.paragraphEnd = pIndex;
@@ -181,6 +221,31 @@ export async function loadPaperDocument(artifacts: PaperArtifacts): Promise<Pape
 				sectionId: currentSection?.id ?? null,
 				sectionTitle: currentSection?.title ?? null,
 				text: block,
+				images,
+			});
+		}
+	}
+
+	if (sections.length === 0 && paragraphs.length > 0) {
+		for (let start = 0; start < paragraphs.length; start += VIRTUAL_BLOCK_PARAGRAPHS) {
+			const slice = paragraphs.slice(start, start + VIRTUAL_BLOCK_PARAGRAPHS);
+			const first = slice[0]!;
+			const last = slice[slice.length - 1]!;
+			const secId = `sec-${sections.length + 1}`;
+			const title = `Block ${sections.length + 1} (${first.id}..${last.id})`;
+			const images = Array.from(new Set(slice.flatMap((p) => p.images)));
+			for (const p of slice) {
+				p.sectionId = secId;
+				p.sectionTitle = title;
+			}
+			sections.push({
+				id: secId,
+				title,
+				depth: 1,
+				pageStart: first.page,
+				pageEnd: last.page,
+				paragraphStart: first.index,
+				paragraphEnd: last.index,
 				images,
 			});
 		}

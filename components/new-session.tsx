@@ -17,8 +17,16 @@ import { ChainTableOverlay } from "@/components/chain-table.tsx";
 import { ComposerActions, NodePickerControl } from "@/components/composer-actions";
 import { PaperPickerControl, type SelectedPaper } from "@/components/paper-picker";
 import { OPENING_PROMPT_FAILURE } from "@/components/opening-prompt";
-import { SessionStarter } from "@/components/start-session";
-import type { ChatSettings, GraphSnapshot } from "@/src/core";
+import { SessionStarter, SessionStartError } from "@/components/start-session";
+import { parseFilePaths, type ChatSettings, type GraphSnapshot } from "@/src/core";
+
+function extractPaperPathFromDraft(text: string): { sourcePath: string; remainingText: string } | null {
+	const parts = parseFilePaths(text);
+	const firstPath = parts.find((p): p is Extract<typeof p, { kind: "path" }> => p.kind === "path");
+	if (!firstPath) return null;
+	const remainingText = (text.slice(0, firstPath.start) + text.slice(firstPath.end)).trim();
+	return { sourcePath: firstPath.path, remainingText };
+}
 
 /** The draft's pick set (owner round 10): the SAME shape the home pick
  *  bar lifts — resolved nodes as the learner SAW them at pick time. */
@@ -51,13 +59,31 @@ export async function startDraftSession(
 	picks?: readonly DraftPick[],
 	starter = new SessionStarter(),
 	settingsIdentity?: string,
-	selectedPaper?: { cacheKey: string },
+	selectedPaper?: { cacheKey?: string; sourcePath?: string },
 ): Promise<string | null> {
 	const t = text.trim();
 	if (mode === "paper") {
-		if (!selectedPaper?.cacheKey) return null;
+		if (selectedPaper?.cacheKey || selectedPaper?.sourcePath) {
+			return starter.start(
+				{
+					title: t,
+					kind: "paper",
+					paper: selectedPaper.cacheKey
+						? { cacheKey: selectedPaper.cacheKey }
+						: { sourcePath: selectedPaper.sourcePath },
+				},
+				fetchLike,
+				settingsIdentity,
+			);
+		}
+		const extracted = extractPaperPathFromDraft(t);
+		if (!extracted) return null;
 		return starter.start(
-			{ title: t, kind: "paper", paper: { cacheKey: selectedPaper.cacheKey } },
+			{
+				title: extracted.remainingText,
+				kind: "paper",
+				paper: { sourcePath: extracted.sourcePath },
+			},
 			fetchLike,
 			settingsIdentity,
 		);
@@ -87,6 +113,7 @@ export function DraftShell({
 	onChange,
 	onSend,
 	startError = false,
+	startErrorCode,
 	setupCta,
 	mode = "teach",
 	picks = [],
@@ -101,7 +128,8 @@ export function DraftShell({
 	text: string;
 	onChange: (v: string) => void;
 	onSend: () => void;
-	startError?: boolean;
+	startError?: boolean | string;
+	startErrorCode?: string;
 	/** The practice/paper draft: ?mode=practice or ?mode=paper */
 	mode?: "teach" | "practice" | "paper";
 	/** The first-run CTA (fix wave chunk B): the same "Set up your models"
@@ -137,7 +165,7 @@ export function DraftShell({
 	// round, owner 2026-10-01): the spoken text is deferred in the run's
 	// buffer — Enter must reach the finish-first send, not be gated out by
 	// an empty textarea. Nothing said → the send no-ops.
-	const canSend = mode === "paper" ? Boolean(selectedPaper) : text.trim().length > 0 || dictation.active;
+	const canSend = mode === "paper" ? Boolean(selectedPaper) || parseFilePaths(text).some((p) => p.kind === "path") : text.trim().length > 0 || dictation.active;
 	/* FINISH DICTATION FIRST (owner, 2026-10-01): stop the run, let the
 	 * last finals land through onChange, THEN call the parent's send —
 	 * which reads its REF mirror, so the post-await timing of React's
@@ -211,7 +239,16 @@ export function DraftShell({
 									}
 									setup={setupCta}
 								/>
-								{startError && <p role="alert" className="pointer-events-auto mb-2 text-sm text-destructive">{OPENING_PROMPT_FAILURE}</p>}
+								{startError && (
+									<div role="alert" className="pointer-events-auto mb-2 text-sm text-destructive">
+										<p>{typeof startError === "string" ? startError : OPENING_PROMPT_FAILURE}</p>
+										{(startErrorCode === "mineru_disabled" || startErrorCode === "mineru_unavailable") && (
+											<a href="/settings" className="mt-1 inline-block text-xs underline hover:opacity-80">
+												前往 Settings → Agent → Tools 配置 MinerU
+											</a>
+										)}
+									</div>
+								)}
 								<div data-attachment-composer="" className="pointer-events-auto overflow-hidden rounded-2xl border bg-card shadow-lg">
 									<Composer
 										busy={busy}
@@ -272,7 +309,8 @@ export function NewSession({ initialConfigured, mode = "teach" }: { initialConfi
 	const [busy, setBusy] = useState(false);
 	const startingRef = useRef(false);
 	const starterRef = useRef(new SessionStarter());
-	const [startError, setStartError] = useState(false);
+	const [startError, setStartError] = useState<boolean | string>(false);
+	const [startErrorCode, setStartErrorCode] = useState<string | undefined>(undefined);
 	// THE PICK BAR (owner round 10): the draft's lifted pick set + the
 	// snapshot the standalone chain-table picker reads. Lazy — the graph
 	// is fetched on FIRST open only, then reused.
@@ -310,7 +348,12 @@ export function NewSession({ initialConfigured, mode = "teach" }: { initialConfi
 
 	const send = useCallback(() => {
 		const draft = textRef.current.trim();
-		if (!draft || startingRef.current) return;
+		if (startingRef.current) return;
+		if (mode === "paper") {
+			if (!selectedPaper && !extractPaperPathFromDraft(draft)) return;
+		} else if (!draft) {
+			return;
+		}
 		if (!configured) {
 			setSetupOpen(true);
 			return;
@@ -333,6 +376,7 @@ export function NewSession({ initialConfigured, mode = "teach" }: { initialConfi
 		startingRef.current = true;
 		setBusy(true);
 		setStartError(false);
+		setStartErrorCode(undefined);
 		void startDraftSession(
 			draft,
 			fetch,
@@ -340,24 +384,26 @@ export function NewSession({ initialConfigured, mode = "teach" }: { initialConfi
 			mode === "practice" ? picksRef.current : undefined,
 			starterRef.current,
 			JSON.stringify(catalog?.slots.strong),
-			mode === "paper" && selectedPaper ? { cacheKey: selectedPaper.cacheKey } : undefined,
+			mode === "paper" && selectedPaper ? selectedPaper : undefined,
 		)
 			.then((target) => {
 				if (target) router.push(target);
 				else { startingRef.current = false; setBusy(false); }
 			})
-			.catch(() => {
+			.catch((err) => {
 				startingRef.current = false;
 				setBusy(false);
-				setStartError(true);
+				setStartError(err instanceof Error && err.message ? err.message : true);
+				setStartErrorCode(err instanceof SessionStartError ? err.code : undefined);
 			});
-	}, [router, configured, zeroKeys, catalog, mode]);
+	}, [router, configured, zeroKeys, catalog, mode, selectedPaper]);
 
 	return (
 		<>
 			<DraftShell
 				busy={busy}
 				startError={startError}
+				startErrorCode={startErrorCode}
 				text={text}
 				onChange={applyText}
 				onSend={send}

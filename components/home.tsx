@@ -19,8 +19,8 @@ import { StatsBar } from "@/components/stats-bar";
 import { OPENING_PROMPT_FAILURE } from "@/components/opening-prompt";
 import { PathInput } from "@/components/path-input";
 import { AttachFilesButton } from "@/components/attach-files-button";
-import { SessionStarter } from "@/components/start-session";
-import type { TurnUsage } from "@/src/core";
+import { SessionStarter, SessionStartError } from "@/components/start-session";
+import { parseFilePaths, type TurnUsage } from "@/src/core";
 
 /**
  * Home — the knowledge graph is the main view, full-bleed edge to edge
@@ -72,7 +72,8 @@ export function Home({
 	const [busy, setBusy] = useState(false);
 	const startingRef = useRef(false);
 	const starterRef = useRef(new SessionStarter());
-	const [startError, setStartError] = useState(false);
+	const [startError, setStartError] = useState<boolean | string>(false);
+	const [startErrorCode, setStartErrorCode] = useState<string | undefined>(undefined);
 	/* Run end focuses the topic input (owner, 2026-10-01): the hands are on
 	 * the keyboard from the stop. Falling edge only; this surface's only
 	 * dictation target IS this textarea, so no case-split is needed. */
@@ -123,8 +124,11 @@ export function Home({
 	};
 	const begin = async () => {
 		const t = topicRef.current.trim();
+		const extractedPath = mode === "paper" && !selectedPaper
+			? parseFilePaths(t).find((p): p is Extract<typeof p, { kind: "path" }> => p.kind === "path")
+			: undefined;
 		if (mode === "paper") {
-			if (!selectedPaper || startingRef.current) return;
+			if ((!selectedPaper && !extractedPath) || startingRef.current) return;
 		} else if (!t || startingRef.current) {
 			return;
 		}
@@ -153,15 +157,26 @@ export function Home({
 		startingRef.current = true;
 		setBusy(true);
 		setStartError(false);
+		setStartErrorCode(undefined);
 		try {
+			const paperPayload = selectedPaper
+				? selectedPaper.cacheKey
+					? { cacheKey: selectedPaper.cacheKey }
+					: { sourcePath: selectedPaper.sourcePath }
+				: extractedPath
+					? { sourcePath: extractedPath.path }
+					: undefined;
+			const paperTitle = extractedPath
+				? (t.slice(0, extractedPath.start) + t.slice(extractedPath.end)).trim()
+				: t;
 			// The map context (owner, 2026-10-04): picks in EITHER mode ride
 			// the CREATION as graphContext — the server writes a
 			// graph-context marker as message[0] (a separate custom message
 			// before the learner's first user message, propositions + the
 			// chains among them); the prompt stays the learner's own words.
 			const target = await starterRef.current.start(
-				mode === "paper" && selectedPaper
-					? { title: t, kind: "paper", paper: { cacheKey: selectedPaper.cacheKey } }
+				mode === "paper" && paperPayload
+					? { title: paperTitle, kind: "paper", paper: paperPayload }
 					: {
 							title: t,
 							...(mode === "practice" ? { kind: "practice" } : {}),
@@ -171,10 +186,11 @@ export function Home({
 				JSON.stringify(catalog?.slots.strong),
 			);
 			router.push(target);
-		} catch {
+		} catch (err) {
 			startingRef.current = false;
 			setBusy(false);
-			setStartError(true);
+			setStartError(err instanceof Error && err.message ? err.message : true);
+			setStartErrorCode(err instanceof SessionStartError ? err.code : undefined);
 		}
 	};
 
@@ -263,7 +279,16 @@ export function Home({
 							)
 						)}
 					/>
-					{startError && <p role="alert" className="mb-2 text-sm text-destructive">{OPENING_PROMPT_FAILURE}</p>}
+					{startError && (
+						<div role="alert" className="mb-2 text-sm text-destructive">
+							<p>{typeof startError === "string" ? startError : OPENING_PROMPT_FAILURE}</p>
+							{(startErrorCode === "mineru_disabled" || startErrorCode === "mineru_unavailable") && (
+								<a href="/settings" className="mt-1 inline-block text-xs underline hover:opacity-80">
+									前往 Settings → Agent → Tools 配置 MinerU
+								</a>
+							)}
+						</div>
+					)}
 					<form
 						data-attachment-composer=""
 						className="flex items-end gap-1.5 rounded-2xl border bg-card p-1.5 shadow-lg"
@@ -313,7 +338,7 @@ export function Home({
 					<button
 						type="submit"
 						aria-label="Start session"
-						disabled={(mode === "paper" ? !selectedPaper : (!topic.trim() && !dictation.active)) || busy}
+						disabled={(mode === "paper" ? (!selectedPaper && !parseFilePaths(topic).some((p) => p.kind === "path")) : (!topic.trim() && !dictation.active)) || busy}
 						className="flex size-10 shrink-0 items-center justify-center rounded-[10px] bg-primary text-primary-foreground transition-colors hover:opacity-90 disabled:opacity-40"
 					>
 						<CornerDownLeftIcon className="size-5" />
