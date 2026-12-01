@@ -2,9 +2,12 @@ import { clearOpeningPrompt, OPENING_PROMPT_FAILURE, stashOpeningPrompt } from "
 
 interface SessionCreation {
 	title: string;
-	kind?: "practice";
+	kind?: "practice" | "paper";
 	graphContext?: { propositions: readonly { id: string; name: string; statement: string }[] };
+	paper?: { cacheKey: string };
 }
+
+const DEFAULT_PAPER_OPENING_PROMPT = "请对这篇主论文进行全篇鸟瞰并开始精读。";
 
 /** Per source-composer instance. Retain a successful creation if storage
  * fails, so an unchanged retry does not create another empty session.
@@ -28,7 +31,8 @@ export class SessionStarter {
 			if (typeof result.id !== "string" || !/^[A-Za-z0-9_-]+$/.test(result.id)) throw new Error(OPENING_PROMPT_FAILURE);
 			this.created = { identity, id: result.id };
 		}
-		if (!stashOpeningPrompt(this.created.id, body.title)) throw new Error(OPENING_PROMPT_FAILURE);
+		const openingText = body.kind === "paper" ? (body.title.trim() || DEFAULT_PAPER_OPENING_PROMPT) : body.title;
+		if (!stashOpeningPrompt(this.created.id, openingText)) throw new Error(OPENING_PROMPT_FAILURE);
 		return `/chat/${this.created.id}`;
 	}
 }

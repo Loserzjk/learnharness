@@ -54,9 +54,9 @@ export interface PluginTaskRecordStore {
 
 export interface ChatStore {
 	/** Create a session record (persisted immediately). */
-	/** Create a session record; kind "practice" marks a practice session
-	 *  (absent = teach, the default). */
-	createChat(title: string, kind?: "practice"): ChatRecord;
+	/** Create a session record; kind "practice" or "paper" marks non-default
+	 *  sessions (absent = teach, the default). */
+	createChat(title: string, kind?: "practice" | "paper", paper?: import("./contracts.ts").PaperSessionState): ChatRecord;
 	/** The full record, or null if unknown id / corrupt file. */
 	getChat(id: string): ChatRecord | null;
 	/** All sessions, newest activity first (the sidebar's list view). */
@@ -68,6 +68,8 @@ export interface ChatStore {
 	saveImageSnapshot(id: string, snapshotId: string, image: ImageSnapshot): void;
 	/** Persist the session plan tree (plan tools call this in execute). */
 	saveTree(id: string, tree: PlanTree): void;
+	/** Persist the paper deep-reading binding state (silent, like saveTree). */
+	savePaperState(id: string, paper: import("./contracts.ts").PaperSessionState): void;
 	/** Append one usage entry to the record's turn log (the money channel,
 	 * 2026-09): idempotent per turn id — each request carries its own, so
 	 * a turn persisted twice appends once while continuation turns (which

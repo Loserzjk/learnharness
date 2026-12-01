@@ -254,3 +254,74 @@ describe("the practice draft (?mode=practice, 2026-10-04)", () => {
 		assert.deepEqual(body, { title: "orbital mechanics" });
 	});
 });
+
+describe("paper draft surface (Ticket 01)", () => {
+	it("startDraftSession allows empty text when a main paper is selected and stashes opening prompt", async () => {
+		let body: Record<string, unknown> | null = null;
+		const f = (async (_url: string, init?: RequestInit) => {
+			body = JSON.parse(String(init?.body));
+			return new Response(JSON.stringify({ id: "c_paper_1" }), { status: 200 });
+		}) as unknown as typeof fetch;
+		const cacheKey = "a".repeat(64) + "_standard";
+		const target = await startDraftSession("", f, "paper", undefined, undefined, undefined, { cacheKey });
+		assert.equal(target, "/chat/c_paper_1");
+		assert.deepEqual(body, { title: "", kind: "paper", paper: { cacheKey } });
+		assert.ok((readOpeningPrompt("c_paper_1") ?? "").length > 0, "default opening prompt stashed");
+		clearOpeningPrompt("c_paper_1");
+	});
+
+	it("startDraftSession forwards initial focus text when provided alongside a main paper", async () => {
+		let body: Record<string, unknown> | null = null;
+		const f = (async (_url: string, init?: RequestInit) => {
+			body = JSON.parse(String(init?.body));
+			return new Response(JSON.stringify({ id: "c_paper_2" }), { status: 200 });
+		}) as unknown as typeof fetch;
+		const cacheKey = "b".repeat(64) + "_standard";
+		const target = await startDraftSession("Focus on Section 3", f, "paper", undefined, undefined, undefined, { cacheKey });
+		assert.equal(target, "/chat/c_paper_2");
+		assert.deepEqual(body, { title: "Focus on Section 3", kind: "paper", paper: { cacheKey } });
+		assert.equal(readOpeningPrompt("c_paper_2"), "Focus on Section 3");
+		clearOpeningPrompt("c_paper_2");
+	});
+
+	it("DraftShell in paper mode renders the paper picker trigger and allows empty-text send when selected", () => {
+		const html = renderToStaticMarkup(
+			<DraftShell
+				busy={false}
+				text=""
+				onChange={() => {}}
+				onSend={() => {}}
+				mode="paper"
+				selectedPaper={{ cacheKey: "a".repeat(64) + "_standard", label: "attention.pdf", pageCount: 15, tier: "standard" }}
+			/>,
+		);
+		assert.ok(html.includes('data-testid="paper-picker-trigger"'));
+		assert.ok(html.includes("attention.pdf"));
+		assert.ok(html.includes("15"));
+	});
+
+	it("SessionRow renders a distinct Paper session icon for kind:'paper'", async () => {
+		const { SessionRow } = await import("../components/sidebar.tsx");
+		const html = renderToStaticMarkup(
+			<SessionRow
+				chat={{
+					id: "c_p",
+					title: "Attention Is All You Need",
+					createdAt: "2026-12-01T00:00:00Z",
+					updatedAt: "2026-12-01T00:00:00Z",
+					kind: "paper",
+					messageCount: 2,
+					phase: "teach",
+					pendingQuestion: false,
+					pendingProblem: false,
+					paperStatus: "ready",
+					busy: false,
+					compacting: false,
+				}}
+				active={false}
+				onOpen={() => {}}
+			/>,
+		);
+		assert.ok(html.includes('aria-label="Paper session"'));
+	});
+});
