@@ -119,27 +119,30 @@ test("Codex CLI is available when the protocol is compatible even if Codex nativ
  assert.deepEqual(result.models.map((model) => model.id), ["gpt"]);
 });
 
-test("account/read outcomes remain informational when recognizing a complete catalog", async () => {
- const accountReadOutcomes: Array<[string, () => Promise<boolean>]> = [
-  ["null account", async () => false],
-  ["unsupported account/read", async () => { throw new Error("Method not found"); }],
-  ["failed account/read", async () => { throw new Error("account service unavailable"); }],
+test("account/read outcomes remain informational because recognition never gates on account state", async () => {
+ const accountReadOutcomes: Array<{ label: string; read: () => Promise<boolean>; rejects: boolean }> = [
+  { label: "null account", read: async () => false, rejects: false },
+  { label: "unsupported account/read", read: async () => { throw new Error("Method not found"); }, rejects: true },
+  { label: "failed account/read", read: async () => { throw new Error("account service unavailable"); }, rejects: true },
  ];
- for (const [label, isSignedIn] of accountReadOutcomes) {
+ for (const { label, read, rejects } of accountReadOutcomes) {
   let accountReadCalls = 0;
   const model: CodexAppModel = { id: "custom-model", name: "Custom Model", reasoningEfforts: ["low", "high"], defaultReasoningEffort: "high", inputModalities: ["text", "image"] };
+  const isSignedIn = async () => { accountReadCalls++; return read(); };
+  if (rejects) await assert.rejects(isSignedIn(), label);
+  else assert.equal(await isSignedIn(), false, label);
   const result = await inspectCodexRuntime({
    findBinary: () => "codex",
    readVersion: async () => "0.172.0",
    openAppServer: async () => ({
     probeCompatibility: async () => ({ serverUserAgent: "codex-app-server/0.172.0", models: [model], ephemeralThread: true, dynamicTools: true, toolIsolation: false, isolationEvidence: "configuration-only", cancellation: true }),
-    isSignedIn: async () => { accountReadCalls++; return isSignedIn(); },
+    isSignedIn,
     close: async () => {},
    } as never),
   });
   assert.equal(result.status.state, "available", label);
   assert.deepEqual(result.models, [model], label);
-  assert.equal(accountReadCalls, 0, label);
+  assert.equal(accountReadCalls, 1, `${label}: inspectCodexRuntime must not add an account/read gate`);
  }
 });
 

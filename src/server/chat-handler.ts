@@ -63,7 +63,7 @@ import { composeInstructions } from "../agent/teacher-agent.ts";
 import { ensureCompacted, kickCompaction, effectiveThresholdTokens, projectedContextTokens, compactionInFlight } from "./compaction.ts";
 import { COMPACTION_RESERVE_TOKENS } from "../core/compaction.ts";
 import { catalogContextLimits, refreshConnectionCatalog } from "./model-catalog.ts";
-import { codexModelAvailable } from "../agent/codex-cli/provider.ts";
+import { codexModelUnavailableError } from "../agent/codex-cli/provider.ts";
 import { emit } from "../core/events.ts";
 import { settledTurnResponse } from "./turn-runs.ts";
 import { asAgentMessages, type LhMessage } from "../core/native-messages.ts";
@@ -110,9 +110,8 @@ function connectionBackgroundAllowed(provider: string): boolean {
 }
 
 function codexModelUnavailable(provider: string, id: string): Response | null {
-	return provider === CODEX_CLI_PROVIDER && !codexModelAvailable(provider, id)
-		? Response.json({ error: "The selected Codex model is unavailable. Run Check again and select an available model." }, { status: 503 })
-		: null;
+	const error = codexModelUnavailableError(provider, id);
+	return error ? Response.json({ error: error.message }, { status: 503 }) : null;
 }
 
 function settlementErrorText(error: unknown): string {

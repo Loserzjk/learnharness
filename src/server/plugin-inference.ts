@@ -14,7 +14,7 @@ import type { ModelCatalogResponse } from "../core/contracts/models.ts";
 import { NATIVE_SUBSCRIPTIONS } from "../core/contracts/subscriptions.ts";
 import { providerKeyMissing } from "../core/settings.ts";
 import { validatePluginInferenceOptions as optionsFor } from "../core/plugin-validation.ts";
-import { codexModelAvailable } from "../agent/codex-cli/provider.ts";
+import { codexModelUnavailableError } from "../agent/codex-cli/provider.ts";
 
 /** Complete dependency seam for off-network tests; production defaults are lazy
  * so supplying it never initializes host stores, accounts, or model collections. */
@@ -99,9 +99,8 @@ export function createPluginInference(
 		const deps = await bounded(dependencies(), caller);
 		const listing = await bounded(deps.catalog(), caller);
 		if (!listing.providers.some((p) => p.id === spec.provider)) throw new Error(`Unknown model provider: ${spec.provider}`);
-		if (spec.provider === CODEX_CLI_PROVIDER && !codexModelAvailable(spec.provider, spec.id)) {
-			throw new Error("The selected Codex model is unavailable. Run Check again and select an available model.");
-		}
+		const unavailable = codexModelUnavailableError(spec.provider, spec.id);
+		if (unavailable) throw unavailable;
 		if (!await bounded(deps.providerKeyPresent(spec.provider), caller)) {
 			const missing = providerKeyMissing(spec.provider, []);
 			throw Object.assign(new Error(missing.error), missing);

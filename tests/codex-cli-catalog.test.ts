@@ -11,7 +11,7 @@ const { readSettings, writeSettings } = await import("../src/store/settings.ts")
 const { SETTINGS_FILE } = await import("../config.ts");
 const { modelCatalog, validateModelsSettings, refreshModelCatalogConnections } = await import("../src/server/model-catalog.ts");
 const { piEngineForSpec, piModels } = await import("../src/agent/models.ts");
-const { codexModelAvailable, createCodexCliProvider, setCodexModels } = await import("../src/agent/codex-cli/provider.ts");
+const { codexModelAvailable, codexModelUnavailableError, createCodexCliProvider, setCodexModels } = await import("../src/agent/codex-cli/provider.ts");
 const { createCodexCliStatusSession, refreshCodexModels } = await import("../src/server/codex-cli.ts");
 import type { CodexAppModel } from "../src/agent/codex-cli/app-server.ts";
 const { CODEX_CLI_PROVIDER } = await import("../src/core/contracts/codex-cli.ts");
@@ -104,6 +104,14 @@ test("a saved Codex model is admitted only while its exact id remains active", (
   setCodexModels([imageModel]);
   assert.equal(codexModelAvailable(CODEX_CLI_PROVIDER, "text-reasoner"), false);
   assert.equal(codexModelAvailable("openai", "text-reasoner"), true);
+});
+
+test("the shared Codex stale-model error follows the active catalog without gating other providers", () => {
+  loadModels();
+  assert.equal(codexModelUnavailableError(CODEX_CLI_PROVIDER, "text-reasoner"), undefined);
+  const error = codexModelUnavailableError(CODEX_CLI_PROVIDER, "missing-model");
+  assert.equal(error?.message, "The selected Codex model is unavailable. Run Check again and select an available model.");
+  assert.equal(codexModelUnavailableError("openai", "missing-model"), undefined);
 });
 
 test("Check again admits the still-active saved model in its new cycle, then a failed check clears only the catalog", async () => {
