@@ -14,6 +14,7 @@ import {
 	MineruPreparseProvider,
 	parseManualPreparsePaths,
 } from "../components/mineru-preparse.tsx";
+import { PaperPickerControl } from "../components/paper-picker.tsx";
 import { INSERT_FILE_PATHS_EVENT, PathInput } from "../components/path-input.tsx";
 import { installModalDom } from "./modal-dom.ts";
 import { renderWithInteractionLayers } from "./interaction-layer-render.tsx";
@@ -85,6 +86,17 @@ describe("MinerU pre-parse UI", () => {
 							status: "running",
 							createdAt: "2026-11-28T00:00:00Z",
 						},
+						{
+							id: "preparse_2",
+							sourcePath: "/course/1706.03762.pdf",
+							displayName: "1706.03762.pdf",
+							archiveTitle: "Attention Is All You Need",
+							tier: "standard",
+							source: "manual",
+							upload: false,
+							status: "completed",
+							createdAt: "2026-11-28T00:01:00Z",
+						},
 					],
 					cache: [
 						{
@@ -95,6 +107,7 @@ describe("MinerU pre-parse UI", () => {
 							pageCount: 12,
 							sourcePaths: ["/course/paper.pdf"],
 							imageCount: 3,
+							title: "Attention Is All You Need",
 							createdAt: "2026-11-28T00:00:00Z",
 							updatedAt: "2026-11-28T00:00:00Z",
 						},
@@ -115,8 +128,89 @@ describe("MinerU pre-parse UI", () => {
 		assert.ok(html.includes('data-testid="mineru-preparse-unavailable"'));
 		assert.ok(html.includes('data-testid="mineru-preparse-tier-trigger"'));
 		assert.ok(html.includes('data-testid="mineru-job-row-preparse_1"'));
-		assert.ok(html.includes("Queue (1)"));
-		assert.ok(html.includes("Cache (1)"));
+		assert.ok(html.includes('data-testid="mineru-job-row-preparse_2"'));
+		assert.ok(html.includes("Attention Is All You Need"));
+		assert.ok(html.includes("Queue (2)"));
+		assert.ok(html.includes("Archives (1)"));
+	});
+
+	it("PaperPickerControl reads data.cache from /api/mineru/preparse and prefers archive title", async () => {
+		const cacheKey1 = `${"b".repeat(64)}_standard`;
+		const cacheKey2 = `${"c".repeat(64)}_flash`;
+		globalThis.fetch = async (url) => {
+			if (url === "/api/mineru/preparse") {
+				return Response.json({
+					availability: { enabled: true, available: true, tier: "standard", autoPreparse: true, preparseConcurrency: 1 },
+					jobs: [],
+					cache: [
+						{
+							cacheKey: cacheKey1,
+							sha256: "b".repeat(64),
+							tier: "standard",
+							backend: "local",
+							pageCount: 15,
+							sourcePaths: ["/papers/1706.03762.pdf"],
+							imageCount: 4,
+							title: "Attention Is All You Need",
+							createdAt: "2026-11-28T00:00:00Z",
+							updatedAt: "2026-11-28T00:00:00Z",
+						},
+						{
+							cacheKey: cacheKey2,
+							sha256: "c".repeat(64),
+							tier: "flash",
+							backend: "local",
+							pageCount: 5,
+							sourcePaths: ["/papers/legacy-notes.pdf"],
+							imageCount: 0,
+							createdAt: "2026-11-28T00:00:00Z",
+							updatedAt: "2026-11-28T00:00:00Z",
+						},
+					],
+				});
+			}
+			return Response.json({});
+		};
+
+		let selectedPaper: unknown = null;
+		host = document.createElement("div");
+		document.body.appendChild(host);
+		root = createRoot(host);
+
+		await act(async () => {
+			root!.render(
+				<PaperPickerControl
+					selected={null}
+					onSelect={(p) => { selectedPaper = p; }}
+					onClear={() => {}}
+				/>,
+			);
+		});
+
+		const trigger = host.querySelector<HTMLButtonElement>('[data-testid="paper-picker-trigger"]')!;
+		await act(async () => {
+			trigger.click();
+		});
+		await act(async () => {
+			await new Promise((r) => setTimeout(r, 20));
+		});
+
+		const opt1 = host.querySelector<HTMLButtonElement>(`[data-testid="paper-cache-option-${cacheKey1}"]`);
+		const opt2 = host.querySelector<HTMLButtonElement>(`[data-testid="paper-cache-option-${cacheKey2}"]`);
+		assert.ok(opt1, "Archive 1 should be listed from data.cache");
+		assert.ok(opt2, "Archive 2 should be listed from data.cache");
+		assert.ok(opt1.textContent?.includes("Attention Is All You Need"));
+		assert.ok(opt2.textContent?.includes("legacy-notes.pdf"));
+
+		await act(async () => {
+			opt1.click();
+		});
+		assert.deepEqual(selectedPaper, {
+			cacheKey: cacheKey1,
+			label: "Attention Is All You Need",
+			pageCount: 15,
+			tier: "standard",
+		});
 	});
 
 	it("PathInput auto-preparses attached supported files, skips dirs/md, and paints chip status", async () => {
