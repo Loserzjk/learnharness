@@ -1,0 +1,191 @@
+/**
+ * Paper reading outline top-bar chip & drawer UI tests (Ticket 04):
+ * - PaperOutlineChip renders current section title & progress count
+ * - PaperOutlineDrawer renders hierarchical indentation, page ranges,
+ *   appendix badges, and visited/current/upcoming visual states
+ * - Idle click submits section jump; busy / pending-check click does not
+ *   interrupt and stages jump into composer with a clear notice
+ */
+
+import React from "react";
+(globalThis as Record<string, unknown>).React = React;
+
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { parseHTML } from "linkedom";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { renderWithInteractionLayers as renderToStaticMarkup } from "./interaction-layer-render.tsx";
+import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import type { PaperOutline } from "../src/core/contracts/chat.ts";
+import type { DerivedPaperOutlineStatuses } from "../src/core/paper-outline.ts";
+import { PaperOutlineChip, PaperOutlineDrawer } from "../components/paper-outline-drawer.tsx";
+
+const SAMPLE_OUTLINE: PaperOutline = {
+	version: 1,
+	sections: [
+		{ id: "intro", title: "1. Introduction", depth: 1, pageStart: 1, pageEnd: 2, source: "body" },
+		{ id: "method", title: "2. Method", depth: 1, pageStart: 3, pageEnd: 5, source: "body" },
+		{ id: "method-attn", title: "2.1 Attention", depth: 2, parentId: "method", pageStart: 3, pageEnd: 4, source: "body" },
+		{ id: "app-a", title: "Appendix A: Proofs", depth: 1, pageStart: 11, pageEnd: 12, source: "appendix" },
+	],
+};
+
+const SAMPLE_STATUSES: DerivedPaperOutlineStatuses = {
+	current: "method-attn",
+	visited: new Set(["intro", "method"]),
+};
+
+function installDom() {
+	const { window } = parseHTML("<!doctype html><html><body><div id='root'></div></body></html>");
+	const g = globalThis as Record<string, unknown>;
+	const prev = {
+		window: g.window,
+		document: g.document,
+		HTMLElement: g.HTMLElement,
+		Node: g.Node,
+		IS_REACT_ACT_ENVIRONMENT: g.IS_REACT_ACT_ENVIRONMENT,
+	};
+	g.window = window;
+	g.document = window.document;
+	g.HTMLElement = window.HTMLElement;
+	g.Node = window.Node;
+	g.IS_REACT_ACT_ENVIRONMENT = true;
+	return {
+		rootEl: window.document.getElementById("root")!,
+		cleanup: () => {
+			g.window = prev.window;
+			g.document = prev.document;
+			g.HTMLElement = prev.HTMLElement;
+			g.Node = prev.Node;
+			g.IS_REACT_ACT_ENVIRONMENT = prev.IS_REACT_ACT_ENVIRONMENT;
+		},
+	};
+}
+
+describe("PaperOutlineChip & PaperOutlineDrawer (Ticket 04)", () => {
+	it("renders current section title and progress in PaperOutlineChip", () => {
+		const html = renderToStaticMarkup(
+			<PaperOutlineChip
+				outline={SAMPLE_OUTLINE}
+				statuses={SAMPLE_STATUSES}
+				open={false}
+				onClick={() => {}}
+			/>,
+		);
+		assert.match(html, /data-testid="paper-outline-chip"/);
+		assert.match(html, /2\.1 Attention/);
+		assert.match(html, /3\/4/);
+	});
+
+	it("renders hierarchical indentation, page ranges, appendix badge, and visited/current/upcoming states in PaperOutlineDrawer", () => {
+		const html = renderToStaticMarkup(
+			<PaperOutlineDrawer
+				outline={SAMPLE_OUTLINE}
+				statuses={SAMPLE_STATUSES}
+				busy={false}
+				hasPendingCheck={false}
+				onJump={() => {}}
+				onStageJump={() => {}}
+				onClose={() => {}}
+			/>,
+		);
+		assert.match(html, /data-testid="paper-outline-drawer"/);
+		assert.match(html, /带读路线/);
+		assert.match(html, /pp\. 1-2/);
+		assert.match(html, /pp\. 3-4/);
+		assert.match(html, /附录/);
+		assert.match(html, /data-testid="paper-outline-section-intro"[^>]*data-section-status="visited"/);
+		assert.match(html, /data-testid="paper-outline-section-method-attn"[^>]*data-section-status="current"/);
+		assert.match(html, /data-testid="paper-outline-section-app-a"[^>]*data-section-status="upcoming"/);
+	});
+
+	it("submits section jump when idle and no check pending; blocks and stages when busy or check pending", async () => {
+		const dom = installDom();
+		try {
+			const jumped: string[] = [];
+			const staged: string[] = [];
+			const root = createRoot(dom.rootEl);
+
+			// 1. Idle + no pending check -> onJump fires
+			await act(async () => {
+				root.render(
+					<InteractionLayersProvider>
+						<PaperOutlineDrawer
+							outline={SAMPLE_OUTLINE}
+							statuses={SAMPLE_STATUSES}
+							busy={false}
+							hasPendingCheck={false}
+							onJump={(id) => jumped.push(id)}
+							onStageJump={(sec) => staged.push(sec.id)}
+							onClose={() => {}}
+						/>
+					</InteractionLayersProvider>,
+				);
+			});
+
+			const appBtn = dom.rootEl.querySelector('[data-testid="paper-outline-section-app-a"]') as HTMLButtonElement;
+			assert.ok(appBtn);
+			await act(async () => {
+				appBtn.click();
+			});
+			assert.deepEqual(jumped, ["app-a"]);
+			assert.equal(staged.length, 0);
+
+			// 2. Busy -> onJump does NOT fire, guard notice shows, onStageJump fires
+			await act(async () => {
+				root.render(
+					<InteractionLayersProvider>
+						<PaperOutlineDrawer
+							outline={SAMPLE_OUTLINE}
+							statuses={SAMPLE_STATUSES}
+							busy={true}
+							hasPendingCheck={false}
+							onJump={(id) => jumped.push(id)}
+							onStageJump={(sec) => staged.push(sec.id)}
+							onClose={() => {}}
+						/>
+					</InteractionLayersProvider>,
+				);
+			});
+			const notice = dom.rootEl.querySelector('[data-testid="paper-outline-guard-notice"]');
+			assert.ok(notice, "busy guardrail notice should render");
+
+			const introBtn = dom.rootEl.querySelector('[data-testid="paper-outline-section-intro"]') as HTMLButtonElement;
+			await act(async () => {
+				introBtn.click();
+			});
+			assert.deepEqual(jumped, ["app-a"], "must not jump while busy");
+			assert.deepEqual(staged, ["intro"], "should stage jump request into composer");
+
+			// 3. Pending check -> onJump does NOT fire, guard notice shows, onStageJump fires
+			await act(async () => {
+				root.render(
+					<InteractionLayersProvider>
+						<PaperOutlineDrawer
+							outline={SAMPLE_OUTLINE}
+							statuses={SAMPLE_STATUSES}
+							busy={false}
+							hasPendingCheck={true}
+							onJump={(id) => jumped.push(id)}
+							onStageJump={(sec) => staged.push(sec.id)}
+							onClose={() => {}}
+						/>
+					</InteractionLayersProvider>,
+				);
+			});
+			assert.ok(dom.rootEl.querySelector('[data-testid="paper-outline-guard-notice"]'));
+			await act(async () => {
+				introBtn.click();
+			});
+			assert.deepEqual(jumped, ["app-a"], "must not jump while check is pending");
+			assert.deepEqual(staged, ["intro", "intro"]);
+
+			await act(async () => {
+				root.unmount();
+			});
+		} finally {
+			dom.cleanup();
+		}
+	});
+});

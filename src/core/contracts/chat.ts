@@ -318,6 +318,19 @@ export const CONCLUDE_ACK_TEXT =
 export const NEXT_PROBLEM_TEXT =
 	"[NEXT PROBLEM] — the learner's explicit go-ahead: pose the next problem now per the selection rules, or wrap the session in text if the arc is complete.";
 
+/** Model-facing text of a paper-jump marker (Ticket 04): instructs the paper
+ *  agent to switch to the selected section (or re-read it) and advance
+ *  reading position explicitly while preserving remaining upcoming sections. */
+export function paperJumpText(section: Pick<PaperOutlineSection, "id" | "title" | "pageStart" | "pageEnd">): string {
+	const pages =
+		section.pageStart !== undefined
+			? section.pageEnd !== undefined && section.pageEnd !== section.pageStart
+				? `, pp. ${section.pageStart}-${section.pageEnd}`
+				: `, p. ${section.pageStart}`
+			: "";
+	return `[SECTION JUMP] The learner selected "${section.title}" (sectionId: ${section.id}${pages}) from the reading outline. Call paper_advance_section(sectionId="${section.id}", action="enter") and read/explain this section (or re-read it if already visited), while keeping all remaining upcoming sections in the outline intact for continued full-paper coverage.`;
+}
+
 /** The compaction marker's model-facing header (owner round 14,
  *  2026-10-05). The marker's content is this header + the summary — the
  *  single text the provider sees in place of the dropped span. Wording
