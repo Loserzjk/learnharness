@@ -487,9 +487,36 @@ function summarizeEnqueue(res: EnqueuePreparseResponse): { notice?: string; erro
 	return { notice, ...(error ? { error } : {}) };
 }
 
+function formatDurationMs(ms: number): string {
+	if (!Number.isFinite(ms) || ms < 0) return "0s";
+	const totalSec = Math.floor(ms / 1000);
+	if (totalSec < 60) return `${totalSec}s`;
+	if (totalSec < 3600) {
+		const m = Math.floor(totalSec / 60);
+		const s = totalSec % 60;
+		return `${m}m ${String(s).padStart(2, "0")}s`;
+	}
+	const h = Math.floor(totalSec / 3600);
+	const m = Math.floor((totalSec % 3600) / 60);
+	return `${h}h ${String(m).padStart(2, "0")}m`;
+}
+
 function jobStatusLabel(job: MineruPreparseJobSnapshot): string {
 	if (job.status === "queued") return "Queued";
-	if (job.status === "running") return "Parsing…";
+	if (job.status === "running") {
+		if (job.progress) {
+			const pctSuffix =
+				job.progress.percent !== undefined && !job.progress.label.includes("%")
+					? ` (${job.progress.percent}%)`
+					: "";
+			const detailSuffix =
+				job.progress.detail && !job.progress.label.includes(job.progress.detail)
+					? ` · ${job.progress.detail}`
+					: "";
+			return `${job.progress.label}${pctSuffix}${detailSuffix}`;
+		}
+		return job.activity || "Parsing…";
+	}
 	if (job.status === "completed") {
 		const pages = job.pageCount !== undefined ? ` (${job.pageCount}p)` : "";
 		return job.hit ? `Cached hit${pages}` : `Parsed${pages}`;
@@ -547,6 +574,19 @@ export function MineruPreparseDialogBody({
 	const [dragging, setDragging] = useState(false);
 	const [notice, setNotice] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
+	const [nowMs, setNowMs] = useState(() => Date.now());
+
+	const jobs = snapshot?.jobs ?? [];
+	const hasRunningJob = jobs.some((j) => j.status === "running");
+
+	useEffect(() => {
+		if (!hasRunningJob) return;
+		setNowMs(Date.now());
+		const timer = setInterval(() => {
+			setNowMs(Date.now());
+		}, 1000);
+		return () => clearInterval(timer);
+	}, [hasRunningJob]);
 
 	useEffect(() => {
 		if (!tierMenuOpen) return;
@@ -721,7 +761,6 @@ export function MineruPreparseDialogBody({
 		}
 	};
 
-	const jobs = snapshot?.jobs ?? [];
 	const cache = snapshot?.cache ?? [];
 	const hasFinished = jobs.some((j) => j.status === "completed" || j.status === "failed" || j.status === "aborted");
 
@@ -1035,73 +1074,130 @@ export function MineruPreparseDialogBody({
 								No pre-parse tasks yet. Drop files or select a folder above to warm the cache.
 							</p>
 						) : (
-							jobs.map((job) => (
-								<div
-									key={job.id}
-									data-testid={`mineru-job-row-${job.id}`}
-									className="flex items-center justify-between gap-3 rounded-md border border-border/70 bg-background/60 px-3 py-2 text-xs"
-								>
-									<div className="flex min-w-0 flex-1 items-center gap-2">
-										{job.status === "running" && <Loader2Icon className="size-3.5 shrink-0 animate-spin text-primary" />}
-										{job.status === "queued" && <ClockIcon className="size-3.5 shrink-0 text-muted-foreground" />}
-										{job.status === "completed" && <CheckCircle2Icon className="size-3.5 shrink-0 text-success" />}
-										{(job.status === "failed" || job.status === "aborted") && (
-											<AlertCircleIcon className="size-3.5 shrink-0 text-destructive" />
-										)}
-										<div className="min-w-0 flex-1">
-											<div className="flex items-center gap-1.5">
-												<span className="truncate font-medium text-foreground" title={job.sourcePath}>
-													{job.displayName}
-												</span>
-												<span className="rounded bg-muted px-1.5 py-0.5 font-ui text-[10px] text-muted-foreground">
-													{job.tier}
-												</span>
-												<span className="rounded bg-muted/60 px-1.5 py-0.5 font-ui text-[10px] text-muted-foreground">
-													{job.upload ? "upload" : job.source}
-												</span>
-											</div>
-											<div className="mt-0.5 truncate text-[11px] text-muted-foreground" title={job.error ?? job.sourcePath}>
-												{jobStatusLabel(job)} · {job.sourcePath}
+							jobs.map((job) => {
+								const startedMs = job.startedAt ? Date.parse(job.startedAt) : Number.NaN;
+								const finishedMs = job.finishedAt ? Date.parse(job.finishedAt) : Number.NaN;
+								const runningElapsed =
+									job.status === "running" && Number.isFinite(startedMs)
+										? formatDurationMs(nowMs - startedMs)
+										: null;
+								const totalDuration =
+									job.status !== "running" &&
+									job.status !== "queued" &&
+									Number.isFinite(startedMs) &&
+									Number.isFinite(finishedMs)
+										? formatDurationMs(finishedMs - startedMs)
+										: null;
+								const pct = job.progress?.percent;
+								return (
+									<div
+										key={job.id}
+										data-testid={`mineru-job-row-${job.id}`}
+										className="flex items-center justify-between gap-3 rounded-md border border-border/70 bg-background/60 px-3 py-2 text-xs"
+									>
+										<div className="flex min-w-0 flex-1 items-center gap-2">
+											{job.status === "running" && <Loader2Icon className="size-3.5 shrink-0 animate-spin text-primary" />}
+											{job.status === "queued" && <ClockIcon className="size-3.5 shrink-0 text-muted-foreground" />}
+											{job.status === "completed" && <CheckCircle2Icon className="size-3.5 shrink-0 text-success" />}
+											{(job.status === "failed" || job.status === "aborted") && (
+												<AlertCircleIcon className="size-3.5 shrink-0 text-destructive" />
+											)}
+											<div className="min-w-0 flex-1">
+												<div className="flex items-center gap-1.5">
+													<span className="truncate font-medium text-foreground" title={job.sourcePath}>
+														{job.displayName}
+													</span>
+													<span className="rounded bg-muted px-1.5 py-0.5 font-ui text-[10px] text-muted-foreground">
+														{job.tier}
+													</span>
+													<span className="rounded bg-muted/60 px-1.5 py-0.5 font-ui text-[10px] text-muted-foreground">
+														{job.upload ? "upload" : job.source}
+													</span>
+													{runningElapsed !== null && (
+														<span
+															data-testid="mineru-job-elapsed"
+															className="ml-auto shrink-0 font-ui text-[10px] tabular-nums text-muted-foreground"
+														>
+															{runningElapsed}
+														</span>
+													)}
+													{totalDuration !== null && (
+														<span
+															data-testid="mineru-job-duration"
+															className="ml-auto shrink-0 font-ui text-[10px] tabular-nums text-muted-foreground"
+														>
+															{totalDuration}
+														</span>
+													)}
+												</div>
+												<div className="mt-0.5 truncate text-[11px] text-muted-foreground" title={job.error ?? job.sourcePath}>
+													{jobStatusLabel(job)} · {job.sourcePath}
+												</div>
+												{job.status === "running" && (
+													<div
+														role="progressbar"
+														data-testid="mineru-job-progress-bar"
+														aria-valuemin={0}
+														aria-valuemax={100}
+														{...(pct !== undefined
+															? { "aria-valuenow": pct }
+															: { "aria-valuetext": jobStatusLabel(job) })}
+														className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-muted"
+													>
+														{pct !== undefined ? (
+															<div
+																data-testid="mineru-job-progress-fill"
+																className="h-full rounded-full bg-primary transition-[width] duration-300"
+																style={{ width: `${pct}%` }}
+															/>
+														) : (
+															<div
+																data-testid="mineru-job-progress-indeterminate"
+																className="h-full w-2/5 animate-pulse rounded-full bg-primary/70"
+															/>
+														)}
+													</div>
+												)}
 											</div>
 										</div>
+										<div className="flex shrink-0 items-center gap-1.5">
+											{(job.status === "queued" || job.status === "running") && (
+												<Button
+													type="button"
+													size="xs"
+													variant="ghost"
+													data-testid="mineru-job-abort"
+													aria-label={`Abort ${job.displayName}`}
+													onClick={() => void onAbortJob(job.id)}
+												>
+													<SquareIcon className="mr-1 size-3" />
+													Stop
+												</Button>
+											)}
+											{(job.status === "failed" || job.status === "aborted") && !job.upload && (
+												<Button
+													type="button"
+													size="xs"
+													variant="outline"
+													disabled={!canSubmit}
+													data-testid="mineru-job-retry"
+													onClick={() =>
+														void onPreparsePaths({
+															paths: [job.sourcePath],
+															tier: job.tier,
+															allowDirectories: false,
+															force: forceReparse,
+															source: "manual",
+														}).then(applyResult)
+													}
+												>
+													Retry
+												</Button>
+											)}
+										</div>
 									</div>
-									<div className="flex shrink-0 items-center gap-1.5">
-										{(job.status === "queued" || job.status === "running") && (
-											<Button
-												type="button"
-												size="xs"
-												variant="ghost"
-												data-testid="mineru-job-abort"
-												aria-label={`Abort ${job.displayName}`}
-												onClick={() => void onAbortJob(job.id)}
-											>
-												<SquareIcon className="mr-1 size-3" />
-												Stop
-											</Button>
-										)}
-										{(job.status === "failed" || job.status === "aborted") && !job.upload && (
-											<Button
-												type="button"
-												size="xs"
-												variant="outline"
-												disabled={!canSubmit}
-												data-testid="mineru-job-retry"
-												onClick={() =>
-													void onPreparsePaths({
-														paths: [job.sourcePath],
-														tier: job.tier,
-														allowDirectories: false,
-														force: forceReparse,
-														source: "manual",
-													}).then(applyResult)
-												}
-											>
-												Retry
-											</Button>
-										)}
-									</div>
-								</div>
-							))
+								);
+							})
 						)}
 					</div>
 				) : (

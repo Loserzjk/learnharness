@@ -451,4 +451,105 @@ describe("MinerU pre-parse HTTP routes & activity integration", () => {
 			off();
 		}
 	});
+
+	it("tracks structured progress with deduplication/throttling and ignores stale progress after abort", async () => {
+		const docPath = path.join(home, "allowed", "progress-paper.pdf");
+		await fs.writeFile(docPath, "%PDF-1.4 progress-paper");
+
+		let releaseRun: (() => void) | undefined;
+		let capturedOnProgress: ((p: import("../src/core/mineru.ts").MineruProgress) => void) | undefined;
+		mineruRunnerOverride.current = async (req, ctx) => {
+			capturedOnProgress = ctx.onProgress;
+			await new Promise<void>((resolve) => {
+				releaseRun = resolve;
+			});
+			await fs.mkdir(path.join(req.stagingDir, "images"), { recursive: true });
+			await fs.writeFile(path.join(req.stagingDir, "markdown.md"), "--- Page 1 ---\n\nOK\n", "utf8");
+			await fs.writeFile(
+				path.join(req.stagingDir, "pages.json"),
+				JSON.stringify({
+					pageCount: 1,
+					pages: [{ page: 1, markdown: "OK\n", textLength: 2, imageCount: 0, mathDensity: 0, images: [] }],
+				}),
+				"utf8",
+			);
+			return { ok: true, backend: "doclib", tier: req.tier, pageCount: 1, imageFiles: [] };
+		};
+
+		const policy = resolvePolicy({ restricted: true, folders: [path.join(home, "allowed")] });
+		const manager = createMineruPreparseManager({
+			cacheDir: path.join(dataDir, "mineru-progress-test"),
+			getSettings: () => ({ ...DEFAULT_MINERU_SETTINGS, enabled: true }),
+			getPolicy: () => policy,
+		});
+
+		let mineruChangedCount = 0;
+		const off = subscribe((e) => {
+			if (e.type === "mineru-changed") mineruChangedCount++;
+		});
+		try {
+			const res = await manager.enqueuePaths({ paths: [docPath], source: "manual" });
+			assert.equal(res.ok, true);
+			await waitUntil(() => capturedOnProgress !== undefined);
+
+			const beforeCount = mineruChangedCount;
+			const p1 = { stage: "parsing" as const, label: "Parsing 5/20 pages (25%)", percent: 25, completed: 5, total: 20, unit: "pages" as const };
+			capturedOnProgress!(p1);
+			capturedOnProgress!({ ...p1 }); // exact duplicate -> should be deduplicated
+			assert.equal(mineruChangedCount, beforeCount + 1);
+
+			const runningJob = manager.listJobs()[0]!;
+			assert.deepEqual(runningJob.progress, p1);
+			assert.ok(runningJob.activity?.includes("Parsing 5/20 pages (25%)"));
+			assert.ok(runningJob.startedAt);
+
+			// Rapid intra-stage updates within throttle window should coalesce
+			const afterFirst = mineruChangedCount;
+			for (let k = 6; k <= 10; k++) {
+				capturedOnProgress!({
+					stage: "parsing",
+					label: `Parsing ${k}/20 pages (${k * 5}%)`,
+					percent: k * 5,
+					completed: k,
+					total: 20,
+					unit: "pages",
+				});
+			}
+			assert.ok(mineruChangedCount - afterFirst <= 2, `expected throttled broadcasts, got ${mineruChangedCount - afterFirst}`);
+
+			// Finish job cleanly
+			releaseRun!();
+			await waitUntil(() => manager.listJobs()[0]?.status === "completed");
+			const doneJob = manager.listJobs()[0]!;
+			assert.equal(doneJob.progress, undefined);
+			assert.ok(doneJob.finishedAt);
+
+			// Now test abort ignoring late/stale progress
+			const doc2 = path.join(home, "allowed", "progress-abort.pdf");
+			await fs.writeFile(doc2, "%PDF-1.4 progress-abort");
+			let lateProgress: ((p: import("../src/core/mineru.ts").MineruProgress) => void) | undefined;
+			mineruRunnerOverride.current = async (_req, ctx) => {
+				lateProgress = ctx.onProgress;
+				await new Promise<void>(() => {
+					/* hang until aborted */
+				});
+				throw new Error("unreachable");
+			};
+			const res2 = await manager.enqueuePaths({ paths: [doc2], source: "manual" });
+			assert.equal(res2.ok, true);
+			await waitUntil(() => lateProgress !== undefined);
+			const job2Id = manager.listJobs()[0]!.id;
+			const abortResult = manager.abortJob(job2Id);
+			assert.equal(abortResult.ok, true);
+
+			const countAfterAbort = mineruChangedCount;
+			lateProgress!({ stage: "images", label: "Extracting images 1/3", completed: 1, total: 3, unit: "images", percent: 33 });
+			const abortedJob = manager.listJobs().find((j) => j.id === job2Id)!;
+			assert.equal(abortedJob.status, "aborted");
+			assert.equal(abortedJob.progress, undefined);
+			assert.equal(mineruChangedCount, countAfterAbort);
+		} finally {
+			off();
+		}
+	});
 });

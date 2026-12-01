@@ -189,4 +189,128 @@ describe("MinerU pre-parse UI", () => {
 		assert.equal(chip.textContent, "paper.pdf");
 		statusReply = "cached";
 	});
+
+	it("MineruPreparseDialogBody Queue tab renders determinate/indeterminate progress bars, live elapsed time, and completed duration", async () => {
+		const started5sAgo = new Date(Date.now() - 5_200).toISOString();
+		const completedStart = "2026-11-28T00:00:00.000Z";
+		const completedEnd = "2026-11-28T00:01:15.000Z";
+
+		host = document.createElement("div");
+		document.body.appendChild(host);
+		root = createRoot(host);
+
+		await act(async () => {
+			root!.render(
+				<InteractionLayersProvider>
+					<MineruPreparseDialogBody
+						snapshot={{
+							availability: {
+								enabled: true,
+								available: true,
+								tier: "standard",
+								autoPreparse: true,
+								preparseConcurrency: 2,
+							},
+							jobs: [
+								{
+									id: "job_det",
+									sourcePath: "/course/long-paper.pdf",
+									displayName: "long-paper.pdf",
+									tier: "standard",
+									source: "manual",
+									upload: false,
+									status: "running",
+									createdAt: started5sAgo,
+									startedAt: started5sAgo,
+									progress: {
+										stage: "parsing",
+										label: "Parsing 5/20 pages (25%)",
+										percent: 25,
+										completed: 5,
+										total: 20,
+										unit: "pages",
+										detail: "OCR",
+									},
+								},
+								{
+									id: "job_indet",
+									sourcePath: "/course/connecting.pdf",
+									displayName: "connecting.pdf",
+									tier: "standard",
+									source: "manual",
+									upload: false,
+									status: "running",
+									createdAt: started5sAgo,
+									startedAt: started5sAgo,
+									progress: {
+										stage: "connecting",
+										label: "Connecting to MinerU server",
+									},
+								},
+								{
+									id: "job_done",
+									sourcePath: "/course/done.pdf",
+									displayName: "done.pdf",
+									tier: "standard",
+									source: "manual",
+									upload: false,
+									status: "completed",
+									createdAt: completedStart,
+									startedAt: completedStart,
+									finishedAt: completedEnd,
+									pageCount: 12,
+									hit: false,
+								},
+							],
+							cache: [],
+						}}
+						onClose={() => {}}
+						onRefresh={async () => {}}
+						onPreparsePaths={async () => ({ ok: true })}
+						onPreparseUploads={async () => ({ ok: true })}
+						onAbortJob={async () => {}}
+						onClearFinished={async () => {}}
+						onReparseCache={async () => ({ ok: true })}
+						onDeleteCache={async () => true}
+					/>
+				</InteractionLayersProvider>,
+			);
+		});
+
+		const detRow = host.querySelector('[data-testid="mineru-job-row-job_det"]')!;
+		assert.ok(detRow);
+		assert.match(detRow.textContent ?? "", /Parsing 5\/20 pages \(25%\)/);
+		assert.match(detRow.textContent ?? "", /OCR/);
+		const detBar = detRow.querySelector('[data-testid="mineru-job-progress-bar"]')!;
+		assert.ok(detBar);
+		assert.equal(detBar.getAttribute("aria-valuenow"), "25");
+		const detFill = detRow.querySelector<HTMLElement>('[data-testid="mineru-job-progress-fill"]')!;
+		assert.ok(detFill);
+		assert.equal(detFill.style.width, "25%");
+		const detElapsed = detRow.querySelector('[data-testid="mineru-job-elapsed"]')!;
+		assert.ok(detElapsed);
+		const firstElapsed = detElapsed.textContent ?? "";
+		assert.match(firstElapsed, /\d+s/);
+
+		// Verify live 1-second timer advances elapsed display
+		await act(async () => {
+			await new Promise((r) => setTimeout(r, 1150));
+		});
+		const secondElapsed = detRow.querySelector('[data-testid="mineru-job-elapsed"]')?.textContent ?? "";
+		assert.notEqual(secondElapsed, firstElapsed);
+
+		const indetRow = host.querySelector('[data-testid="mineru-job-row-job_indet"]')!;
+		assert.ok(indetRow);
+		assert.match(indetRow.textContent ?? "", /Connecting to MinerU server/);
+		const indetBar = indetRow.querySelector('[data-testid="mineru-job-progress-bar"]')!;
+		assert.ok(indetBar);
+		assert.equal(indetBar.getAttribute("aria-valuenow"), null);
+		assert.ok(indetRow.querySelector('[data-testid="mineru-job-progress-indeterminate"]'));
+
+		const doneRow = host.querySelector('[data-testid="mineru-job-row-job_done"]')!;
+		assert.ok(doneRow);
+		const doneDuration = doneRow.querySelector('[data-testid="mineru-job-duration"]')!;
+		assert.ok(doneDuration);
+		assert.match(doneDuration.textContent ?? "", /1m 15s/);
+	});
 });
