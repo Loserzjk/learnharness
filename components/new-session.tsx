@@ -15,18 +15,10 @@ import { useModelSetup, selectedModelUnavailable, openModelPicker, ZeroKeysPill 
 import { StatsBar } from "@/components/stats-bar";
 import { ChainTableOverlay } from "@/components/chain-table.tsx";
 import { ComposerActions, NodePickerControl } from "@/components/composer-actions";
-import { PaperPickerControl, type SelectedPaper } from "@/components/paper-picker";
+import { extractPaperPathFromDraft, MineruConfigNotice, PaperPickerControl, type SelectedPaper } from "@/components/paper-picker";
 import { OPENING_PROMPT_FAILURE } from "@/components/opening-prompt";
 import { SessionStarter, SessionStartError } from "@/components/start-session";
-import { parseFilePaths, type ChatSettings, type GraphSnapshot } from "@/src/core";
-
-function extractPaperPathFromDraft(text: string): { sourcePath: string; remainingText: string } | null {
-	const parts = parseFilePaths(text);
-	const firstPath = parts.find((p): p is Extract<typeof p, { kind: "path" }> => p.kind === "path");
-	if (!firstPath) return null;
-	const remainingText = (text.slice(0, firstPath.start) + text.slice(firstPath.end)).trim();
-	return { sourcePath: firstPath.path, remainingText };
-}
+import { type ChatSettings, type GraphSnapshot } from "@/src/core";
 
 /** The draft's pick set (owner round 10): the SAME shape the home pick
  *  bar lifts — resolved nodes as the learner SAW them at pick time. */
@@ -165,7 +157,7 @@ export function DraftShell({
 	// round, owner 2026-10-01): the spoken text is deferred in the run's
 	// buffer — Enter must reach the finish-first send, not be gated out by
 	// an empty textarea. Nothing said → the send no-ops.
-	const canSend = mode === "paper" ? Boolean(selectedPaper) || parseFilePaths(text).some((p) => p.kind === "path") : text.trim().length > 0 || dictation.active;
+	const canSend = mode === "paper" ? Boolean(selectedPaper) || Boolean(extractPaperPathFromDraft(text)) : text.trim().length > 0 || dictation.active;
 	/* FINISH DICTATION FIRST (owner, 2026-10-01): stop the run, let the
 	 * last finals land through onChange, THEN call the parent's send —
 	 * which reads its REF mirror, so the post-await timing of React's
@@ -242,11 +234,7 @@ export function DraftShell({
 								{startError && (
 									<div role="alert" className="pointer-events-auto mb-2 text-sm text-destructive">
 										<p>{typeof startError === "string" ? startError : OPENING_PROMPT_FAILURE}</p>
-										{(startErrorCode === "mineru_disabled" || startErrorCode === "mineru_unavailable") && (
-											<a href="/settings" className="mt-1 inline-block text-xs underline hover:opacity-80">
-												前往 Settings → Agent → Tools 配置 MinerU
-											</a>
-										)}
+										<MineruConfigNotice code={startErrorCode} />
 									</div>
 								)}
 								<div data-attachment-composer="" className="pointer-events-auto overflow-hidden rounded-2xl border bg-card shadow-lg">

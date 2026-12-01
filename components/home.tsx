@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { SurfaceRegion, usePageSurfaceBoundary, useSurfaceChromeStyle } from "./plugin-surfaces";
 import { BookOpenIcon, CornerDownLeftIcon, DumbbellIcon } from "lucide-react";
-import { PaperPickerControl, type SelectedPaper } from "@/components/paper-picker";
+import { extractPaperPathFromDraft, MineruConfigNotice, PaperPickerControl, type SelectedPaper } from "@/components/paper-picker";
 import { GraphView } from "@/components/graph-view";
 import { MinimalHome } from "@/components/minimal-home";
 import { SetupDialog } from "@/components/setup-dialog";
@@ -20,7 +20,7 @@ import { OPENING_PROMPT_FAILURE } from "@/components/opening-prompt";
 import { PathInput } from "@/components/path-input";
 import { AttachFilesButton } from "@/components/attach-files-button";
 import { SessionStarter, SessionStartError } from "@/components/start-session";
-import { parseFilePaths, type TurnUsage } from "@/src/core";
+import { type TurnUsage } from "@/src/core";
 
 /**
  * Home — the knowledge graph is the main view, full-bleed edge to edge
@@ -124,11 +124,9 @@ export function Home({
 	};
 	const begin = async () => {
 		const t = topicRef.current.trim();
-		const extractedPath = mode === "paper" && !selectedPaper
-			? parseFilePaths(t).find((p): p is Extract<typeof p, { kind: "path" }> => p.kind === "path")
-			: undefined;
+		const extracted = mode === "paper" && !selectedPaper ? extractPaperPathFromDraft(t) : null;
 		if (mode === "paper") {
-			if ((!selectedPaper && !extractedPath) || startingRef.current) return;
+			if ((!selectedPaper && !extracted) || startingRef.current) return;
 		} else if (!t || startingRef.current) {
 			return;
 		}
@@ -163,12 +161,10 @@ export function Home({
 				? selectedPaper.cacheKey
 					? { cacheKey: selectedPaper.cacheKey }
 					: { sourcePath: selectedPaper.sourcePath }
-				: extractedPath
-					? { sourcePath: extractedPath.path }
+				: extracted
+					? { sourcePath: extracted.sourcePath }
 					: undefined;
-			const paperTitle = extractedPath
-				? (t.slice(0, extractedPath.start) + t.slice(extractedPath.end)).trim()
-				: t;
+			const paperTitle = extracted ? extracted.remainingText : t;
 			// The map context (owner, 2026-10-04): picks in EITHER mode ride
 			// the CREATION as graphContext — the server writes a
 			// graph-context marker as message[0] (a separate custom message
@@ -282,11 +278,7 @@ export function Home({
 					{startError && (
 						<div role="alert" className="mb-2 text-sm text-destructive">
 							<p>{typeof startError === "string" ? startError : OPENING_PROMPT_FAILURE}</p>
-							{(startErrorCode === "mineru_disabled" || startErrorCode === "mineru_unavailable") && (
-								<a href="/settings" className="mt-1 inline-block text-xs underline hover:opacity-80">
-									前往 Settings → Agent → Tools 配置 MinerU
-								</a>
-							)}
+							<MineruConfigNotice code={startErrorCode} />
 						</div>
 					)}
 					<form
@@ -338,7 +330,7 @@ export function Home({
 					<button
 						type="submit"
 						aria-label="Start session"
-						disabled={(mode === "paper" ? (!selectedPaper && !parseFilePaths(topic).some((p) => p.kind === "path")) : (!topic.trim() && !dictation.active)) || busy}
+						disabled={(mode === "paper" ? (!selectedPaper && !extractPaperPathFromDraft(topic)) : (!topic.trim() && !dictation.active)) || busy}
 						className="flex size-10 shrink-0 items-center justify-center rounded-[10px] bg-primary text-primary-foreground transition-colors hover:opacity-90 disabled:opacity-40"
 					>
 						<CornerDownLeftIcon className="size-5" />

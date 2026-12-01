@@ -130,8 +130,42 @@ describe("Ticket 02 — Slice 4: Paper UI progress, cancel, retry/replace & Mine
 		);
 		assert.match(parsingHtml, /data-testid="paper-parsing-banner"/);
 		assert.match(parsingHtml, /extracting layout 2\/5/);
+		assert.match(parsingHtml, /data-testid="paper-parse-progress"/);
+		assert.match(parsingHtml, /role="progressbar"/);
+		assert.match(parsingHtml, /aria-valuenow="40"/);
+		assert.match(parsingHtml, /width:40%/);
 		assert.match(parsingHtml, /data-testid="paper-cancel-parse"/);
 		assert.match(parsingHtml, /取消解析/);
+
+		const indeterminateHtml = renderToStaticMarkup(
+			<PaperStatusBanner
+				paper={{
+					source: { kind: "pdf", sourcePath: "/tmp/paper.pdf", label: "paper.pdf" },
+					status: "parsing",
+					jobId: "job-2",
+				}}
+				job={{
+					id: "job-2",
+					sourcePath: "/tmp/paper.pdf",
+					displayName: "paper.pdf",
+					tier: "standard",
+					source: "manual",
+					upload: false,
+					status: "queued",
+					createdAt: new Date().toISOString(),
+					activity: "queued (standard)",
+				}}
+				readingStarted={false}
+				busy={false}
+				onCancel={() => {}}
+				onRetry={() => {}}
+				onReplace={() => {}}
+			/>,
+		);
+		assert.match(indeterminateHtml, /data-testid="paper-parse-progress"/);
+		assert.match(indeterminateHtml, /role="progressbar"/);
+		assert.doesNotMatch(indeterminateHtml, /aria-valuenow=/);
+		assert.match(indeterminateHtml, /animate-pulse/);
 
 		const errorHtml = renderToStaticMarkup(
 			<PaperStatusBanner
