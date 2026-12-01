@@ -11,6 +11,7 @@ import { openCodexAppServer, type CodexAppServer } from "./app-server.ts";
 import { getCodexBinary } from "./binary.ts";
 import { instructionSourcesAreGlobal } from "./instructions.ts";
 import { readDisabledCodexMcpConfiguration, verifyConfiguredCodexMcpDisabled } from "./mcp-boundary.ts";
+import { codexRequestLifecycle, type CodexRequestHandle } from "./connectivity.ts";
 
 type CodexInput =
 	| { type: "text"; text: string; text_elements: [] }
@@ -57,21 +58,24 @@ class Turn {
  finished = false;
  private textIndex: number | undefined;
  private thinkingIndex: number | undefined;
- constructor(readonly stream: AssistantMessageEventStream, model: Model<Api>) { this.message = output(model); stream.push({ type: "start", partial: this.message }); }
+	constructor(readonly stream: AssistantMessageEventStream, model: Model<Api>, private readonly request?: CodexRequestHandle) { this.message = output(model); stream.push({ type: "start", partial: this.message }); }
  text(delta: string) {
   if (this.finished || !delta) return;
+		this.request?.evidence();
   if (this.textIndex === undefined) { this.textIndex = this.message.content.length; this.message.content.push({ type: "text", text: "" }); this.stream.push({ type: "text_start", contentIndex: this.textIndex, partial: this.message }); }
   const block = this.message.content[this.textIndex]!; if (block.type !== "text") return;
   block.text += delta; this.stream.push({ type: "text_delta", contentIndex: this.textIndex, delta, partial: this.message });
  }
  thinking(delta: string) {
   if (this.finished || !delta) return;
+		this.request?.evidence();
   if (this.thinkingIndex === undefined) { this.thinkingIndex = this.message.content.length; this.message.content.push({ type: "thinking", thinking: "" }); this.stream.push({ type: "thinking_start", contentIndex: this.thinkingIndex, partial: this.message }); }
   const block = this.message.content[this.thinkingIndex]!; if (block.type !== "thinking") return;
   block.thinking += delta; this.stream.push({ type: "thinking_delta", contentIndex: this.thinkingIndex, delta, partial: this.message });
  }
  tool(id: string, name: string, args: Record<string, unknown>) {
   if (this.finished) return;
+		this.request?.evidence();
   this.endText();
   const call: ToolCall = { type: "toolCall", id, name, arguments: args as ToolCall["arguments"] }; const contentIndex = this.message.content.length;
   this.message.content.push(call); this.stream.push({ type: "toolcall_start", contentIndex, partial: this.message }); this.stream.push({ type: "toolcall_end", contentIndex, toolCall: call, partial: this.message });
@@ -79,8 +83,8 @@ class Turn {
  }
  private endText() { if (this.textIndex === undefined) return; const contentIndex = this.textIndex; const block = this.message.content[contentIndex]; this.textIndex = undefined; if (block?.type === "text") this.stream.push({ type: "text_end", contentIndex, content: block.text, partial: this.message }); }
  private endThinking() { if (this.thinkingIndex === undefined) return; const contentIndex = this.thinkingIndex; const block = this.message.content[contentIndex]; this.thinkingIndex = undefined; if (block?.type === "thinking") this.stream.push({ type: "thinking_end", contentIndex, content: block.thinking, partial: this.message }); }
- complete(reason: "stop" | "toolUse") { if (this.finished) return; this.endText(); this.endThinking(); this.finished = true; this.message.stopReason = reason; this.stream.push({ type: "done", reason, message: this.message }); this.stream.end(); }
- fail(message: string, aborted = false) { if (this.finished) return; this.endText(); this.endThinking(); this.finished = true; this.message.stopReason = aborted ? "aborted" : "error"; this.message.errorMessage = message; this.stream.push({ type: "error", reason: this.message.stopReason, error: this.message }); this.stream.end(); }
+	complete(reason: "stop" | "toolUse") { if (this.finished) return; this.endText(); this.endThinking(); this.finished = true; this.message.stopReason = reason; this.request?.finish("success"); this.stream.push({ type: "done", reason, message: this.message }); this.stream.end(); }
+	fail(message: string, aborted = false) { if (this.finished) return; this.endText(); this.endThinking(); this.finished = true; this.message.stopReason = aborted ? "aborted" : "error"; this.message.errorMessage = message; this.request?.finish(aborted ? "cancelled" : "error", message); this.stream.push({ type: "error", reason: this.message.stopReason, error: this.message }); this.stream.end(); }
 }
 class Run {
  toolCallIds: string[] = [];
@@ -214,7 +218,9 @@ export function createProductionCodexOpener(
 export function createCodexCliStreamFunction(open: OpenCodex): StreamFunction<Api, SimpleStreamOptions> {
  const owner = Symbol("codex-cli stream owner");
  return (model, context, options) => {
-  const stream = createAssistantMessageEventStream(); const turn = new Turn(stream, model);
+  const stream = createAssistantMessageEventStream();
+  const request = codexRequestLifecycle()?.beginRequest();
+  const turn = new Turn(stream, model, request);
   const configuration = configurationForReuse(model, context, options?.reasoning ?? "medium");
   const messages = context.messages; const index = messages.findLastIndex(m => m.role === "assistant"); const assistant = messages[index];
   if (assistant?.role === "assistant") {

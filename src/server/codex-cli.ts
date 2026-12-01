@@ -6,6 +6,8 @@ import type { CodexCliRuntimeStatus, CodexInstallationStatus } from "../core/con
 import { initAuthEnv } from "./keys.ts";
 import { subscriptionRequestOrigin } from "./web-subscription-http.ts";
 import { codexCliEnabled } from "./codex-cli-config.ts";
+import type { CodexRequestHandle, CodexRequestOutcome } from "../agent/codex-cli/connectivity.ts";
+import { configureCodexRequestLifecycle } from "../agent/codex-cli/connectivity.ts";
 
 type RuntimeProbeResult = { status: CodexInstallationStatus; models: CodexAppModel[] };
 type CodexRuntimeDeps = {
@@ -63,6 +65,36 @@ export function createCodexCliStatusSession(
 		return { ...session.status };
 	};
 
+	const beginRequest = (): CodexRequestHandle => {
+		const observedCycle = session.cycle;
+		let observedEvidence = false;
+		let finished = false;
+		session.status = { ...session.status, lastRequestError: null };
+		return {
+			cycle: observedCycle,
+			evidence: () => {
+				if (finished || observedEvidence || observedCycle !== session.cycle) return;
+				observedEvidence = true;
+				if (session.status.state === "available") session.status = { ...session.status, providerConnectivity: "verified" };
+			},
+			finish: (outcome: CodexRequestOutcome, detail?: unknown) => {
+				if (finished) return;
+				finished = true;
+				if (observedCycle !== session.cycle) return;
+				if (outcome === "success") {
+					session.status = { ...session.status, lastRequestError: null };
+					return;
+				}
+				if (observedEvidence) {
+					session.status = { ...session.status, providerConnectivity: session.status.state === "available" ? "verified" : "unverified", lastRequestError: null };
+					return;
+				}
+				const error = outcome === "cancelled" ? "Request cancelled" : sanitizeCodexRequestError(detail);
+				session.status = { ...session.status, lastRequestError: error };
+			},
+		};
+	};
+
 	const probe = (inspect: CodexStatusProbe): Promise<CodexCliRuntimeStatus> => {
 		const probeCycle = ++session.cycle;
 		session.status = { ...session.status, providerConnectivity: "unverified", lastRequestError: null, checking: true };
@@ -115,6 +147,7 @@ export function createCodexCliStatusSession(
 			return probe(inspect);
 		},
 		verificationCycle: () => session.cycle,
+		beginRequest,
 		markProviderVerified: (observedCycle: number) => {
 			if (observedCycle !== session.cycle || session.status.state !== "available") return;
 			session.status = { ...session.status, providerConnectivity: "verified" };
@@ -123,7 +156,18 @@ export function createCodexCliStatusSession(
 	};
 }
 
+/** Convert provider/CLI failures into a short settings-safe category. */
+export function sanitizeCodexRequestError(error: unknown): string {
+	const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+	if (/cancel|abort|closed|disconnect/i.test(message)) return "Request cancelled";
+	if (/401|403|auth|credential|quota|limit|access|permission|forbidden|unauthor/i.test(message)) return "Provider request was rejected. Check the provider model access and quota.";
+	if (/timeout|timed out|start|exited|connection|network|unavailable|could not write/i.test(message)) return "Provider connection failed. Check the Codex provider and try again.";
+	if (/incomplete|terminal|turn .*failed|failed response/i.test(message)) return "Provider returned an incomplete response. Retry the request.";
+	return "Provider request failed. Check the provider configuration and try again.";
+}
+
 const codexStatusSession = createCodexCliStatusSession(setCodexModels, statusSession());
+configureCodexRequestLifecycle(codexStatusSession);
 
 function probeFailureMessage(error: unknown): string {
 	const message = error instanceof Error ? error.message.toLowerCase() : "";
