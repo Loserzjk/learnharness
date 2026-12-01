@@ -7,13 +7,16 @@ import { createPaperOutline, PaperOutlineError } from "../../core/paper-outline.
 import type { EnabledTools } from "../../core/pending.ts";
 import type { ChatStore, JobStore } from "../../core/ports.ts";
 import type { MineruPageEntry } from "../subagents/mineru.ts";
-import { serverExecute } from "../tool-execute.ts";
+import type { BilingualExcerptDetails } from "../../core/paper-excerpt.ts";
+import { runWithAbortGuard, serverExecute } from "../tool-execute.ts";
 import { filterEnabledTools } from "../../core/pending.ts";
 import { resolveSourcePath } from "./fs-shared.ts";
 import { findTool } from "./find.ts";
 import { grepTool } from "./grep.ts";
 import { lsTool } from "./ls.ts";
-import { readTool } from "./read.ts";
+import { getHeadless } from "../subagents/headless.ts";
+import { processImage } from "../image-processing/index.ts";
+import { createReadTool, readTool, type ReadModel } from "./read.ts";
 import { healToolRecord } from "./heal.ts";
 import { jobTools, type JobToolContext } from "./jobs.ts";
 import { askUserQuestionTool } from "../tools.ts";
@@ -224,6 +227,26 @@ const paperSearchInput = Type.Object({
 	maxResults: Type.Optional(Type.Integer({ minimum: 1, maximum: 30, description: "Maximum matching paragraphs to return (default 10)." })),
 });
 
+const paperBilingualExcerptInput = Type.Object({
+	paragraphStart: Type.Integer({ minimum: 1, description: "1-based start paragraph index (from paper_read / paper_outline pN)." }),
+	paragraphEnd: Type.Integer({ minimum: 1, description: "1-based end paragraph index (inclusive)." }),
+	translations: Type.Optional(
+		Type.Array(Type.String(), {
+			description: "Paragraph-aligned translations matching [paragraphStart..paragraphEnd] 1-to-1. Omit for same-language papers.",
+		}),
+	),
+	sectionTitle: Type.Optional(Type.String({ description: "Optional section label; defaults to the MinerU section title." })),
+});
+
+const paperRenderPageInput = Type.Object({
+	pages: Type.Array(Type.Integer({ minimum: 1 }), {
+		minItems: 1,
+		maxItems: 5,
+		description: "1-based page numbers from the original PDF to render (1-5 pages per call).",
+	}),
+	dpi: Type.Optional(Type.Integer({ minimum: 72, maximum: 300, description: "Render DPI (default 150)." })),
+});
+
 const paperOutlineSectionInput = Type.Object({
 	id: Type.String({ minLength: 1, description: "Stable section slug (e.g. 'abstract', '1-intro', '2-1-attention')." }),
 	title: Type.String({ minLength: 1, description: "Section title." }),
@@ -246,6 +269,7 @@ const paperAdvanceSectionInput = Type.Object({
 export function createPaperTools(
 	ctx: PaperToolContext,
 	enabled?: EnabledTools,
+	model?: ReadModel,
 ): Record<string, AgentTool<any>> {
 	const paper_outline: AgentTool<typeof paperOutlineInput> = {
 		name: "paper_outline",
@@ -382,6 +406,182 @@ export function createPaperTools(
 		}),
 	};
 
+	const paper_bilingual_excerpt: AgentTool<typeof paperBilingualExcerptInput> = {
+		name: "paper_bilingual_excerpt",
+		label: "paper_bilingual_excerpt",
+		description:
+			"Present a verbatim excerpt card from the main paper before explaining a section or logical block. " +
+			"Specify paragraphStart..paragraphEnd and aligned translations (omit translations for same-language papers). " +
+			"Original text is sliced directly from disk MinerU Markdown so formulas, tables, and citations are 100% verbatim.",
+		parameters: paperBilingualExcerptInput,
+		executionMode: "sequential",
+		execute: async (_toolCallId, rawInput, signal) => {
+			const input = rawInput as {
+				paragraphStart: number;
+				paragraphEnd: number;
+				translations?: string[];
+				sectionTitle?: string;
+			};
+			return runWithAbortGuard("paper_bilingual_excerpt", async () => {
+				const artifacts = requireReadyPaperArtifacts(ctx);
+				const doc = await loadPaperDocument(artifacts);
+				if (doc.paragraphs.length === 0) {
+					return {
+						content: [{ type: "text", text: "The main paper has no paragraphs to excerpt." }],
+						isError: true,
+						details: null,
+					};
+				}
+				if (input.paragraphStart > input.paragraphEnd) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Invalid paragraph range: paragraphStart (${input.paragraphStart}) must be <= paragraphEnd (${input.paragraphEnd}).`,
+							},
+						],
+						isError: true,
+						details: null,
+					};
+				}
+				if (input.paragraphStart < 1 || input.paragraphEnd > doc.paragraphs.length) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Paragraph range p${input.paragraphStart}..p${input.paragraphEnd} is out of bounds (valid range: p1..p${doc.paragraphs.length}).`,
+							},
+						],
+						isError: true,
+						details: null,
+					};
+				}
+				const selected = doc.paragraphs.slice(input.paragraphStart - 1, input.paragraphEnd);
+				const hasTranslations = input.translations !== undefined;
+				if (hasTranslations && input.translations!.length !== selected.length) {
+					return {
+						content: [
+							{
+								type: "text",
+								text:
+									`Translation count (${input.translations!.length}) does not match paragraph count (${selected.length}) ` +
+									`for p${input.paragraphStart}..p${input.paragraphEnd}. Provide exactly ${selected.length} aligned translations, ` +
+									`or omit translations for same-language papers.`,
+							},
+						],
+						isError: true,
+						details: null,
+					};
+				}
+				const sectionTitle =
+					input.sectionTitle?.trim() ||
+					selected.find((p) => p.sectionTitle)?.sectionTitle ||
+					undefined;
+				const pageStart = selected[0]!.page;
+				const pageEnd = selected[selected.length - 1]!.page;
+				const details: BilingualExcerptDetails = {
+					paragraphStart: input.paragraphStart,
+					paragraphEnd: input.paragraphEnd,
+					pageStart,
+					pageEnd,
+					...(sectionTitle ? { sectionTitle } : {}),
+					bilingual: hasTranslations,
+					items: selected.map((p, i) => ({
+						id: p.id,
+						page: p.page,
+						original: p.text,
+						...(hasTranslations ? { translation: input.translations![i]! } : {}),
+					})),
+				};
+				const pageLabel = pageStart === pageEnd ? `p. ${pageStart}` : `pp. ${pageStart}-${pageEnd}`;
+				const modeLabel = hasTranslations ? "bilingual" : "original-only";
+				const confirmText = `Presented ${modeLabel} excerpt p${input.paragraphStart}..p${input.paragraphEnd} (${selected.length} paragraph(s), ${pageLabel}${sectionTitle ? `, ${sectionTitle}` : ""}). Proceed with 精读拆解 below without repeating the verbatim text.`;
+				return {
+					content: [{ type: "text", text: confirmText }],
+					details,
+				};
+			}, signal);
+		},
+	};
+
+	const record = ctx.chatStore.getChat(ctx.chatId);
+	const hasPdf = Boolean(record?.paper?.artifacts?.pdfPath);
+	const supportsVision = model ? model.input.includes("image") : false;
+	const paper_render_page: AgentTool<typeof paperRenderPageInput> | undefined =
+		hasPdf && supportsVision
+			? {
+					name: "paper_render_page",
+					label: "paper_render_page",
+					description:
+						"Render original PDF pages as images for visual inspection when MinerU formulas, dense tables, or multi-column figures look garbled or need layout verification.",
+					parameters: paperRenderPageInput,
+					executionMode: "sequential",
+					execute: async (_toolCallId, rawInput, signal) => {
+						const input = rawInput as { pages: number[]; dpi?: number };
+						return runWithAbortGuard("paper_render_page", async (toolSignal) => {
+							const artifacts = requireReadyPaperArtifacts(ctx);
+							if (!artifacts.pdfPath) {
+								return {
+									content: [{ type: "text", text: "No original PDF is bound to this paper session." }],
+									isError: true,
+									details: null,
+								};
+							}
+							const resolvedPdf = resolveSourcePath(artifacts.pdfPath);
+							const dpi = input.dpi ?? 150;
+							const wanted = [...new Set(input.pages)].slice(0, 5);
+							if (typeof artifacts.pageCount === "number" && wanted.some((p) => p > artifacts.pageCount!)) {
+								return {
+									content: [
+										{
+											type: "text",
+											text: `Requested page(s) ${wanted.join(", ")} exceed PDF page count (${artifacts.pageCount}). Valid pages: 1..${artifacts.pageCount}.`,
+										},
+									],
+									isError: true,
+									details: null,
+								};
+							}
+							const rendered = await getHeadless().renderPdfPages(resolvedPdf, wanted, { dpi });
+							toolSignal.throwIfAborted();
+							if (rendered.length === 0) {
+								return {
+									content: [{ type: "text", text: "No PDF pages could be rendered for the requested page numbers." }],
+									isError: true,
+									details: null,
+								};
+							}
+							const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
+							const notes: string[] = [];
+							for (const page of rendered) {
+								const processed = await processImage(page.png, "image/png", {
+									resizeOptions: model?.inputLimits?.images?.resize,
+								});
+								toolSignal.throwIfAborted();
+								if (processed.ok) {
+									images.push({ type: "image", data: processed.data, mimeType: processed.mimeType });
+									if (processed.hints.length > 0) notes.push(`Page ${page.page}: ${processed.hints.join("; ")}`);
+								} else {
+									notes.push(`Page ${page.page}: ${processed.message}`);
+								}
+							}
+							const summary = [
+								`Rendered PDF page(s) ${rendered.map((r) => r.page).join(", ")} at ${dpi} DPI for visual verification.`,
+								...notes,
+							].join("\n");
+							return {
+								content: [{ type: "text", text: summary }, ...images],
+								details: {
+									pages: rendered.map((r) => r.page),
+									dpi,
+									imageCount: images.length,
+								},
+							};
+						}, signal);
+					},
+				}
+			: undefined;
+
 	const paper_set_outline: AgentTool<typeof paperSetOutlineInput> = {
 		name: "paper_set_outline",
 		label: "paper_set_outline",
@@ -461,10 +661,12 @@ export function createPaperTools(
 				paper_outline,
 				paper_read,
 				paper_search,
+				paper_bilingual_excerpt,
+				...(paper_render_page ? { paper_render_page } : {}),
 				paper_set_outline,
 				paper_advance_section,
 				ask_user_question: askUserQuestionTool,
-				read: readTool,
+				read: model ? createReadTool(model) : readTool,
 				ls: lsTool,
 				find: findTool,
 				grep: grepTool,
