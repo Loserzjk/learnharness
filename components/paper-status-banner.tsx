@@ -1,8 +1,14 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Loader2Icon, RefreshCwIcon, XCircleIcon } from "lucide-react";
-import type { MineruPreparseJobSnapshot, PaperSessionState } from "@/src/core";
+import {
+	formatMineruProgressLabel,
+	type MineruPreparseJobSnapshot,
+	type MineruProgress,
+	type PaperSessionState,
+} from "@/src/core";
+import { formatElapsed } from "@/components/activity-dock";
 import { PaperPickerControl, type SelectedPaper } from "@/components/paper-picker";
 
 function extractProgressPercent(activity?: string): number | null {
@@ -23,6 +29,19 @@ function extractProgressPercent(activity?: string): number | null {
 	return null;
 }
 
+function resolveProgressPercent(progress?: MineruProgress, activity?: string): number | null {
+	if (progress) {
+		if (progress.percent !== undefined && Number.isFinite(progress.percent)) {
+			return Math.max(0, Math.min(100, Math.round(progress.percent)));
+		}
+		if (progress.completed !== undefined && progress.total && progress.total > 0) {
+			return Math.max(0, Math.min(100, Math.round((progress.completed / progress.total) * 100)));
+		}
+		return null;
+	}
+	return extractProgressPercent(activity);
+}
+
 export function PaperStatusBanner({
 	paper,
 	job,
@@ -41,11 +60,25 @@ export function PaperStatusBanner({
 	onReplace: (selected: SelectedPaper) => void;
 }) {
 	const [replacing, setReplacing] = useState(false);
+	const [now, setNow] = useState(() => Date.now());
+	const [fallbackStartedAt] = useState(() => Date.now());
+
+	useEffect(() => {
+		if (paper.status !== "parsing") return;
+		setNow(Date.now());
+		const timer = setInterval(() => setNow(Date.now()), 1000);
+		return () => clearInterval(timer);
+	}, [paper.status]);
 
 	if (paper.status === "parsing") {
-		const activityText = job?.activity || "排队等待 MinerU 解析…";
+		const activityText = job?.progress
+			? formatMineruProgressLabel(job.progress)
+			: (job?.activity || "排队等待 MinerU 解析…");
 		const label = paper.source.label || paper.source.sourcePath || "主论文";
-		const progressPercent = extractProgressPercent(job?.activity);
+		const progressPercent = resolveProgressPercent(job?.progress, job?.activity);
+		const parsedStart = Date.parse(job?.startedAt ?? job?.createdAt ?? "");
+		const startedMs = Number.isFinite(parsedStart) ? parsedStart : fallbackStartedAt;
+		const elapsedText = formatElapsed(now - startedMs);
 		return (
 			<div
 				data-testid="paper-parsing-banner"
@@ -64,15 +97,23 @@ export function PaperStatusBanner({
 							</div>
 						</div>
 					</div>
-					<button
-						type="button"
-						data-testid="paper-cancel-parse"
-						disabled={busy}
-						onClick={onCancel}
-						className="shrink-0 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent disabled:opacity-50 cursor-pointer"
-					>
-						取消解析
-					</button>
+					<div className="flex shrink-0 items-center gap-2">
+						<span
+							data-testid="paper-parse-elapsed"
+							className="font-ui text-xs tabular-nums text-muted-foreground"
+						>
+							{elapsedText}
+						</span>
+						<button
+							type="button"
+							data-testid="paper-cancel-parse"
+							disabled={busy}
+							onClick={onCancel}
+							className="shrink-0 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent disabled:opacity-50 cursor-pointer"
+						>
+							取消解析
+						</button>
+					</div>
 				</div>
 				<div
 					role="progressbar"

@@ -130,7 +130,23 @@ describe("MinerU pre-parse UI", () => {
 			}
 			if (url === "/api/mineru/status") {
 				return Response.json({
-					statuses: [{ path: "/course/paper.pdf", status: statusReply, tier: "standard" }],
+					statuses: [{
+						path: "/course/paper.pdf",
+						status: statusReply,
+						tier: "standard",
+						...(statusReply === "running"
+							? {
+								progress: {
+									stage: "parsing",
+									label: "Parsing pages",
+									percent: 50,
+									completed: 10,
+									total: 20,
+									unit: "pages",
+								},
+							}
+							: {}),
+					}],
 				});
 			}
 			return Response.json({});
@@ -186,7 +202,9 @@ describe("MinerU pre-parse UI", () => {
 		const chip = host.querySelector('[aria-label="/course/paper.pdf"]');
 		assert.ok(chip);
 		assert.equal(chip.getAttribute("data-preparse-status"), "running");
-		assert.equal(chip.textContent, "paper.pdf");
+		assert.equal(chip.getAttribute("data-preparse-stage"), "parsing");
+		assert.equal(chip.getAttribute("data-preparse-percent"), "50");
+		assert.equal(chip.getAttribute("title"), "/course/paper.pdf — MinerU pre-parsing: 10/20 pages (50%)");
 		statusReply = "cached";
 	});
 
