@@ -16,6 +16,7 @@ import type { PluginModelSpec } from "../src/core/plugin-agents.ts";
 import type { PluginInferenceOptions, PluginInferenceRequest } from "../src/core/plugins.ts";
 import { usageWasAdmitted, type SubscriptionDispatchLifecycle } from "../src/agent/subscription-request-cycle.ts";
 import { CLAUDE_CODE_PROVIDER } from "../src/agent/claude-code/constants.ts";
+import { setCodexModels } from "../src/agent/codex-cli/provider.ts";
 
 const spec = { provider: "fixture", id: "explicit-model", thinkingLevel: "medium" } as const;
 const usage = () => ({ input: 3, output: 4, cacheRead: 1, cacheWrite: 0, totalTokens: 8, cost: { input: 0.1, output: 0.2, cacheRead: 0.01, cacheWrite: 0, total: 0.31 } });
@@ -133,6 +134,29 @@ test("one-shot Claude Code calls never receive a reusable session id", async (t)
 	await collect(f.adapter.inference.stream(request(pin)));
 	assert.equal(f.calls.length, 2);
 	for (const call of f.calls) assert.equal(call.options.sessionId, undefined);
+});
+
+test("Codex background inference rejects stale pins at construction and dispatch without fallback, then recovers after manual selection", async (t) => {
+	const old = { ...spec, provider: "codex-cli" };
+	const f = fixture(t, { model: old });
+	t.after(() => setCodexModels([]));
+	setCodexModels([{ id: old.id, name: "Old model", reasoningEfforts: ["medium"], defaultReasoningEffort: "medium", inputModalities: ["text"] }]);
+	const captured = await f.adapter.engineFor(old, "background");
+	setCodexModels([]);
+	const refused = await captured.streamFn(captured.model, normalizeContext({ messages: [] }), {}).result();
+	assert.equal(refused.stopReason, "error");
+	assert.match(refused.errorMessage ?? "", /Codex model is unavailable.*Check again/);
+	await assert.rejects(f.adapter.inference.complete(request(old)), /Codex model is unavailable.*Check again/);
+	assert.equal(f.calls.length, 0, "no captured or fallback model dispatch");
+
+	const active = { ...old, id: "fresh-codex-model" };
+	setCodexModels([{ id: active.id, name: "Active model", reasoningEfforts: ["medium"], defaultReasoningEffort: "medium", inputModalities: ["text"] }]);
+	f.catalog.models = listing(active).models;
+	await assert.rejects(f.adapter.engineFor(old, "background"), /Codex model is unavailable/);
+	await f.adapter.inference.complete(request(active));
+	assert.equal(f.calls.length, 1);
+	assert.equal(f.calls[0]?.model.id, active.id);
+	assert.equal(f.calls[0]?.background, true);
 });
 
 test("stream forwards native events without text-only conversion; native error states are returned by complete", async (t) => {

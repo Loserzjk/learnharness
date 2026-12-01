@@ -704,6 +704,7 @@ export function AgentSection({
 					// catalog); the standard ladder as the last fallback.
 					const coord = override?.model ?? pin?.model;
 					const chosen = coord ? catalog?.find((m) => m.id === coord.id && m.provider === coord.provider) : undefined;
+					const unavailable = coord?.provider === "codex-cli" && !!catalog && !chosen;
 					const levels = chosen ? chosen.supportedLevels : THINKING_LEVELS;
 					const thisMenuOpen = openMenu?.target === slot ? openMenu.kind : null;
 					return (
@@ -721,7 +722,7 @@ export function AgentSection({
 							>
 								{slot !== "strong" && <><ChatGPTBackgroundAccess provider={coord?.provider} /><NativeSubscriptionBackgroundAccess provider={coord?.provider} /></>}
 								<MenuTrigger
-									value={modelId ? prettyModel(modelId) : ""}
+									value={unavailable ? "Unavailable" : modelId ? prettyModel(modelId) : ""}
 									hint={modelId ? `${provider}:${modelId}` : undefined}
 									emptyLabel="—"
 									ariaLabel={`${SLOT_META[slot].label} model`}
@@ -786,9 +787,11 @@ export function AgentSection({
 												setOpenMenu(null);
 											}}
 											footer={
-												catalog && catalog.length === 0
-													? "No models — add a provider key in Keys"
-													: "Runs every agent of this tier"
+												unavailable
+													? "Unavailable model. Use Check again in Codex CLI settings, then select an active model."
+													: catalog && catalog.length === 0
+														? "No models — add a provider key in Keys"
+														: "Runs every agent of this tier"
 											}
 										/>
 									</MenuShell>

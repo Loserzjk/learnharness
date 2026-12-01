@@ -107,6 +107,7 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 	const entry = catalog?.models.find(
 		(m) => m.id === effectiveId && m.provider === effectiveProvider,
 	);
+	const unavailable = !!catalog && effectiveProvider === "codex-cli" && !!effectiveId && !entry;
 	const levels = entry?.supportedLevels ?? [];
 	// Legacy display (chunk 2 item 4, owner): a record with a model but no
 	// stored level shows the RESOLVED level — the ordering's first supported
@@ -281,7 +282,7 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 					data-testid="stats-model"
 					onClick={() => openMenu("model")}
 					aria-expanded={open === "model"}
-				>{effectiveId ? prettyModel(effectiveId) : "—"}</ModelPickerPill>
+				>{unavailable ? "Unavailable" : effectiveId ? prettyModel(effectiveId) : "—"}</ModelPickerPill>
 			</Hint>
 			<Hint
 				// "Thinking" + its real shortcut via the registry (owner interlude
@@ -318,11 +319,13 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 						effectiveProvider={effectiveProvider}
 						onPick={pickModel}
 						footer={
-							catalog && catalog.models.length === 0
-								? "No models — add a provider key in Keys"
-								: chatId
-									? "This session's model"
-									: "Strong tier — the default for new sessions"
+							unavailable
+								? "Unavailable model. Use Check again in Codex CLI settings, then select an active model."
+								: catalog && catalog.models.length === 0
+									? "No models — add a provider key in Keys"
+									: chatId
+										? "This session's model"
+										: "Strong tier — the default for new sessions"
 						}
 					/>
 				</MenuShell>

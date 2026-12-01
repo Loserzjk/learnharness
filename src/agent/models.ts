@@ -21,7 +21,7 @@ import { chatGPTStream } from "./chatgpt-stream.ts";
 import type { ChatGPTDispatchLifecycle } from "./chatgpt-request-cycle.ts";
 import { createClaudeCodeProvider } from "./claude-code/provider.ts";
 import { streamClaudeCode } from "./claude-code/stream.ts";
-import { createCodexCliProvider } from "./codex-cli/provider.ts";
+import { CODEX_CLI_PROVIDER, codexModelAvailable, createCodexCliProvider } from "./codex-cli/provider.ts";
 import { streamCodexCli } from "./codex-cli/stream.ts";
 import { createAntigravityCliProvider } from "./antigravity-cli/provider.ts";
 import { streamAntigravityCli } from "./antigravity-cli/stream.ts";
@@ -190,6 +190,11 @@ export function piEngineForSpec(spec: ResolvedModelSpec, background: boolean | (
 		// = off on pi-ai's scale). Built-ins keep the factory clamp; custom
 		// requests re-resolve thinking against their current metadata below.
 		streamFn: (requestModel, context, options) => {
+			if (spec.provider === CODEX_CLI_PROVIDER && !codexModelAvailable(spec.provider, spec.id)) {
+				return lazyStream(requestModel, async () => {
+					throw new Error("The selected Codex model is unavailable. Run Check again and select an available model.");
+				});
+			}
 			// Read the slot preference for every operation, not just engine creation.
 			// Unset adds NOTHING: native defaults/env and explicit caller options survive.
 			const retention = cacheRetention?.();

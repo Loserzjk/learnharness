@@ -18,6 +18,14 @@ The protocol check is authoritative. A numeric `--version` result is retained fo
 
 LearnHarness does not verify or promise an effective Codex tool allowlist. Codex may use its own built-in tools inside the reported sandbox, and these native calls do not go through LearnHarness tool authorization; therefore a learning turn is not limited to LearnHarness-declared tools. The sandbox and disabled-MCP checks reduce the available capabilities, but do not make Codex's tool surface equivalent to the Claude Code or Antigravity CLI integrations.
 
+## Switching providers in CC Switch
+
+After switching the enabled Codex provider in CC Switch, return to **Settings → Providers → External CLI → Codex CLI** and run **Check again**. LearnHarness uses the active app-server's complete model catalog; opening a model picker alone does not check the new Codex configuration.
+
+A failed refresh, incompatible protocol, or incomplete model catalog clears the active Codex catalog. Your saved session, tier, and agent model selections remain stored. A saved Codex model absent from that catalog is shown as **Unavailable** and cannot start learning, side-chat, automatic follow-up, or background requests. LearnHarness never substitutes the first reported model or the configured default.
+
+Successfully run **Check again**, then manually select an active model for each unavailable selection you want to use. A successful refresh by itself does not replace stale pins. While a check is running, a selected model still present in the active catalog may start a request in the new verification cycle; a later failed check still clears that catalog and prevents further requests.
+
 ## Troubleshooting
 
 | Status or symptom | What to check |
@@ -26,6 +34,7 @@ LearnHarness does not verify or promise an effective Codex tool allowlist. Codex
 | **Version could not be checked** | Run `codex --version` as the LearnHarness OS user and repair the installation. The probe is bounded and does not reveal the executable path. |
 | **Protocol incompatible** | Update Codex CLI, then run **Check again**. The status distinguishes startup, timeout, protocol, and tool-isolation failures without echoing raw CLI output. |
 | **Custom provider or model absent** | Confirm the provider is enabled in CC Switch or the Codex configuration tool, that the processes share the same Windows user and `CODEX_HOME`, and that the active app-server returns complete model metadata. |
+| **Unavailable saved model** | Successfully run **Check again** after a provider switch or refresh failure, then manually select an active model in the session or model settings. The saved pin is preserved until you replace it. |
 | **Configuration recognized but requests fail** | Check Codex CLI's provider credentials, routing, quota, network, and model permissions outside LearnHarness. |
 | **Authentication, quota, network, or model-access failure during a turn** | Check Codex CLI's native account, routing, quota, network, and model permissions outside LearnHarness. |
 | **Images rejected** | Choose a model whose reported input modalities explicitly include `image`. |

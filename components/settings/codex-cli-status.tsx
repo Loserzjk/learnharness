@@ -147,6 +147,7 @@ export function CodexCliInstallationStatus() {
 			</div>}
 			<p className="text-xs leading-relaxed text-muted-foreground" data-testid="codex-cli-tool-boundary-warning">Codex native tools may be used during learning turns without LearnHarness tool authorization, so available tools are not limited to LearnHarness tools. Each turn uses a temporary working directory with a read-only sandbox and network access disabled; user-configured MCP servers are disabled.</p>
 			<p className="text-xs leading-relaxed text-muted-foreground">Configure and enable your Codex provider in CC Switch, then use the same Windows user and <code className="font-mono">CODEX_HOME</code> for CC Switch, Codex CLI, and LearnHarness. Enable Codex CLI here; the first status read checks its configuration without sending an inference request. Use <strong className="font-medium">Check again</strong> after switching providers. Recognition confirms a usable model catalog, while connectivity is verified only by a real learning request. See the Codex CLI setup guide for details.</p>
+			<p className="text-xs leading-relaxed text-muted-foreground">A failed check clears the active Codex catalog and keeps your saved selections. A saved model missing from the catalog appears as Unavailable and cannot start requests. Successfully run Check again, then manually select an active model to resume; LearnHarness never picks a replacement for you.</p>
 		</>}
 	</div>;
 }

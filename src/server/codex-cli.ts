@@ -220,10 +220,15 @@ async function inspectAndPublishCodexModels(
 		setCodexModels([]);
 		return { status: { state: "disabled", version: null, minimumVersion: MINIMUM_CODEX_VERSION }, models: [] };
 	}
-	initAuthEnv();
-	const { status, models } = await inspect();
-	setCodexModels(status.state === "available" ? models : []);
-	return { status, models: status.state === "available" ? models : [] };
+	try {
+		initAuthEnv();
+		const { status, models } = await inspect();
+		setCodexModels(status.state === "available" ? models : []);
+		return { status, models: status.state === "available" ? models : [] };
+	} catch (error) {
+		setCodexModels([]);
+		throw error;
+	}
 }
 
 export async function refreshCodexModels(inspect?: (deps?: CodexRuntimeDeps) => Promise<RuntimeProbeResult>): Promise<void> {

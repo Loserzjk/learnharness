@@ -5,6 +5,10 @@ import { afterEach, test } from "node:test";
 import { createRoot, type Root } from "react-dom/client";
 import { parseHTML } from "linkedom";
 import { CodexCliInstallationStatus } from "../components/settings/codex-cli-status.tsx";
+import { ModelControl } from "../components/model-picker.tsx";
+import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { notifyModelCatalogChanged } from "../components/settings-signal.ts";
+import type { ModelCatalogResponse } from "../src/core/contracts/models.ts";
 
 const dom = parseHTML("<html><body></body></html>");
 Object.assign(globalThis, {
@@ -108,4 +112,38 @@ test("settings separates recognized configuration from connectivity and posts de
 	const checkAgain = document.querySelector<HTMLButtonElement>('[data-testid="codex-cli-check-again"]')!;
 	await act(async () => checkAgain.click());
 	assert.deepEqual(calls.filter((call) => call.url === "/api/codex-cli").map((call) => call.method), ["GET", "POST"]);
+});
+
+test("the session picker displays a missing Codex pin as Unavailable and preserves it across refreshed catalogs", async () => {
+	const pin = { provider: "codex-cli", id: "old-provider-model" };
+	const catalog: ModelCatalogResponse = { models: [], providers: [], defaults: { model: pin }, slots: { strong: { model: pin }, cheap: null, vision: null }, rolePins: { researcher: null, demoBuilder: null, visualMaker: null, extractor: null, auditor: null, sideQuestion: null } };
+	const writes: string[] = [];
+	globalThis.fetch = (async (input, init) => {
+		const url = String(input);
+		if (init?.method && init.method !== "GET") writes.push(url);
+		if (url === "/api/models") return Response.json(catalog);
+		if (url === "/api/settings") return Response.json({ settings: { models: { strong: { model: pin } } } });
+		if (url === "/api/chats/stale-session") return Response.json({ settings: { model: pin } });
+		throw new Error(`Unexpected request: ${url}`);
+	}) as typeof fetch;
+	host = document.createElement("div"); document.body.append(host); root = createRoot(host);
+	await act(async () => root!.render(<InteractionLayersProvider><ModelControl chatId="stale-session" /></InteractionLayersProvider>));
+	assert.match(document.querySelector('[data-testid="stats-model"]')?.textContent ?? "", /Unavailable/);
+	catalog.models = [{ provider: "codex-cli", id: "fresh-model", name: "Fresh model", reasoning: false, input: ["text"], supportedLevels: ["off"], cost: null, contextWindow: null, maxTokens: null }];
+	await act(async () => notifyModelCatalogChanged());
+	assert.match(document.querySelector('[data-testid="stats-model"]')?.textContent ?? "", /Unavailable/);
+	assert.deepEqual(writes, [], "a refreshed first/default model must never overwrite the saved pin");
+});
+
+test("settings explains provider switching and manual recovery of unavailable saved selections", async () => {
+	globalThis.fetch = (async (url) => {
+		if (url === "/api/settings") return Response.json({ settings: { version: 1, codexCli: { enabled: true } } });
+		if (url === "/api/codex-cli") return Response.json({ state: "available", version: "0.172.0", minimumVersion: "0.171.0", providerConnectivity: "unverified", lastRequestError: null, checking: false });
+		throw new Error(`Unexpected request: ${String(url)}`);
+	}) as typeof fetch;
+	host = document.createElement("div"); document.body.append(host); root = createRoot(host);
+	await act(async () => root!.render(<CodexCliInstallationStatus />));
+	assert.match(host.textContent ?? "", /Check again after switching providers/);
+	assert.match(host.textContent ?? "", /Unavailable/);
+	assert.match(host.textContent ?? "", /manually select an active model/i);
 });
