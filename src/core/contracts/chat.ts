@@ -8,6 +8,7 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { LhMessage } from "../native-messages.ts";
 import type { Phase3 } from "../phases.ts";
+import type { MineruTier } from "../mineru.ts";
 import type { PlanNodeStatus, PlanTree } from "./plan.ts";
 import type { EmissionStats } from "./graph.ts";
 
@@ -15,8 +16,60 @@ import type { EmissionStats } from "./graph.ts";
 
 /** Session kind: teach is the default when a saved record omits kind.
  * Practice uses the adaptive-practice agent without teaching extraction or
- * graph writes. Reading an absent kind does not require a record migration. */
-export type ChatKind = "teach" | "practice";
+ * graph writes. Paper uses the paper deep-reading agent bound to one main
+ * paper. Reading an absent kind does not require a record migration. */
+export type ChatKind = "teach" | "practice" | "paper";
+
+/** Where a paper session's main paper comes from. */
+export type PaperSourceKind = "mineru-cache" | "pdf" | "mineru-md" | "mineru-dir";
+
+export interface PaperSourceSpec {
+	kind: PaperSourceKind;
+	/** Built-in MinerU cache key (`<sha256>_<tier>`). */
+	cacheKey?: string;
+	/** Local path to raw PDF, external MinerU .md file, or external MinerU dir. */
+	sourcePath?: string;
+	/** Human-friendly label (filename or detected title). */
+	label?: string;
+}
+
+export interface PaperArtifacts {
+	markdownPath: string;
+	pagesJsonPath?: string;
+	imagesDir?: string;
+	pdfPath?: string;
+	pageCount?: number;
+	title?: string;
+	language?: string;
+	tier?: MineruTier;
+	cacheKey?: string;
+}
+
+export interface PaperOutlineSection {
+	id: string;
+	title: string;
+	depth: number;
+	parentId?: string;
+	pageStart?: number;
+	pageEnd?: number;
+	source?: "body" | "appendix";
+}
+
+export interface PaperOutline {
+	version: number;
+	sections: PaperOutlineSection[];
+}
+
+export type PaperSessionStatus = "pending" | "parsing" | "ready" | "error";
+
+export interface PaperSessionState {
+	source: PaperSourceSpec;
+	status: PaperSessionStatus;
+	error?: string;
+	jobId?: string;
+	artifacts?: PaperArtifacts;
+	outline?: PaperOutline;
+}
 
 /** One persisted native session under data/chats/<id>.json. Messages retain
  * native agent history; transcript rendering groups them into a separate view.
@@ -33,6 +86,8 @@ export interface ChatRecord {
 	kind?: ChatKind;
 	/** The session's plan tree, written by the native plan tools. */
 	tree?: PlanTree;
+	/** Paper deep-reading binding state (only on kind:"paper" sessions). */
+	paper?: PaperSessionState;
 	/** Append-only usage log, separate from message history: one entry per billed
 	 * turn, deduplicated by request identity. messageId associates usage with the
 	 * transcript; token/cost aggregates are computed from the log at read time. */
@@ -308,6 +363,8 @@ export interface ChatSummary {
 	pendingQuestion: boolean;
 	/** A practice problem is posed but not concluded. False on teaching sessions. */
 	pendingProblem: boolean;
+	/** Preparation status for kind:"paper" sessions (absent on teach/practice). */
+	paperStatus?: PaperSessionStatus;
 	/** Saved per-session model/thinking choices included in the list payload. */
 	settings?: ChatSettings;
 }

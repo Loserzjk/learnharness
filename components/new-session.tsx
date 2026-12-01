@@ -15,6 +15,7 @@ import { useModelSetup, selectedModelUnavailable, openModelPicker, ZeroKeysPill 
 import { StatsBar } from "@/components/stats-bar";
 import { ChainTableOverlay } from "@/components/chain-table.tsx";
 import { ComposerActions, NodePickerControl } from "@/components/composer-actions";
+import { PaperPickerControl, type SelectedPaper } from "@/components/paper-picker";
 import { OPENING_PROMPT_FAILURE } from "@/components/opening-prompt";
 import { SessionStarter } from "@/components/start-session";
 import type { ChatSettings, GraphSnapshot } from "@/src/core";
@@ -46,12 +47,21 @@ const DOCK = "mx-auto w-full max-w-[46rem] px-4";
 export async function startDraftSession(
 	text: string,
 	fetchLike: typeof fetch,
-	mode?: "practice",
+	mode?: "practice" | "paper",
 	picks?: readonly DraftPick[],
 	starter = new SessionStarter(),
 	settingsIdentity?: string,
+	selectedPaper?: { cacheKey: string },
 ): Promise<string | null> {
 	const t = text.trim();
+	if (mode === "paper") {
+		if (!selectedPaper?.cacheKey) return null;
+		return starter.start(
+			{ title: t, kind: "paper", paper: { cacheKey: selectedPaper.cacheKey } },
+			fetchLike,
+			settingsIdentity,
+		);
+	}
 	if (!t) return null;
 	// THE PICKS RIDE THE CREATE (owner round 10): a practice draft seeded
 	// from the pick bar creates its session WITH the graph context — the
@@ -82,6 +92,9 @@ export function DraftShell({
 	picks = [],
 	onOpenPicker,
 	onClearPicks,
+	selectedPaper = null,
+	onSelectPaper,
+	onClearPaper,
 	overlay,
 }: {
 	busy: boolean;
@@ -89,26 +102,18 @@ export function DraftShell({
 	onChange: (v: string) => void;
 	onSend: () => void;
 	startError?: boolean;
-	/** The practice draft (owner, 2026-10-04): ?mode=practice — the
-	 *  created session carries kind:"practice" and the copy changes
-	 *  (the practice agent opens; no probing). */
-	mode?: "teach" | "practice";
+	/** The practice/paper draft: ?mode=practice or ?mode=paper */
+	mode?: "teach" | "practice" | "paper";
 	/** The first-run CTA (fix wave chunk B): the same "Set up your models"
 	 *  affordance home carries, rendered above the draft shell — passed by
 	 *  NewSession, which owns the configured state and the SetupDialog. */
 	setupCta?: ReactNode;
-	/** THE PICK BAR (owner round 10): the SAME pill the home screen
-	 *  carries above its composer — dashed "Pick nodes" when empty,
-	 *  count + Clear when picked. The draft screen has
-	 *  no graph behind it, so the picker opens the standalone chain-table
-	 *  overlay over fetched snapshot data (owned by NewSession). */
 	picks?: DraftPick[];
 	onOpenPicker?: () => void;
 	onClearPicks?: () => void;
-	/** THE PICKER SLOT (owner round 10b): the chain-table overlay hosts
-	 *  INSIDE the content column's relative container — the same law as
-	 *  the graph view (the overlay fills its column, never the sidebar).
-	 *  Passed as a node so the pick state stays in NewSession. */
+	selectedPaper?: SelectedPaper | null;
+	onSelectPaper?: (paper: SelectedPaper) => void;
+	onClearPaper?: () => void;
 	overlay?: ReactNode;
 }) {
 	const controller = useOptionalInteractionLayers();
@@ -132,7 +137,7 @@ export function DraftShell({
 	// round, owner 2026-10-01): the spoken text is deferred in the run's
 	// buffer — Enter must reach the finish-first send, not be gated out by
 	// an empty textarea. Nothing said → the send no-ops.
-	const canSend = text.trim().length > 0 || dictation.active;
+	const canSend = mode === "paper" ? Boolean(selectedPaper) : text.trim().length > 0 || dictation.active;
 	/* FINISH DICTATION FIRST (owner, 2026-10-01): stop the run, let the
 	 * last finals land through onChange, THEN call the parent's send —
 	 * which reads its REF mirror, so the post-await timing of React's
@@ -178,11 +183,13 @@ export function DraftShell({
 						<Conversation className="h-full min-w-0 flex-1" initial="instant">
 							<ConversationContent className="min-h-full gap-0 p-0">
 								<ConversationEmptyState
-									title={mode === "practice" ? "New practice session" : "New session"}
+									title={mode === "practice" ? "New practice session" : mode === "paper" ? "New paper session" : "New session"}
 									description={
 										mode === "practice"
 											? "Pick nodes from your knowledge graph, describe what you want to practice, or bring your own problem."
-											: "The teacher will open by probing what you already know."
+											: mode === "paper"
+												? "Select a pre-parsed paper from MinerU cache, optionally share your reading focus, and start."
+												: "The teacher will open by probing what you already know."
 									}
 								/>
 							</ConversationContent>
@@ -191,9 +198,17 @@ export function DraftShell({
 						<div className="bg-background pb-4">
 							<div className={DOCK}>
 								<ComposerActions
-									picker={(picks.length > 0 || mode === "practice") && (
-										<NodePickerControl count={picks.length} onOpen={onOpenPicker} onClear={onClearPicks} />
-									)}
+									picker={
+										mode === "paper" ? (
+											<PaperPickerControl
+												selected={selectedPaper}
+												onSelect={(p) => onSelectPaper?.(p)}
+												onClear={() => onClearPaper?.()}
+											/>
+										) : (picks.length > 0 || mode === "practice") && (
+											<NodePickerControl count={picks.length} onOpen={onOpenPicker} onClear={onClearPicks} />
+										)
+									}
 									setup={setupCta}
 								/>
 								{startError && <p role="alert" className="pointer-events-auto mb-2 text-sm text-destructive">{OPENING_PROMPT_FAILURE}</p>}
@@ -208,11 +223,13 @@ export function DraftShell({
 										inputRef={composerInputRef}
 										autoFocus
 										onEscape={dictation.active ? dictation.cancel : undefined}
-										// The opening question, same as the graph view's new-session
-										// input (owner refinement round, 2026-09-24) — no lesson has
-										// started yet, so the composer must not read like one is in
-										// flight.
-										placeholder={mode === "practice" ? "What do you want to practice?" : "What do you want to learn?"}
+										placeholder={
+											mode === "practice"
+												? "What do you want to practice?"
+												: mode === "paper"
+													? "Optional: share your background or focus areas, or press Send to start…"
+													: "What do you want to learn?"
+										}
 									/>
 								</div>
 								<StatsBar
@@ -239,9 +256,10 @@ export function DraftShell({
 	);
 }
 
-export function NewSession({ initialConfigured, mode = "teach" }: { initialConfigured: boolean; mode?: "teach" | "practice" }) {
+export function NewSession({ initialConfigured, mode = "teach" }: { initialConfigured: boolean; mode?: "teach" | "practice" | "paper" }) {
 	const router = useRouter();
 	const [text, setText] = useState("");
+	const [selectedPaper, setSelectedPaper] = useState<SelectedPaper | null>(null);
 	/* The draft MIRROR ("nothing gets lost" round, 2026-10-01): the shell's
 	 * finish-first send calls THIS send after the dictation flush — which
 	 * landed via setState and may not have re-rendered yet. The send reads
@@ -315,8 +333,15 @@ export function NewSession({ initialConfigured, mode = "teach" }: { initialConfi
 		startingRef.current = true;
 		setBusy(true);
 		setStartError(false);
-		void startDraftSession(draft, fetch, mode === "practice" ? "practice" : undefined, mode === "practice" ? picksRef.current : undefined,
-			starterRef.current, JSON.stringify(catalog?.slots.strong))
+		void startDraftSession(
+			draft,
+			fetch,
+			mode === "practice" ? "practice" : mode === "paper" ? "paper" : undefined,
+			mode === "practice" ? picksRef.current : undefined,
+			starterRef.current,
+			JSON.stringify(catalog?.slots.strong),
+			mode === "paper" && selectedPaper ? { cacheKey: selectedPaper.cacheKey } : undefined,
+		)
 			.then((target) => {
 				if (target) router.push(target);
 				else { startingRef.current = false; setBusy(false); }
@@ -340,6 +365,9 @@ export function NewSession({ initialConfigured, mode = "teach" }: { initialConfi
 				picks={picks}
 				onOpenPicker={openPicker}
 				onClearPicks={() => applyPicks([])}
+				selectedPaper={selectedPaper}
+				onSelectPaper={setSelectedPaper}
+				onClearPaper={() => setSelectedPaper(null)}
 				overlay={
 					// THE PICKER (owner round 10b): hosted INSIDE the content
 					// column — absolute inset-0 resolves to the column's relative

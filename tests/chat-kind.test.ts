@@ -150,3 +150,61 @@ describe("session kind (practice sessions, 2026-10-04)", () => {
 		});
 	}
 });
+
+describe("session kind (paper sessions)", () => {
+	it("createChat(title, 'paper', paperState) stamps kind:'paper', persists paper state, and projects paperStatus in listChats", () => {
+		const chat = chatStore.createChat("Attention Is All You Need", "paper", {
+			source: {
+				kind: "mineru-cache",
+				cacheKey: "a".repeat(64) + "_standard",
+				label: "attention.pdf",
+			},
+			status: "ready",
+			artifacts: {
+				markdownPath: "/tmp/mineru-cache/markdown.md",
+				pagesJsonPath: "/tmp/mineru-cache/pages.json",
+				imagesDir: "/tmp/mineru-cache/images",
+				pageCount: 15,
+				title: "Attention Is All You Need",
+				tier: "standard",
+				cacheKey: "a".repeat(64) + "_standard",
+			},
+		});
+		assert.equal(chat.kind, "paper");
+		assert.equal(chat.paper?.status, "ready");
+		assert.equal(chat.paper?.source.kind, "mineru-cache");
+		const loaded = chatStore.getChat(chat.id);
+		assert.equal(loaded?.kind, "paper");
+		assert.equal(loaded?.paper?.artifacts?.pageCount, 15);
+		const listed = chatStore.listChats().find((c) => c.id === chat.id);
+		assert.equal(listed?.kind, "paper");
+		assert.equal(listed?.paperStatus, "ready");
+		assert.equal("paper" in (listed ?? {}), false, "summary omits full paper artifacts");
+		assert.equal(listed?.pendingQuestion, false);
+		assert.equal(listed?.pendingProblem, false);
+	});
+
+	it("savePaperState updates persisted paper binding without dropping messages", () => {
+		const chat = chatStore.createChat("Paper draft", "paper", {
+			source: { kind: "mineru-cache", cacheKey: "b".repeat(64) + "_standard" },
+			status: "pending",
+		});
+		chatStore.saveMessages(chat.id, [newUserMessage("Focus on Section 3")]);
+		chatStore.savePaperState(chat.id, {
+			source: { kind: "mineru-cache", cacheKey: "b".repeat(64) + "_standard" },
+			status: "ready",
+			artifacts: {
+				markdownPath: "/tmp/b/markdown.md",
+				pageCount: 8,
+			},
+			outline: {
+				version: 1,
+				sections: [{ id: "sec-1", title: "1. Introduction", depth: 1, pageStart: 1, pageEnd: 2 }],
+			},
+		});
+		const loaded = chatStore.getChat(chat.id);
+		assert.equal(loaded?.paper?.status, "ready");
+		assert.equal(loaded?.paper?.outline?.sections[0]?.id, "sec-1");
+		assert.equal(loaded?.messages.length, 1);
+	});
+});
