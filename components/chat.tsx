@@ -55,6 +55,8 @@ import {
 	isProviderKeyRefusal,
 	firstSourceTextParts,
 	cliContextWindowOf,
+	derivePaperOutlineStatuses,
+	latestPaperOutline,
 	messageAnchorId,
 	sideEntryPoints,
 	sideSegmentId,
@@ -64,12 +66,15 @@ import {
 	type ChatSettings,
 	type LhMessage,
 	type ModelSlotName,
+	type PaperOutlineSection,
+	type PaperSessionState,
 } from "@/src/core";
 import { PlanBlock, PlanPopup, latestTree } from "@/components/plan-block";
+import { PaperOutlineChip, PaperOutlineDrawer, formatPaperJumpDraft } from "@/components/paper-outline-drawer";
 import { PlanMarginalia, planExists } from "@/components/plan-window";
 import { MermaidOverlay, SessionMermaidContext, type SessionImage } from "@/components/session-overlay";
 import { AbortTurnDialog, type AbortMode } from "@/components/abort-turn-dialog";
-import { ArrowRightIcon, DumbbellIcon, MessageCircleQuestionIcon, WaypointsIcon } from "lucide-react";
+import { ArrowRightIcon, BookOpenIcon, DumbbellIcon, MessageCircleQuestionIcon, WaypointsIcon } from "lucide-react";
 import type { PlanBlockData } from "@/src/core";
 import { QuestionDock } from "@/components/question-dock";
 import { PluginQuestionDock } from "./plugin-question-dock";
@@ -274,6 +279,7 @@ export function Chat({
 	initiallyCompacting = false,
 	initialConfigured = false,
 	kind = "teach",
+	initialPaper,
 }: {
 	chatId: string;
 	title: string;
@@ -284,6 +290,7 @@ export function Chat({
 	 *  renders no phase chip (no probe→teach arc applies) and a Practice
 	 *  tag rides the header instead. */
 	kind?: "teach" | "practice" | "paper";
+	initialPaper?: PaperSessionState;
 	initialPrompt?: string;
 	/** A teacher turn is running server-side but attached to no client
 	 * (navigated away mid-turn, returned while in flight). */
@@ -1155,6 +1162,7 @@ export function Chat({
 	const syncFromServer = useCallback(async () => {
 		const record = await readRecord().catch(() => undefined);
 		if (!record) return;
+		if (record.paper !== undefined) setPaperState(record.paper);
 		if (Array.isArray(record.turns)) setTurns(record.turns);
 		setPricing(record.pricing);
 		// The continuation seam (contracts.ts protocol §4): a job result
@@ -1240,6 +1248,8 @@ export function Chat({
 	// The live plan popup (wave 4): opened by any transcript plan block, the
 	// top-bar plan chip, and the dock band's marginalia.
 	const [planOpen, setPlanOpen] = useState(false);
+	const [paperState, setPaperState] = useState<PaperSessionState | undefined>(initialPaper);
+	const [paperOutlineOpen, setPaperOutlineOpen] = useState(false);
 	// Real plan presence — gates the marginalia's clickable flank. A JSX
 	// element is always truthy; gating on the node alone mounted a phantom
 	// (invisible, clickable) button in the bottom-right whenever a question
@@ -1275,6 +1285,29 @@ export function Chat({
 	// The session's live plan (drives the top-bar chip; the marginalia
 	// derives its own from the same transcript).
 	const planTree = useMemo(() => latestTree(messages), [messages]);
+	const paperOutline = useMemo(
+		() => (kind === "paper" ? (latestPaperOutline(messages) ?? paperState?.outline ?? null) : null),
+		[kind, messages, paperState?.outline],
+	);
+	const paperOutlineStatuses = useMemo(
+		() => (paperOutline ? derivePaperOutlineStatuses(paperOutline, messages) : null),
+		[paperOutline, messages],
+	);
+	const submitPaperJump = useCallback(
+		(sectionId: string) => {
+			if (busy || pending || pluginOwnsDock) return;
+			setPaperOutlineOpen(false);
+			void send({ type: "paper-jump", sectionId });
+		},
+		[busy, pending, pluginOwnsDock, send],
+	);
+	const stagePaperJump = useCallback(
+		(section: PaperOutlineSection) => {
+			recordComposerText(formatPaperJumpDraft(section));
+			setComposerDraftRevision((r) => r + 1);
+		},
+		[recordComposerText],
+	);
 
 	// ── Session usage (wave-4 stats bar) ──
 	// The money channel: the record's turns log and read-time server Pi
@@ -1715,7 +1748,14 @@ export function Chat({
 					{/* The plan chip (owner, plan-placement round): session-level
 					    structure beside the phase chip — access to the full-DAG popup
 					    at every width; the marginalia is the wide-screen glance view. */}
-					{planTree && (
+					{kind === "paper" && paperOutline && paperOutlineStatuses ? (
+						<PaperOutlineChip
+							outline={paperOutline}
+							statuses={paperOutlineStatuses}
+							open={paperOutlineOpen}
+							onClick={() => setPaperOutlineOpen((v) => !v)}
+						/>
+					) : kind !== "paper" && planTree ? (
 						<Hint label="Open the full plan" side="bottom">
 <button
 							type="button"
@@ -1730,7 +1770,7 @@ export function Chat({
 							Plan
 						</button>
 </Hint>
-					)}
+					) : null}
 					{/* The extraction ring (owner-locked redesign, 2026-09-24): fills
 					    with uncovered vs the chunk threshold, pulses while a run is in
 					    flight, vanishes when the graph is off. Click → the exact
@@ -1750,6 +1790,16 @@ export function Chat({
 						>
 							<DumbbellIcon className="size-3" />
 							Practice
+						</span>
+					) : kind === "paper" ? (
+						<span
+							data-testid="phase-chip"
+							data-phase="paper"
+							aria-hidden="true"
+							className="pointer-events-none flex shrink-0 select-none items-center gap-1 text-xs font-medium uppercase tracking-wide text-muted-foreground"
+						>
+							<BookOpenIcon className="size-3" />
+							Paper
 						</span>
 					) : (
 						<PhaseChip phase={phases.at(-1) ?? "probe"} />
@@ -1825,6 +1875,19 @@ export function Chat({
 														Next problem
 													</div>
 												);
+											case "data-paper-jump": {
+												const jump = (part.data ?? {}) as { title?: string };
+												return (
+													<div
+														key={pi}
+														data-testid="paper-jump-line"
+														className="my-4 flex items-center justify-center gap-1.5 font-ui text-xs font-medium tracking-wide text-muted-foreground"
+													>
+														<ArrowRightIcon className="size-3" />
+														跳转至：{jump.title ?? "指定小节"}
+													</div>
+												);
+											}
 											default:
 												return null;
 										}
@@ -2218,6 +2281,17 @@ export function Chat({
 					/>
 				)}
 				{planOpen && <PlanPopup messages={messages} onClose={() => setPlanOpen(false)} />}
+				{paperOutlineOpen && paperOutline && paperOutlineStatuses && (
+					<PaperOutlineDrawer
+						outline={paperOutline}
+						statuses={paperOutlineStatuses}
+						busy={busy}
+						hasPendingCheck={Boolean(pending || pluginOwnsDock)}
+						onJump={submitPaperJump}
+						onStageJump={stagePaperJump}
+						onClose={() => setPaperOutlineOpen(false)}
+					/>
+				)}
 				<SelectionToolbar viewport={transcriptElement} actions={selectionActions} />
 				{citationEdit && (
 					<CitationCommentPopover

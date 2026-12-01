@@ -44,7 +44,9 @@ import {
 	CONCLUDE_ACK_TEXT,
 	HANDOFF_TEXT,
 	NEXT_PROBLEM_TEXT,
+	paperJumpText,
 	THINKING_LABEL,
+	type PaperOutlineSection,
 } from "./contracts/chat.ts";
 import { compactAnswerForModel, type QuestionAnswerData } from "./question-core.ts";
 import { activeCompactionOf, keptIndexFor } from "./compaction.ts";
@@ -81,6 +83,7 @@ export interface LhMarkerMessage {
 		| "practice-thinking"
 		| "plugin-problem-submission"
 		| "practice-next"
+		| "paper-jump"
 		| "problem-dismissed"
 		| "compaction"
 		| "side-question"
@@ -382,6 +385,23 @@ export function newNextMessage(): LhMarkerMessage {
 		content: NEXT_PROBLEM_TEXT,
 		display: true,
 		details: {},
+		timestamp: Date.now(),
+	};
+}
+
+export function newPaperJumpMessage(section: PaperOutlineSection): LhMarkerMessage {
+	return {
+		id: newMessageId(),
+		role: "custom",
+		customType: "paper-jump",
+		content: paperJumpText(section),
+		display: true,
+		details: {
+			sectionId: section.id,
+			title: section.title,
+			...(section.pageStart !== undefined ? { pageStart: section.pageStart } : {}),
+			...(section.pageEnd !== undefined ? { pageEnd: section.pageEnd } : {}),
+		},
 		timestamp: Date.now(),
 	};
 }
@@ -987,7 +1007,7 @@ export function nativeInputCause(message: AgentMessage, history: readonly AgentM
 	if (message.role === "system" || message.role === "assistant") return "neutral";
 	if (message.role === "custom") {
 		if (["probe-handoff", "subagent-steer", "subagent-abort"].includes(message.customType)) return "automatic";
-		if (["practice-thinking", "plugin-problem-submission", "practice-next"].includes(message.customType)) return "learner";
+		if (["practice-thinking", "plugin-problem-submission", "practice-next", "paper-jump"].includes(message.customType)) return "learner";
 		return ["graph-context", "plan-block", "problem-dismissed", "compaction", "side-question", "side-question-told"].includes(message.customType) ? "neutral" : "unrecognizable";
 	}
 	if (message.role === "toolResult") {
