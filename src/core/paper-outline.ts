@@ -106,6 +106,29 @@ export function createPaperOutline(
 	};
 }
 
+/** Render the hierarchical reading route verbatim with visited/current/upcoming
+ *  statuses derived from the transcript (for paper compaction snapshots). */
+export function paperOutlineToText(outline: PaperOutline | undefined, messages: readonly LhMessage[]): string | null {
+	if (!outline || outline.sections.length === 0) return null;
+	const statuses = derivePaperOutlineStatusesLh(outline, messages);
+	const lines: string[] = [];
+	for (const sec of outline.sections) {
+		const status = derivedPaperSectionStatus(statuses, sec.id);
+		const indent = "  ".repeat(Math.max(0, sec.depth - 1));
+		const meta: string[] = [sec.id];
+		if (sec.pageStart !== undefined) {
+			meta.push(
+				sec.pageEnd !== undefined && sec.pageEnd !== sec.pageStart
+					? `pp. ${sec.pageStart}-${sec.pageEnd}`
+					: `p. ${sec.pageStart}`,
+			);
+		}
+		if (sec.source === "appendix") meta.push("appendix");
+		lines.push(`${indent}- [${status}] ${sec.title} (${meta.join(", ")})`);
+	}
+	return lines.join("\n");
+}
+
 interface PartsCarrier {
 	parts: Array<{ type: string; state?: string; input?: unknown; output?: unknown }>;
 }

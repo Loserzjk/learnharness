@@ -786,3 +786,111 @@ describe("learner writes while compaction runs", () => {
 		assert.equal(saved.details.ui?.inverted, true, "the switch survived compaction");
 	});
 });
+
+describe("paper session compaction snapshot", () => {
+	it("passes hierarchical reading route (visited/current/upcoming) and requires paper snapshot sections when kind is paper", async () => {
+		const chat = chatStore.createChat("Long Survey Paper", "paper", {
+			source: { kind: "mineru-cache", cacheKey: `${"b".repeat(64)}_standard`, label: "survey.pdf" },
+			status: "ready",
+			outline: {
+				version: 1,
+				sections: [
+					{ id: "sec-1", title: "1 Introduction", depth: 1, pageStart: 1, pageEnd: 5, source: "body" },
+					{ id: "sec-2", title: "2 Method", depth: 1, pageStart: 6, pageEnd: 20, source: "body" },
+					{ id: "sec-2-1", title: "2.1 Attention Formulation", depth: 2, parentId: "sec-2", pageStart: 6, pageEnd: 12, source: "body" },
+					{ id: "sec-3", title: "3 Experiments", depth: 1, pageStart: 21, pageEnd: 40, source: "body" },
+					{ id: "app-a", title: "Appendix A Proofs", depth: 1, pageStart: 51, pageEnd: 56, source: "appendix" },
+				],
+			},
+		});
+
+		const adv1: LhMessage = {
+			id: newMessageId(),
+			role: "assistant",
+			provider: "faux",
+			api: "openai-responses",
+			model: "test",
+			content: [
+				{ type: "toolCall", id: "adv-1", name: "paper_advance_section", arguments: { sectionId: "sec-1", action: "enter" } },
+				{ type: "text", text: "Intro explanation. " + "x".repeat(100_000) },
+			],
+			stopReason: "stop",
+			timestamp: Date.now(),
+		} as unknown as LhMessage;
+		const adv1Res: LhMessage = {
+			id: newMessageId(),
+			role: "toolResult",
+			toolCallId: "adv-1",
+			toolName: "paper_advance_section",
+			content: [{ type: "text", text: "Entered sec-1" }],
+			details: { ok: true, sectionId: "sec-1", action: "enter" },
+			isError: false,
+			timestamp: Date.now(),
+		};
+		const adv2: LhMessage = {
+			id: newMessageId(),
+			role: "assistant",
+			provider: "faux",
+			api: "openai-responses",
+			model: "test",
+			content: [
+				{ type: "toolCall", id: "adv-2", name: "paper_advance_section", arguments: { sectionId: "sec-2-1", action: "enter" } },
+				{ type: "text", text: "Method 2.1 explanation with notation d_k and Q, K, V. " + "y".repeat(100_000) },
+			],
+			stopReason: "stop",
+			timestamp: Date.now(),
+		} as unknown as LhMessage;
+		const adv2Res: LhMessage = {
+			id: newMessageId(),
+			role: "toolResult",
+			toolCallId: "adv-2",
+			toolName: "paper_advance_section",
+			content: [{ type: "text", text: "Entered sec-2-1" }],
+			details: { ok: true, sectionId: "sec-2-1", action: "enter" },
+			isError: false,
+			timestamp: Date.now(),
+		};
+		chatStore.saveMessages(chat.id, [
+			newUserMessage("Start reading"),
+			adv1,
+			adv1Res,
+			newUserMessage("Continue to 2.1"),
+			adv2,
+			adv2Res,
+			newUserMessage("Keep going"),
+		]);
+
+		let capturedPrompt = "";
+		await ensureCompacted(
+			{
+				chatStore,
+				engine: { model: { provider: "faux", id: "test", contextWindow: 1_000_000 } } as never,
+				modelId: "faux:test",
+				kind: "paper" as CompactionDeps["kind"],
+				thresholdTokens: 10_000,
+				systemPromptTokens: 100,
+				summarize: async (prompt) => {
+					capturedPrompt = prompt;
+					return {
+						summary: "Paper snapshot summary.",
+						usage: { input: 500, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 600, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+					};
+				},
+			},
+			chat.id,
+		);
+
+		assert.ok(capturedPrompt.length > 0, "summarizer should have been called");
+		// Hierarchical reading route with visited/current/upcoming statuses
+		assert.match(capturedPrompt, /\[visited\] 1 Introduction \(sec-1, pp\. 1-5\)/);
+		assert.match(capturedPrompt, /\[upcoming\] 2 Method \(sec-2, pp\. 6-20\)/);
+		assert.match(capturedPrompt, /  - \[current\] 2\.1 Attention Formulation \(sec-2-1, pp\. 6-12\)/);
+		assert.match(capturedPrompt, /\[upcoming\] 3 Experiments \(sec-3, pp\. 21-40\)/);
+		assert.match(capturedPrompt, /\[upcoming\] Appendix A Proofs \(app-a, pp\. 51-56, appendix\)/);
+		// Required structured paper snapshot sections & MinerU lookup reminder
+		assert.match(capturedPrompt, /notation|symbol/i);
+		assert.match(capturedPrompt, /conclusion/i);
+		assert.match(capturedPrompt, /weak spot|open question/i);
+		assert.match(capturedPrompt, /paper_read|paper_search|MinerU/i);
+	});
+});

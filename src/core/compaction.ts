@@ -398,9 +398,42 @@ export function buildCompactionPrompt(input: {
 	spanText: string;
 	/** The plan tree rendered (planTreeToText) or null. */
 	planTreeText: string | null;
-	/** The session kind (wording: tutor vs practice agent). */
-	kind: "teach" | "practice" | "probe";
+	/** The hierarchical paper reading route (paperOutlineToText) or null. */
+	paperOutlineText?: string | null;
+	/** The session kind (wording: tutor vs practice vs paper agent). */
+	kind: "teach" | "practice" | "probe" | "paper";
 }): string {
+	if (input.kind === "paper") {
+		const routeSection =
+			input.paperOutlineText ?? "No reading route (outline) was persisted yet in this session.";
+		return `You are compacting the earlier part of a paper deep-reading session (论文精读) — writing the structured state snapshot your future self will read INSTEAD of that transcript. Everything before the cut is replaced by what you write; everything after stays verbatim. The transcript below labels the learner as [LEARNER], the paper-reading agent as [TUTOR], and tool traffic as [RESULT …]/[SYSTEM NOTE].
+
+Write the summary as a structured **论文精读状态快照** with EXACTLY these sections, in this order:
+
+## Reading route progress
+Reproduce the hierarchical reading route (带读路线) verbatim from the structure below — do not drop sections, IDs, page ranges, or [visited]/[current]/[upcoming] statuses.
+
+${routeSection}
+
+## Core notation and definitions
+A concise, exact table/list of every core mathematical symbol, notation, variable, operator, and domain-specific definition introduced so far in the paper, including its meaning and where it was defined (section / page / paragraph locator if present).
+
+## Established main conclusions
+The key claims, problem formulation, architectural mechanisms, theorems, and experimental conclusions already established in the covered sections so far, in logical order.
+
+## Learner understanding, weak spots, and open questions
+What the learner understands well, quiz/explain outcomes, any branch remediation (支路补课) already done, remaining weak spots or misconceptions, and open questions to follow up on.
+
+## The current moment & source lookup reminder
+What is happening RIGHT NOW at the cut: any pending quiz/explain awaiting the learner's answer, any commitment or branch remediation in progress, and the immediate next section/block to read. Reminder: earlier verbatim MinerU source passages, formulas, tables, and definitions are NOT lost — subsequent turns can always look them up on demand by section, page, or paragraph locator using \`paper_read\` or \`paper_search\`.
+
+Rules: no praise, no filler, no speculation beyond the transcript. Keep every identifier (section ids, paragraph anchors like p12, page numbers, symbol names, file paths) exact.
+
+TRANSCRIPT TO SUMMARIZE:
+
+${input.spanText}`;
+	}
+
 	const planSection =
 		input.planTreeText ?? "No plan tree exists in this session (nothing was persisted).";
 	return `You are compacting the earlier part of a tutoring session — writing the summary your future self will read INSTEAD of that transcript. Everything before the cut is replaced by what you write; everything after stays verbatim. The learner's transcript below labels the learner as [LEARNER], the tutoring agent as [TUTOR], tool traffic as [RESULT …]/[SYSTEM NOTE].
