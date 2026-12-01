@@ -74,7 +74,13 @@ import {
 	type PaperSessionState,
 } from "@/src/core";
 import { PlanBlock, PlanPopup, latestTree } from "@/components/plan-block";
-import { PaperOutlineChip, PaperOutlineDrawer, formatPaperJumpDraft } from "@/components/paper-outline-drawer";
+import {
+	PaperOpenFolderButton,
+	PaperOutlineChip,
+	PaperOutlineDrawer,
+	formatPaperJumpDraft,
+	paperLocalDirPath,
+} from "@/components/paper-outline-drawer";
 import { PlanMarginalia, planExists } from "@/components/plan-window";
 import { MermaidOverlay, SessionMermaidContext, type SessionImage } from "@/components/session-overlay";
 import { AbortTurnDialog, type AbortMode } from "@/components/abort-turn-dialog";
@@ -1858,14 +1864,19 @@ export function Chat({
 							Practice
 						</span>
 					) : kind === "paper" ? (
-						<span
-							data-testid="phase-chip"
-							data-phase="paper"
-							aria-hidden="true"
-							className="pointer-events-none flex shrink-0 select-none items-center gap-1 text-xs font-medium uppercase tracking-wide text-muted-foreground"
-						>
-							<BookOpenIcon className="size-3" />
-							Paper
+						<span className="flex shrink-0 items-center gap-1">
+							<span
+								data-testid="phase-chip"
+								data-phase="paper"
+								aria-hidden="true"
+								className="pointer-events-none flex shrink-0 select-none items-center gap-1 text-xs font-medium uppercase tracking-wide text-muted-foreground"
+							>
+								<BookOpenIcon className="size-3" />
+								Paper
+							</span>
+							{paperLocalDirPath(paperState) && (
+								<PaperOpenFolderButton chatId={chatId} dirPath={paperLocalDirPath(paperState)!} />
+							)}
 						</span>
 					) : (
 						<PhaseChip phase={phases.at(-1) ?? "probe"} />
@@ -2388,6 +2399,8 @@ export function Chat({
 					<PaperOutlineDrawer
 						outline={paperOutline}
 						statuses={paperOutlineStatuses}
+						chatId={chatId}
+						paperDirPath={paperLocalDirPath(paperState)}
 						busy={busy}
 						hasPendingCheck={Boolean(pending || pluginOwnsDock)}
 						onJump={submitPaperJump}

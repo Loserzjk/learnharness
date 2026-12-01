@@ -876,6 +876,7 @@ export async function listMineruCacheEntries(cacheDir?: string): Promise<MineruC
 			updatedAt: valid.meta.updatedAt,
 			...(valid.meta.title ? { title: valid.meta.title } : {}),
 			dirName: entry.name,
+			archiveDir: entryDir,
 			markdownFile: valid.markdownFile,
 			...(valid.meta.submittedName ? { submittedName: valid.meta.submittedName } : {}),
 		});

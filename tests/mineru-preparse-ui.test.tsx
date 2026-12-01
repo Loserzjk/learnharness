@@ -407,4 +407,157 @@ describe("MinerU pre-parse UI", () => {
 		assert.ok(doneDuration);
 		assert.match(doneDuration.textContent ?? "", /1m 15s/);
 	});
+
+	it("MineruPreparseDialogBody provides Open folder and Copy path on completed Queue rows and Archives rows, with fallbackCopy", async () => {
+		const cacheKey = `${"b".repeat(64)}_standard`;
+		const archiveDir = "/data/mineru-cache/Attention Is All You Need";
+		const copied: string[] = [];
+		const prevClipboard = Object.getOwnPropertyDescriptor(globalThis.navigator ?? {}, "clipboard");
+		Object.defineProperty(globalThis.navigator, "clipboard", {
+			configurable: true,
+			value: {
+				writeText: async (text: string) => {
+					copied.push(text);
+				},
+			},
+		});
+
+		const requests: Array<{ url: string; body: unknown }> = [];
+		let returnFallback = false;
+		globalThis.fetch = (async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			requests.push({ url, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+			if (returnFallback) {
+				return new Response(
+					JSON.stringify({
+						ok: false,
+						fallbackCopy: true,
+						dirPath: archiveDir,
+						error: "Opening folders is only available on the local machine.",
+					}),
+					{ status: 403, headers: { "content-type": "application/json" } },
+				);
+			}
+			return new Response(JSON.stringify({ ok: true, dirPath: archiveDir }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}) as typeof fetch;
+
+		try {
+			host = dom.document.createElement("div");
+			dom.document.body.appendChild(host);
+			root = createRoot(host);
+
+			await act(async () => {
+				root!.render(
+					<InteractionLayersProvider>
+						<MineruPreparseDialogBody
+							snapshot={{
+								availability: {
+									enabled: true,
+									available: true,
+									tier: "standard",
+									autoPreparse: true,
+									preparseConcurrency: 1,
+								},
+								jobs: [
+									{
+										id: "job_done_1",
+										sourcePath: "/course/1706.03762.pdf",
+										displayName: "1706.03762.pdf",
+										archiveTitle: "Attention Is All You Need",
+										archiveDir,
+										tier: "standard",
+										source: "manual",
+										upload: false,
+										status: "completed",
+										cacheKey,
+										pageCount: 15,
+										createdAt: "2026-11-28T00:00:00Z",
+										startedAt: "2026-11-28T00:00:01Z",
+										finishedAt: "2026-11-28T00:00:10Z",
+									},
+								],
+								cache: [
+									{
+										cacheKey,
+										sha256: "b".repeat(64),
+										tier: "standard",
+										backend: "local",
+										pageCount: 15,
+										sourcePaths: ["/course/1706.03762.pdf"],
+										imageCount: 2,
+										title: "Attention Is All You Need",
+										dirName: "Attention Is All You Need",
+										archiveDir,
+										createdAt: "2026-11-28T00:00:00Z",
+										updatedAt: "2026-11-28T00:00:10Z",
+									},
+								],
+							}}
+							onClose={() => {}}
+							onRefresh={async () => {}}
+							onPreparsePaths={async () => ({ ok: true })}
+							onPreparseUploads={async () => ({ ok: true })}
+							onAbortJob={async () => {}}
+							onClearFinished={async () => {}}
+							onReparseCache={async () => ({ ok: true })}
+							onDeleteCache={async () => true}
+						/>
+					</InteractionLayersProvider>,
+				);
+			});
+
+			// 1. Queue completed row: Open folder + Copy path
+			const queueOpenBtn = host.querySelector<HTMLButtonElement>('[data-testid="mineru-job-open-folder"]');
+			const queueCopyBtn = host.querySelector<HTMLButtonElement>('[data-testid="mineru-job-copy-path"]');
+			assert.ok(queueOpenBtn);
+			assert.ok(queueCopyBtn);
+
+			await act(async () => {
+				queueOpenBtn.click();
+				await Promise.resolve();
+			});
+			assert.equal(requests[0]?.url, "/api/mineru/open-folder");
+			assert.deepEqual(requests[0]?.body, { cacheKey });
+
+			await act(async () => {
+				queueCopyBtn.click();
+				await Promise.resolve();
+			});
+			assert.equal(copied[0], archiveDir);
+
+			// 2. Switch to Archives tab: Open folder fallbackCopy + Copy path
+			const archivesTab = host.querySelector<HTMLButtonElement>('[data-testid="mineru-tab-cache"]');
+			assert.ok(archivesTab);
+			await act(async () => {
+				archivesTab.click();
+			});
+
+			const cacheOpenBtn = host.querySelector<HTMLButtonElement>('[data-testid="mineru-cache-open-folder"]');
+			const cacheCopyBtn = host.querySelector<HTMLButtonElement>('[data-testid="mineru-cache-copy-path"]');
+			assert.ok(cacheOpenBtn);
+			assert.ok(cacheCopyBtn);
+
+			returnFallback = true;
+			await act(async () => {
+				cacheOpenBtn.click();
+				await Promise.resolve();
+			});
+			assert.equal(requests[1]?.url, "/api/mineru/open-folder");
+			assert.deepEqual(requests[1]?.body, { cacheKey });
+			assert.equal(copied[1], archiveDir);
+			const notice = host.querySelector('[data-testid="mineru-preparse-notice"]')?.textContent ?? "";
+			assert.match(notice, /copied/i);
+
+			await act(async () => {
+				cacheCopyBtn.click();
+				await Promise.resolve();
+			});
+			assert.equal(copied[2], archiveDir);
+		} finally {
+			if (prevClipboard) Object.defineProperty(globalThis.navigator, "clipboard", prevClipboard);
+		}
+	});
 });
