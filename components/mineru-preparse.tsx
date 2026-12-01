@@ -1029,7 +1029,7 @@ export function MineruPreparseDialogBody({
 								tab === "cache" ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground"
 							}`}
 						>
-							Cache ({cache.length})
+							Archives ({cache.length})
 						</button>
 					</div>
 					<div className="flex items-center gap-2">
@@ -1096,7 +1096,9 @@ export function MineruPreparseDialogBody({
 											<div className="min-w-0 flex-1">
 												<div className="flex items-center gap-1.5">
 													<span className="truncate font-medium text-foreground" title={job.sourcePath}>
-														{job.displayName}
+														{job.status === "completed" && job.archiveTitle?.trim()
+															? job.archiveTitle.trim()
+															: job.displayName}
 													</span>
 													<span className="rounded bg-muted px-1.5 py-0.5 font-ui text-[10px] text-muted-foreground">
 														{job.tier}
@@ -1200,7 +1202,11 @@ export function MineruPreparseDialogBody({
 						) : (
 							cache.map((entry: MineruCacheEntrySummary) => {
 								const primary = entry.sourcePaths[0];
-								const title = primary ? filePathLabel(primary) : `Uploaded (${entry.sha256.slice(0, 10)}…)`;
+								const title =
+									entry.title?.trim() ||
+									(primary
+										? filePathLabel(primary)
+										: entry.submittedName?.trim() || `Uploaded (${entry.sha256.slice(0, 10)}…)`);
 								return (
 									<div
 										key={entry.cacheKey}

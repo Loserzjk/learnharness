@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { PaperArtifacts } from "../../core/contracts.ts";
-import type { MineruPageEntry } from "../subagents/mineru.ts";
+import { resolveMineruArchiveArtifacts, type MineruPageEntry } from "../subagents/mineru.ts";
 import { resolveSourcePath } from "./fs-shared.ts";
 
 export interface PaperParagraph {
@@ -149,7 +149,25 @@ function splitMarkdownBlocks(markdown: string): string[] {
 	return blocks;
 }
 
-export async function loadPaperDocument(artifacts: PaperArtifacts): Promise<PaperDocumentIndex> {
+async function relocateArtifactsIfStale(artifacts: PaperArtifacts): Promise<PaperArtifacts> {
+	if (!artifacts.cacheKey) return artifacts;
+	const mdExists = await fs.stat(artifacts.markdownPath).then((s) => s.isFile()).catch(() => false);
+	const pagesExists = !artifacts.pagesJsonPath || (await fs.stat(artifacts.pagesJsonPath).then((s) => s.isFile()).catch(() => false));
+	const imagesExists = !artifacts.imagesDir || (await fs.stat(artifacts.imagesDir).then((s) => s.isDirectory()).catch(() => false));
+	if (mdExists && pagesExists && imagesExists) return artifacts;
+	const archive = await resolveMineruArchiveArtifacts(artifacts.cacheKey);
+	if (!archive) return artifacts;
+	return {
+		...artifacts,
+		markdownPath: archive.markdownPath,
+		pagesJsonPath: archive.pagesJsonPath,
+		...(archive.imagesDir ? { imagesDir: archive.imagesDir } : {}),
+		...(archive.meta.title && !artifacts.title ? { title: archive.meta.title } : {}),
+	};
+}
+
+export async function loadPaperDocument(rawArtifacts: PaperArtifacts): Promise<PaperDocumentIndex> {
+	const artifacts = await relocateArtifactsIfStale(rawArtifacts);
 	const resolvedMd = resolveSourcePath(artifacts.markdownPath);
 	const markdown = await fs.readFile(resolvedMd, "utf8");
 

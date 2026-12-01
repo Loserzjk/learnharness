@@ -648,4 +648,76 @@ describe("Ticket 02 — Slice 3: External MinerU .md / directory, unified indexi
 		);
 		assert.equal(forbiddenDirRes.status, 403);
 	});
+
+	it("resolves paper-named archives by cacheKey and auto-relocates stale paper session paths after upgrade", async () => {
+		setFileAccessPolicy(() => ({ restricted: false, folders: [] }));
+		const { prepareMineruDocument } = await import("../src/agent/subagents/mineru.ts");
+		const { loadPaperDocument } = await import("../src/agent/tools/paper-document.ts");
+		const { syncPaperSessionState } = await import("../src/server/paper.ts");
+
+		const pdfPath = path.join(home, "papers", "2401.99999.pdf");
+		await fs.writeFile(pdfPath, "%PDF-1.4 relocate-test-pdf");
+
+		mineruRunnerOverride.current = async (req) => {
+			await fs.mkdir(path.join(req.stagingDir, "images"), { recursive: true });
+			await fs.writeFile(path.join(req.stagingDir, "images", "fig1.png"), PNG_1X1);
+			const pageMd = "# Relocated Paper Title\n\n## Intro\n\n![Fig](images/fig1.png)\n";
+			await fs.writeFile(path.join(req.stagingDir, "markdown.md"), `--- Page 1 ---\n\n${pageMd}`, "utf8");
+			await fs.writeFile(
+				path.join(req.stagingDir, "pages.json"),
+				JSON.stringify({
+					pageCount: 1,
+					pages: [{ page: 1, markdown: pageMd, textLength: pageMd.length, imageCount: 1, mathDensity: 0, images: ["images/fig1.png"] }],
+				}),
+				"utf8",
+			);
+			return { ok: true, backend: "local", tier: req.tier, pageCount: 1, imageFiles: ["images/fig1.png"] };
+		};
+
+		const prep = await prepareMineruDocument(pdfPath, { enabled: true, tier: "standard" });
+		assert.ok(prep.ok);
+		assert.equal(path.basename(prep.cacheDir), "Relocated Paper Title");
+		assert.equal(path.basename(prep.markdownPath), "Relocated Paper Title.md");
+
+		// Creating a paper session by cacheKey resolves the paper-named archive
+		const createRes = await postChats(
+			new Request("http://localhost/api/chats", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ title: "", kind: "paper", paper: { cacheKey: prep.cacheKey } }),
+			}),
+		);
+		assert.equal(createRes.status, 200);
+		const created = (await createRes.json()) as { id: string; title: string };
+		assert.equal(created.title, "Relocated Paper Title");
+		const createdChat = chatStore.getChat(created.id);
+		assert.equal(createdChat?.paper?.artifacts?.markdownPath, prep.markdownPath);
+
+		// Simulate a legacy paper session pointing to the old <cacheKey>/markdown.md path
+		const staleDir = path.join(PATHS.mineruCache, prep.cacheKey);
+		const staleArtifacts = {
+			markdownPath: path.join(staleDir, "markdown.md"),
+			pagesJsonPath: path.join(staleDir, "pages.json"),
+			imagesDir: path.join(staleDir, "images"),
+			pageCount: 1,
+			tier: "standard" as const,
+			cacheKey: prep.cacheKey,
+		};
+		chatStore.savePaperState(created.id, {
+			source: { kind: "mineru-cache", cacheKey: prep.cacheKey, label: "Relocated Paper Title" },
+			status: "ready",
+			artifacts: staleArtifacts,
+		});
+
+		const synced = await syncPaperSessionState(created.id);
+		assert.equal(synced?.paper?.artifacts?.markdownPath, prep.markdownPath);
+		assert.equal(synced?.paper?.artifacts?.pagesJsonPath, prep.pagesJsonPath);
+		assert.equal(synced?.paper?.artifacts?.imagesDir, prep.imagesDir);
+
+		// loadPaperDocument also auto-relocates when given stale artifacts with cacheKey
+		const doc = await loadPaperDocument(staleArtifacts);
+		assert.equal(doc.title, "Relocated Paper Title");
+		assert.equal(doc.imagesDir, prep.imagesDir);
+		assert.ok(doc.paragraphs.length > 0);
+	});
 });
