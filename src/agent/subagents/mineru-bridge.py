@@ -11,8 +11,10 @@ JSON result line to stdout.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -42,6 +44,39 @@ _DOCLIB_TRANSIENT_ERRORS = {
     "internal_error",
 }
 _MATH_CHARS = set("∫∑∏√∂∇∞≈≠≤≥±×÷∈∉⊂⊃∪∩∧∨¬∀∃∅")
+# doclib's ensure_parse/list_parses does not report intermediate per-page progress within a
+# single whole-document submission, so >5 page PDFs are submitted in 5-page batches to emit
+# real page-level progress updates while keeping short PDFs and non-PDFs as a single batch.
+_DOCLIB_BATCH_SIZE = 5
+
+
+def _emit_progress(
+    stage: str,
+    label: str,
+    *,
+    percent: int | None = None,
+    completed: int | None = None,
+    total: int | None = None,
+    unit: str | None = None,
+    detail: str | None = None,
+) -> None:
+    payload: dict[str, Any] = {
+        "type": "progress",
+        "stage": stage,
+        "label": label,
+    }
+    if percent is not None:
+        payload["percent"] = max(0, min(100, int(percent)))
+    if completed is not None:
+        payload["completed"] = int(completed)
+    if total is not None:
+        payload["total"] = int(total)
+    if unit is not None:
+        payload["unit"] = unit
+    if detail:
+        payload["detail"] = detail
+    _REAL_STDOUT.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    _REAL_STDOUT.flush()
 
 
 class BridgeFailure(Exception):
@@ -167,6 +202,30 @@ def _split_doclib_pages(raw_chunks: list[str], total_pages: int | None) -> dict[
     return pages_parts
 
 
+def _poll_doclib_parse(client: Any, wait_ids: list[str]) -> None:
+    deadline = time.monotonic() + 900.0
+    pending_ids = list(wait_ids)
+    while pending_ids:
+        if time.monotonic() > deadline:
+            raise RuntimeError("Timed out waiting for MinerU server parse task.")
+        listed = client.list_parses(ids=pending_ids, limit=max(len(pending_ids), 50))
+        next_pending: list[str] = []
+        for info in listed.parses:
+            if info.status == "failed":
+                code = info.error_code or "parse_failed"
+                msg = info.error_msg or f"MinerU parse failed ({code})"
+                if code in {"file_encrypted", "file_corrupted", "file_type_unsupported"}:
+                    mapped = "encrypted" if code == "file_encrypted" else "corrupt" if code == "file_corrupted" else "unsupported"
+                    raise BridgeFailure(mapped, msg)
+                raise RuntimeError(f"{code}: {msg}")
+            if info.status != "done":
+                next_pending.append(info.id)
+        if not next_pending:
+            break
+        pending_ids = next_pending
+        time.sleep(0.4)
+
+
 def _run_via_doclib(
     source_path: Path,
     staging_dir: Path,
@@ -175,44 +234,81 @@ def _run_via_doclib(
     ext: str,
     auto_start_server: bool,
     max_pages: int | None,
+    preflight_page_count: int | None = None,
 ) -> tuple[list[dict[str, Any]], set[str]]:
     from mineru.doclib.types import ParseRequest
     from mineru.errors import MineruError
 
+    _emit_progress(
+        "connecting",
+        "Connecting to MinerU server" if not auto_start_server else "Connecting to MinerU server (auto-start enabled)",
+    )
     client = _connect_doclib(auto_start_server)
     if client is None:
         raise RuntimeError("MinerU local server is not running.")
 
     try:
-        req = ParseRequest(
-            path=str(source_path),
-            tier=effective_tier,  # type: ignore[arg-type]
-            page_range="all" if ext == "pdf" else None,
-        )
-        parse_resp = client.ensure_parse(req)
-        wait_ids = list(parse_resp.wait_parse_ids or [])
-        deadline = time.monotonic() + 900.0
-        while wait_ids:
-            if time.monotonic() > deadline:
-                raise RuntimeError("Timed out waiting for MinerU server parse task.")
-            listed = client.list_parses(ids=wait_ids, limit=max(len(wait_ids), 50))
-            pending = []
-            for info in listed.parses:
-                if info.status == "failed":
-                    code = info.error_code or "parse_failed"
-                    msg = info.error_msg or f"MinerU parse failed ({code})"
-                    if code in {"file_encrypted", "file_corrupted", "file_type_unsupported"}:
-                        mapped = "encrypted" if code == "file_encrypted" else "corrupt" if code == "file_corrupted" else "unsupported"
-                        raise BridgeFailure(mapped, msg)
-                    raise RuntimeError(f"{code}: {msg}")
-                if info.status != "done":
-                    pending.append(info.id)
-            if not pending:
-                break
-            wait_ids = pending
-            time.sleep(0.4)
+        sha256_id: str | None = None
+        if ext == "pdf" and preflight_page_count is not None and preflight_page_count > _DOCLIB_BATCH_SIZE:
+            _emit_progress(
+                "parsing",
+                f"Parsing 0/{preflight_page_count} pages (0%)",
+                percent=0,
+                completed=0,
+                total=preflight_page_count,
+                unit="pages",
+            )
+            for batch_start in range(1, preflight_page_count + 1, _DOCLIB_BATCH_SIZE):
+                batch_end = min(batch_start + _DOCLIB_BATCH_SIZE - 1, preflight_page_count)
+                req = ParseRequest(
+                    path=str(source_path),
+                    tier=effective_tier,  # type: ignore[arg-type]
+                    page_range=f"{batch_start}-{batch_end}",
+                )
+                parse_resp = client.ensure_parse(req)
+                sha256_id = parse_resp.sha256
+                _poll_doclib_parse(client, list(parse_resp.wait_parse_ids or []))
+                pct = round(batch_end * 100 / preflight_page_count)
+                _emit_progress(
+                    "parsing",
+                    f"Parsing {batch_end}/{preflight_page_count} pages ({pct}%)",
+                    percent=pct,
+                    completed=batch_end,
+                    total=preflight_page_count,
+                    unit="pages",
+                )
+        else:
+            if preflight_page_count is not None:
+                _emit_progress(
+                    "parsing",
+                    f"Parsing {preflight_page_count} pages",
+                    percent=0,
+                    completed=0,
+                    total=preflight_page_count,
+                    unit="pages",
+                )
+            else:
+                _emit_progress("parsing", "Parsing document")
+            req = ParseRequest(
+                path=str(source_path),
+                tier=effective_tier,  # type: ignore[arg-type]
+                page_range="all" if ext == "pdf" else None,
+            )
+            parse_resp = client.ensure_parse(req)
+            sha256_id = parse_resp.sha256
+            _poll_doclib_parse(client, list(parse_resp.wait_parse_ids or []))
+            if preflight_page_count is not None:
+                _emit_progress(
+                    "parsing",
+                    f"Parsing {preflight_page_count}/{preflight_page_count} pages (100%)",
+                    percent=100,
+                    completed=preflight_page_count,
+                    total=preflight_page_count,
+                    unit="pages",
+                )
 
-        doc_info = client.get_doc(parse_resp.sha256)
+        assert sha256_id is not None
+        doc_info = client.get_doc(sha256_id)
         page_count = doc_info.page_count
         if max_pages is not None and page_count is not None and page_count > max_pages:
             raise BridgeFailure(
@@ -232,8 +328,25 @@ def _run_via_doclib(
             if key in visited:
                 break
             visited.add(key)
+            if page_count:
+                range_end = page_count
+                if next_page_range and "-" in next_page_range:
+                    try:
+                        range_end = min(page_count, int(next_page_range.split("-", 1)[1]))
+                    except ValueError:
+                        range_end = page_count
+                _emit_progress(
+                    "fetching",
+                    f"Fetching Markdown ({range_end}/{page_count} pages)",
+                    percent=round(range_end * 100 / page_count),
+                    completed=range_end,
+                    total=page_count,
+                    unit="pages",
+                )
+            else:
+                _emit_progress("fetching", "Fetching parsed Markdown")
             content_resp = client.get_doc_content(
-                parse_resp.sha256,
+                sha256_id,
                 tier=effective_tier,  # type: ignore[arg-type]
                 page_range=next_page_range,
                 after=next_after,
@@ -258,6 +371,18 @@ def _run_via_doclib(
         written_images: set[str] = set()
         locator_to_rel: dict[str, str] = {}
 
+        unique_locators: list[str] = []
+        seen_locators: set[str] = set()
+        joined_by_page: dict[int, str] = {}
+        for page_no in sorted(split_pages):
+            joined = "\n\n".join(part for part in split_pages[page_no] if part).strip()
+            joined_by_page[page_no] = joined
+            for m in _DOC_IMAGE_LOCATOR_RE.finditer(joined):
+                loc = m.group(0)
+                if loc not in seen_locators:
+                    seen_locators.add(loc)
+                    unique_locators.append(loc)
+
         def _materialize_locator(locator: str) -> str:
             if locator in locator_to_rel:
                 return locator_to_rel[locator]
@@ -279,10 +404,22 @@ def _run_via_doclib(
             locator_to_rel[locator] = rel_name
             return rel_name
 
+        total_images = len(unique_locators)
+        for idx, loc in enumerate(unique_locators, start=1):
+            _materialize_locator(loc)
+            _emit_progress(
+                "images",
+                f"Extracting images {idx}/{total_images}",
+                percent=round(idx * 100 / total_images),
+                completed=idx,
+                total=total_images,
+                unit="images",
+            )
+
         page_entries: list[dict[str, Any]] = []
         for page_no in sorted(split_pages):
-            joined = "\n\n".join(part for part in split_pages[page_no] if part).strip()
-            rewritten = _DOC_IMAGE_LOCATOR_RE.sub(lambda m: _materialize_locator(m.group(0)), joined)
+            joined = joined_by_page[page_no]
+            rewritten = _DOC_IMAGE_LOCATOR_RE.sub(lambda m: locator_to_rel[m.group(0)], joined)
             page_images = _extract_image_refs(rewritten)
             page_entries.append(
                 {
@@ -307,6 +444,134 @@ def _run_via_doclib(
         client.close()
 
 
+_WINDOW_PROGRESS_RE = re.compile(r"\b(?:window|chunk)\s+(\d+)\s*(?:/|of)\s*(\d+)\b", re.IGNORECASE)
+_PAGE_RANGE_PROGRESS_RE = re.compile(r"\bpages?\s+\d+\s*[-–]\s*(\d+)\s*(?:/|of)\s*(\d+)\b", re.IGNORECASE)
+_STAGE_KEYWORDS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\brender(?:ing)?\b", re.IGNORECASE), "Rendering"),
+    (re.compile(r"\blayout\b", re.IGNORECASE), "Layout analysis"),
+    (re.compile(r"\bocr\b", re.IGNORECASE), "OCR"),
+    (re.compile(r"\b(?:formula|mfr|mfd)\b", re.IGNORECASE), "Formula recognition"),
+    (re.compile(r"\btable\b", re.IGNORECASE), "Table recognition"),
+    (re.compile(r"\bvlm\b", re.IGNORECASE), "VLM"),
+]
+
+
+class _StderrTee(io.TextIOBase):
+    def __init__(self, target: Any, on_line: Any) -> None:
+        self._target = target
+        self._on_line = on_line
+        self._buf = ""
+
+    def write(self, s: str) -> int:
+        written = self._target.write(s)
+        self._buf += s
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            self._on_line(line)
+        return written if isinstance(written, int) else len(s)
+
+    def flush(self) -> None:
+        self._target.flush()
+
+    def isatty(self) -> bool:
+        return bool(getattr(self._target, "isatty", lambda: False)())
+
+    @property
+    def encoding(self) -> str:
+        return getattr(self._target, "encoding", "utf-8")
+
+
+@contextlib.contextmanager
+def _capture_local_parser_logs(preflight_page_count: int | None) -> Any:
+    state: dict[str, Any] = {"percent": None, "last_key": None}
+
+    def _handle_line(raw_line: str) -> None:
+        line = raw_line.strip()
+        if not line:
+            return
+        detail: str | None = None
+        for pattern, label in _STAGE_KEYWORDS:
+            if pattern.search(line):
+                detail = label
+                break
+
+        win_match = _WINDOW_PROGRESS_RE.search(line)
+        page_match = _PAGE_RANGE_PROGRESS_RE.search(line)
+        pct: int | None = state["percent"]
+        completed: int | None = None
+        total: int | None = None
+        unit: str | None = None
+
+        if page_match:
+            completed = int(page_match.group(1))
+            total = int(page_match.group(2))
+            unit = "pages"
+            if total > 0:
+                pct = max(0, min(100, round(completed * 100 / total)))
+        elif win_match:
+            win_cur = int(win_match.group(1))
+            win_tot = int(win_match.group(2))
+            if win_tot > 0:
+                pct = max(0, min(100, round(win_cur * 100 / win_tot)))
+                if preflight_page_count:
+                    total = preflight_page_count
+                    completed = min(preflight_page_count, round(preflight_page_count * win_cur / win_tot))
+                    unit = "pages"
+
+        if detail is None and win_match is None and page_match is None:
+            return
+
+        state["percent"] = pct
+        dedup_key = (detail, pct, completed, total)
+        if dedup_key == state["last_key"]:
+            return
+        state["last_key"] = dedup_key
+
+        if completed is not None and total is not None and pct is not None:
+            msg = f"Parsing {completed}/{total} pages ({pct}%)"
+        elif pct is not None:
+            msg = f"Parsing locally ({pct}%)"
+        elif preflight_page_count is not None:
+            msg = f"Parsing {preflight_page_count} pages locally"
+        else:
+            msg = "Parsing locally"
+
+        _emit_progress(
+            "parsing",
+            msg,
+            percent=pct,
+            completed=completed,
+            total=total,
+            unit=unit,
+            detail=detail,
+        )
+
+    class _BridgeLogHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            try:
+                _handle_line(self.format(record))
+            except Exception:
+                pass
+
+    orig_stderr = sys.stderr
+    orig_stdout = sys.stdout
+    tee = _StderrTee(orig_stderr, _handle_line)
+    handler = _BridgeLogHandler()
+    root_logger = logging.getLogger()
+    root_logger.addHandler(handler)
+    sys.stderr = tee  # type: ignore[assignment]
+    if orig_stdout is orig_stderr:
+        sys.stdout = tee  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        if tee._buf.strip():
+            _handle_line(tee._buf)
+        root_logger.removeHandler(handler)
+        sys.stderr = orig_stderr
+        sys.stdout = orig_stdout
+
+
 def _run_via_local_parser(
     source_path: Path,
     staging_dir: Path,
@@ -314,6 +579,7 @@ def _run_via_local_parser(
     effective_tier: str,
     ext: str,
     page_range: str | None,
+    preflight_page_count: int | None = None,
 ) -> tuple[list[dict[str, Any]], set[str]]:
     from docvortex.assets import parse_image_data_uri_strict
     from docvortex.document.pdf import PDFDocument
@@ -325,9 +591,17 @@ def _run_via_local_parser(
     from mineru.filetypes import HTML_EXTENSIONS, IMAGE_EXTENSIONS
     from mineru.parser.mineru_parser import MinerUParser
 
+    _emit_progress(
+        "parsing",
+        f"Parsing {preflight_page_count} pages locally" if preflight_page_count is not None else "Parsing locally",
+        total=preflight_page_count,
+        unit="pages" if preflight_page_count is not None else None,
+    )
+
     try:
         parser = MinerUParser(tier=effective_tier)  # type: ignore[arg-type]
-        result = parser.parse(source_path, page_range=page_range or "")
+        with _capture_local_parser_logs(preflight_page_count):
+            result = parser.parse(source_path, page_range=page_range or "")
     except InvalidRequestError as exc:
         if exc.code == "file_encrypted":
             raise BridgeFailure("encrypted", exc.message) from exc
@@ -384,12 +658,22 @@ def _run_via_local_parser(
 
     written_images: set[str] = set()
     staging_root = staging_dir.resolve()
-    for rel_path, payload in sorted(assets.items()):
+    sorted_assets = sorted(assets.items())
+    total_assets = len(sorted_assets)
+    for idx, (rel_path, payload) in enumerate(sorted_assets, start=1):
         target = (staging_root / rel_path).resolve()
         target.relative_to(staging_root)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(payload)
         written_images.add(rel_path)
+        _emit_progress(
+            "images",
+            f"Extracting images {idx}/{total_assets}",
+            percent=round(idx * 100 / total_assets),
+            completed=idx,
+            total=total_assets,
+            unit="images",
+        )
 
     delimiters = LatexDelimitersConfig()
     page_entries: list[dict[str, Any]] = []
@@ -481,8 +765,15 @@ def main() -> int:
             raise BridgeFailure("unsupported", f"Unsupported MinerU extension: .{ext or '(none)'}")
 
         effective_tier = batch_effective_parse_tier(requested_tier, source_path)  # type: ignore[arg-type]
+        preflight_page_count: int | None = None
         if ext == "pdf":
-            _preflight_pdf(source_path, max_pages_int)
+            preflight_page_count = _preflight_pdf(source_path, max_pages_int)
+            _emit_progress(
+                "preflight",
+                f"Preflight: {preflight_page_count} pages",
+                total=preflight_page_count,
+                unit="pages",
+            )
 
         staging_dir.mkdir(parents=True, exist_ok=True)
         notices: list[str] = []
@@ -499,6 +790,7 @@ def main() -> int:
                     ext=ext,
                     auto_start_server=auto_start_server,
                     max_pages=max_pages_int,
+                    preflight_page_count=preflight_page_count,
                 )
                 backend = "doclib"
             except BridgeFailure:
@@ -516,6 +808,7 @@ def main() -> int:
                 effective_tier=effective_tier,
                 ext=ext,
                 page_range=page_range,
+                preflight_page_count=preflight_page_count,
             )
             backend = "local"
 
@@ -526,6 +819,7 @@ def main() -> int:
                 page_count=len(page_entries),
             )
 
+        _emit_progress("finalizing", "Writing and verifying outputs")
         page_count, image_files = _verify_and_write_outputs(staging_dir, page_entries, written_images)
         _REAL_STDOUT.write(
             json.dumps(

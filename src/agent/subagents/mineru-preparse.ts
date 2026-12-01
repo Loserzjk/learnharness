@@ -8,6 +8,7 @@ import { isDirectoryReference } from "../../core/file-paths.ts";
 import {
 	DEFAULT_MINERU_SETTINGS,
 	effectiveMineruTierForPath,
+	formatMineruProgressActivity,
 	isMineruSupportedPath,
 	isMineruTier,
 	MINERU_PREPARSE_CONCURRENCY_MAX,
@@ -18,6 +19,7 @@ import {
 	type MineruPreparseJobSnapshot,
 	type MineruPreparseSnapshot,
 	type MineruPreparseStatus,
+	type MineruProgress,
 	type MineruTier,
 } from "../../core/mineru.ts";
 import { isWithin, resolvePolicy, type ResolvedFileAccessPolicy } from "../tools/file-access.ts";
@@ -107,6 +109,9 @@ interface InternalPreparseJob {
 	activity?: string;
 	archiveTitle?: string;
 	submittedName?: string;
+	progress?: MineruProgress;
+	progressTimer?: ReturnType<typeof setTimeout>;
+	lastProgressNotifyAt?: number;
 	controller: AbortController;
 }
 
@@ -148,7 +153,28 @@ function toSnapshot(job: InternalPreparseJob): MineruPreparseJobSnapshot {
 		...(job.error !== undefined ? { error: job.error } : {}),
 		...(job.activity !== undefined ? { activity: job.activity } : {}),
 		...(job.archiveTitle !== undefined ? { archiveTitle: job.archiveTitle } : {}),
+		...(job.progress !== undefined ? { progress: job.progress } : {}),
 	};
+}
+
+function isSameProgress(a: MineruProgress | undefined, b: MineruProgress): boolean {
+	if (!a) return false;
+	return (
+		a.stage === b.stage &&
+		a.label === b.label &&
+		a.percent === b.percent &&
+		a.completed === b.completed &&
+		a.total === b.total &&
+		a.unit === b.unit &&
+		a.detail === b.detail
+	);
+}
+
+function clearProgressTimer(job: InternalPreparseJob): void {
+	if (job.progressTimer) {
+		clearTimeout(job.progressTimer);
+		job.progressTimer = undefined;
+	}
 }
 
 function isFinishedStatus(status: MineruPreparseStatus): boolean {
@@ -240,24 +266,49 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				...(job.submittedName ? { submittedName: job.submittedName } : {}),
 				executor: deps.executor,
 				allowAmbientInTest: deps.allowAmbientInTest,
-				onActivity: (line) => {
-					if (job.status === "running") {
-						job.activity = line;
+				onProgress: (progress) => {
+					if (job.status !== "running" || job.controller.signal.aborted) return;
+					if (isSameProgress(job.progress, progress)) return;
+					const prevStage = job.progress?.stage;
+					job.progress = progress;
+					job.activity = formatMineruProgressActivity(job.tier, progress);
+					const now = Date.now();
+					if (
+						prevStage !== progress.stage ||
+						progress.percent === 100 ||
+						!job.lastProgressNotifyAt ||
+						now - job.lastProgressNotifyAt >= 100
+					) {
+						clearProgressTimer(job);
+						job.lastProgressNotifyAt = now;
 						notifyChange();
+					} else if (!job.progressTimer) {
+						const wait = Math.max(10, 100 - (now - job.lastProgressNotifyAt));
+						job.progressTimer = setTimeout(() => {
+							job.progressTimer = undefined;
+							if (job.status === "running" && !job.controller.signal.aborted) {
+								job.lastProgressNotifyAt = Date.now();
+								notifyChange();
+							}
+						}, wait);
+						job.progressTimer.unref?.();
 					}
 				},
 			});
 
+			clearProgressTimer(job);
 			if (job.status === "aborted" || job.controller.signal.aborted) {
 				job.status = "aborted";
 				job.finishedAt ??= new Date().toISOString();
 				job.error ??= "Pre-parse aborted.";
 				job.activity = undefined;
+				job.progress = undefined;
 				return;
 			}
 
 			job.finishedAt = new Date().toISOString();
 			job.activity = undefined;
+			job.progress = undefined;
 			if (result.ok) {
 				job.status = "completed";
 				job.hit = result.hit;
@@ -275,6 +326,7 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				if (result.pageCount !== undefined) job.pageCount = result.pageCount;
 			}
 		} catch (err) {
+			clearProgressTimer(job);
 			if (job.status === "aborted" || (err instanceof Error && err.name === "AbortError")) {
 				job.status = "aborted";
 				job.finishedAt ??= new Date().toISOString();
@@ -285,7 +337,9 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				job.error = err instanceof Error ? err.message : String(err);
 			}
 			job.activity = undefined;
+			job.progress = undefined;
 		} finally {
+			clearProgressTimer(job);
 			runningIds.delete(job.id);
 			if (job.tempDir) {
 				await fs.rm(job.tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -305,7 +359,9 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 			if (!job || job.status !== "queued" || job.controller.signal.aborted) continue;
 			job.status = "running";
 			job.startedAt = new Date().toISOString();
-			job.activity = `mineru (${job.tier}): preprocessing`;
+			job.progress = { stage: "preflight", label: "Preparing document" };
+			job.activity = formatMineruProgressActivity(job.tier, job.progress);
+			job.lastProgressNotifyAt = Date.now();
 			runningIds.add(job.id);
 			started = true;
 			void runJob(job);
@@ -482,6 +538,7 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				status: "queued",
 				createdAt: now,
 				activity: `queued (${effectiveTier})`,
+				progress: { stage: "queued", label: "Queued" },
 				controller: new AbortController(),
 			};
 			jobs.push(job);
@@ -561,6 +618,7 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				status: "queued",
 				createdAt: now,
 				activity: `queued (${effectiveTier})`,
+				progress: { stage: "queued", label: "Queued" },
 				controller: new AbortController(),
 			};
 			jobs.push(job);
@@ -619,10 +677,12 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 		}
 		const queueIndex = queue.indexOf(jobId);
 		if (queueIndex !== -1) queue.splice(queueIndex, 1);
+		clearProgressTimer(job);
 		job.status = "aborted";
 		job.finishedAt = new Date().toISOString();
 		job.error = "Pre-parse aborted.";
 		job.activity = undefined;
+		job.progress = undefined;
 		job.controller.abort();
 		if (job.tempDir && !runningIds.has(job.id)) {
 			void fs.rm(job.tempDir, { recursive: true, force: true }).catch(() => undefined);

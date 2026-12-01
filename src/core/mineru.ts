@@ -13,6 +13,30 @@ export const MINERU_PREPARSE_CONCURRENCY_MAX = 4;
 export type MineruPreparseStatus = "queued" | "running" | "completed" | "failed" | "aborted";
 export type MineruFileChipStatus = "idle" | "queued" | "running" | "cached" | "failed";
 
+export type MineruProgressStage =
+	| "queued"
+	| "preflight"
+	| "connecting"
+	| "parsing"
+	| "fetching"
+	| "images"
+	| "finalizing";
+
+export interface MineruProgress {
+	stage: MineruProgressStage;
+	label: string;
+	percent?: number;
+	completed?: number;
+	total?: number;
+	unit?: "pages" | "images";
+	detail?: string;
+}
+
+export function formatMineruProgressActivity(tier: MineruTier, progress: MineruProgress): string {
+	const detailSuffix = progress.detail && !progress.label.includes(progress.detail) ? ` · ${progress.detail}` : "";
+	return `mineru (${tier}): ${progress.label}${detailSuffix}`;
+}
+
 export interface MineruPreparseJobSnapshot {
 	id: string;
 	sourcePath: string;
@@ -31,6 +55,7 @@ export interface MineruPreparseJobSnapshot {
 	error?: string;
 	activity?: string;
 	archiveTitle?: string;
+	progress?: MineruProgress;
 }
 
 export interface MineruCacheEntrySummary {
