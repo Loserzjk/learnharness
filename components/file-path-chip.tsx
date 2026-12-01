@@ -14,7 +14,14 @@ import {
 	Folder,
 	Loader2Icon,
 } from "lucide-react";
-import { filePathLabel, isDirectoryReference, parseComposerTokens, type MineruFileChipStatus } from "@/src/core";
+import {
+	filePathLabel,
+	formatMineruProgressLabel,
+	isDirectoryReference,
+	parseComposerTokens,
+	type MineruFileChipStatus,
+	type MineruProgress,
+} from "@/src/core";
 import { CitationChip } from "./citation-chip";
 
 function fileIcon(label: string) {
@@ -37,22 +44,37 @@ export interface FilePathChipProps {
 	/** Optional live MinerU pre-parse state (composer chips only). */
 	preparseStatus?: MineruFileChipStatus;
 	preparseError?: string;
+	preparseProgress?: MineruProgress;
+}
+
+function formatChipProgressSuffix(progress: MineruProgress): string {
+	if (progress.completed !== undefined && progress.total !== undefined && progress.unit) {
+		const pct = progress.percent !== undefined ? ` (${progress.percent}%)` : "";
+		const detail = progress.detail ? ` · ${progress.detail}` : "";
+		return `${progress.completed}/${progress.total} ${progress.unit}${pct}${detail}`;
+	}
+	return formatMineruProgressLabel(progress);
 }
 
 function preparseStatusMeta(
 	status: MineruFileChipStatus | undefined,
 	error?: string,
+	progress?: MineruProgress,
 ): { titleSuffix: string; icon: React.ReactNode } | null {
 	if (!status || status === "idle") return null;
 	if (status === "queued") {
 		return {
-			titleSuffix: "MinerU pre-parse queued",
+			titleSuffix: progress
+				? `MinerU pre-parse queued: ${formatChipProgressSuffix(progress)}`
+				: "MinerU pre-parse queued",
 			icon: <ClockIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />,
 		};
 	}
 	if (status === "running") {
 		return {
-			titleSuffix: "MinerU pre-parsing…",
+			titleSuffix: progress
+				? `MinerU pre-parsing: ${formatChipProgressSuffix(progress)}`
+				: "MinerU pre-parsing…",
 			icon: <Loader2Icon aria-hidden="true" className="size-3 shrink-0 animate-spin text-muted-foreground" />,
 		};
 	}
@@ -69,11 +91,19 @@ function preparseStatusMeta(
 }
 
 /** Pure presentation: no links, open actions, HTML injection or path probing. */
-export function FilePathChip({ path, contentEditable, className, preparseStatus, preparseError }: FilePathChipProps) {
+export function FilePathChip({
+	path,
+	contentEditable,
+	className,
+	preparseStatus,
+	preparseError,
+	preparseProgress,
+}: FilePathChipProps) {
 	const label = filePathLabel(path);
 	const Icon = isDirectoryReference(path) ? Folder : fileIcon(label);
-	const statusMeta = preparseStatusMeta(preparseStatus, preparseError);
+	const statusMeta = preparseStatusMeta(preparseStatus, preparseError, preparseProgress);
 	const title = statusMeta ? `${path} — ${statusMeta.titleSuffix}` : path;
+	const showProgressAttrs = Boolean(statusMeta && (preparseStatus === "running" || preparseStatus === "queued") && preparseProgress);
 	return (
 		<span
 			role="img"
@@ -81,6 +111,12 @@ export function FilePathChip({ path, contentEditable, className, preparseStatus,
 			title={title}
 			contentEditable={contentEditable}
 			data-preparse-status={statusMeta ? preparseStatus : undefined}
+			data-preparse-stage={showProgressAttrs ? preparseProgress?.stage : undefined}
+			data-preparse-percent={
+				showProgressAttrs && preparseProgress?.percent !== undefined
+					? String(preparseProgress.percent)
+					: undefined
+			}
 			className={`inline-flex max-w-full items-center gap-1 rounded border bg-muted/50 px-1.5 py-0.5 align-middle text-sm${className ? ` ${className}` : ""}`}
 		>
 			<Icon aria-hidden="true" className="size-3.5 shrink-0" />
