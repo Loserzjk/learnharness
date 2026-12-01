@@ -29,6 +29,7 @@
  */
 
 import type { QuestionAnswerData } from "./question-core.ts";
+import type { PaperSessionState } from "./contracts/chat.ts";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { validatePluginSubmissionImageArray, validatePluginSubmissionImages, type PluginSubmissionImages, type PluginSubmissionOccurrence } from "./plugin-submissions.ts";
 import type { LhMessage } from "./native-messages.ts";
@@ -40,6 +41,7 @@ import {
 	danglingQuestionOf,
 	newAnswerResult,
 	newNextMessage,
+	newPaperJumpMessage,
 	newProblemDismissedMarker,
 	newThinkingMessage,
 	newUserMessage,
@@ -76,7 +78,12 @@ export type ChatInput =
 	 *  explicit go-ahead during the between-problems pause — the Next
 	 *  chip or Enter on an empty composer. Practice sessions only, and
 	 *  only with nothing active (mid-problem input rides the dock). */
-	| { type: "next" };
+	| { type: "next" }
+	/** Paper deep-reading section jump/re-read (Ticket 04): clicking a
+	 *  section in the hierarchical reading outline when idle and no check
+	 *  is pending switches the active reading section while preserving
+	 *  remaining upcoming sections. */
+	| { type: "paper-jump"; sectionId: string };
 
 /** A wake-pipeline steer delivery — same turn composition, server-origin.
  *  Wave C (2026-09-26): the idle wake carries EVERY queued marker as its
@@ -282,6 +289,12 @@ export function parseChatInput(input: unknown): ChatInput {
 		}
 		case "next":
 			return { type: "next" };
+		case "paper-jump": {
+			if (typeof i.sectionId !== "string" || !i.sectionId.trim()) {
+				throw new ChatInputError("paper-jump input requires sectionId");
+			}
+			return { type: "paper-jump", sectionId: i.sectionId.trim() };
+		}
 		default:
 			throw new ChatInputError(`unknown input type: ${String(i.type)}`);
 	}
@@ -297,7 +310,7 @@ export function parseChatInput(input: unknown): ChatInput {
  * double-answering.
  */
 export function inputAppends(
-	record: { messages: LhMessage[]; kind?: string },
+	record: { messages: LhMessage[]; kind?: string; paper?: PaperSessionState },
 	input: ChatInput,
 ): LhMessage[] {
 	assertPluginQuestionInputAllowed(record.messages, input);
@@ -344,6 +357,19 @@ export function inputAppends(
 				throw new ChatInputError("next input requires no active problem");
 			}
 			return [...dismissalConclusion(record), newNextMessage()];
+		}
+		case "paper-jump": {
+			if (record.kind !== "paper") {
+				throw new ChatInputError("paper-jump input is a paper-session affordance");
+			}
+			if (danglingQuestionOf(record.messages)) {
+				throw new ChatInputError("Answer or dismiss the pending question before jumping sections");
+			}
+			const section = record.paper?.outline?.sections.find((s) => s.id === input.sectionId);
+			if (!section) {
+				throw new ChatInputError(`Unknown paper outline section: ${input.sectionId}`);
+			}
+			return [...dismissalConclusion(record), newPaperJumpMessage(section)];
 		}
 	}
 }

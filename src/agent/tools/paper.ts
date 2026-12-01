@@ -2,7 +2,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Type } from "typebox";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import type { PaperArtifacts } from "../../core/contracts.ts";
+import type { PaperArtifacts, PaperOutlineSection } from "../../core/contracts.ts";
+import { createPaperOutline, PaperOutlineError } from "../../core/paper-outline.ts";
 import type { EnabledTools } from "../../core/pending.ts";
 import type { ChatStore, JobStore } from "../../core/ports.ts";
 import type { MineruPageEntry } from "../subagents/mineru.ts";
@@ -20,7 +21,7 @@ import { createShowImageTool } from "./show-image.ts";
 
 export interface PaperToolContext {
 	chatId: string;
-	chatStore: Pick<ChatStore, "getChat" | "saveImageSnapshot">;
+	chatStore: Pick<ChatStore, "getChat" | "saveImageSnapshot" | "savePaperState">;
 	jobStore: JobStore;
 	spawn: JobToolContext["spawn"];
 	searchAvailable?: JobToolContext["searchAvailable"];
@@ -223,6 +224,25 @@ const paperSearchInput = Type.Object({
 	maxResults: Type.Optional(Type.Integer({ minimum: 1, maximum: 30, description: "Maximum matching paragraphs to return (default 10)." })),
 });
 
+const paperOutlineSectionInput = Type.Object({
+	id: Type.String({ minLength: 1, description: "Stable section slug (e.g. 'abstract', '1-intro', '2-1-attention')." }),
+	title: Type.String({ minLength: 1, description: "Section title." }),
+	depth: Type.Integer({ minimum: 1, maximum: 6, description: "1-based heading depth (1 = top-level section, 2 = subsection, etc.)." }),
+	parentId: Type.Optional(Type.String({ description: "Optional parent section id in this outline." })),
+	pageStart: Type.Optional(Type.Integer({ minimum: 1, description: "Optional 1-based start page." })),
+	pageEnd: Type.Optional(Type.Integer({ minimum: 1, description: "Optional 1-based end page (inclusive)." })),
+	source: Type.Optional(Type.Union([Type.Literal("body"), Type.Literal("appendix")], { description: "Whether this section is from the main body or pulled in from appendix." })),
+});
+
+const paperSetOutlineInput = Type.Object({
+	sections: Type.Array(paperOutlineSectionInput, { minItems: 1, description: "Ordered hierarchical list of sections for the reading roadmap." }),
+});
+
+const paperAdvanceSectionInput = Type.Object({
+	sectionId: Type.String({ minLength: 1, description: "Target section id from the persisted PaperOutline." }),
+	action: Type.Optional(Type.Union([Type.Literal("enter"), Type.Literal("complete")], { description: "'enter' (default) sets this section as current; 'complete' marks it visited." })),
+});
+
 export function createPaperTools(
 	ctx: PaperToolContext,
 	enabled?: EnabledTools,
@@ -362,6 +382,72 @@ export function createPaperTools(
 		}),
 	};
 
+	const paper_set_outline: AgentTool<typeof paperSetOutlineInput> = {
+		name: "paper_set_outline",
+		label: "paper_set_outline",
+		description:
+			"Create or revise the session's hierarchical reading roadmap (PaperOutline). " +
+			"Use on the opening turn (even when headings are unnumbered or irregular) and re-call mid-session whenever revising sections or pulling in an appendix section.",
+		parameters: paperSetOutlineInput,
+		executionMode: "sequential",
+		execute: serverExecute("paper_set_outline", paperSetOutlineInput, async ({ sections }) => {
+			const record = ctx.chatStore.getChat(ctx.chatId);
+			if (!record || record.kind !== "paper" || !record.paper) {
+				return { text: "This session has no bound main paper.", isError: true, details: null };
+			}
+			try {
+				const outline = createPaperOutline(sections as PaperOutlineSection[], record.paper.outline?.version ?? 0);
+				ctx.chatStore.savePaperState(ctx.chatId, { ...record.paper, outline });
+				return {
+					text: JSON.stringify({
+						ok: true,
+						version: outline.version,
+						sectionIds: outline.sections.map((s) => s.id),
+					}),
+					details: { ok: true, outline },
+				};
+			} catch (err) {
+				if (err instanceof PaperOutlineError) {
+					return { text: err.message, isError: true, details: null };
+				}
+				throw err;
+			}
+		}),
+	};
+
+	const paper_advance_section: AgentTool<typeof paperAdvanceSectionInput> = {
+		name: "paper_advance_section",
+		label: "paper_advance_section",
+		description:
+			"Explicitly record reading progress by entering or completing a section in the persisted PaperOutline. " +
+			"Call when starting a section (action='enter'), jumping/re-reading a section, or finishing a section (action='complete').",
+		parameters: paperAdvanceSectionInput,
+		executionMode: "sequential",
+		execute: serverExecute("paper_advance_section", paperAdvanceSectionInput, async ({ sectionId, action }) => {
+			const record = ctx.chatStore.getChat(ctx.chatId);
+			if (!record || record.kind !== "paper" || !record.paper) {
+				return { text: "This session has no bound main paper.", isError: true, details: null };
+			}
+			const outline = record.paper.outline;
+			if (!outline || outline.sections.length === 0) {
+				return { text: "No PaperOutline has been set yet. Call paper_set_outline first.", isError: true, details: null };
+			}
+			const section = outline.sections.find((s) => s.id === sectionId);
+			if (!section) {
+				return {
+					text: `Unknown sectionId "${sectionId}". Valid sectionIds: ${outline.sections.map((s) => s.id).join(", ")}`,
+					isError: true,
+					details: null,
+				};
+			}
+			const normalizedAction = action ?? "enter";
+			return {
+				text: JSON.stringify({ ok: true, sectionId: section.id, action: normalizedAction, title: section.title }),
+				details: { ok: true, sectionId: section.id, action: normalizedAction, title: section.title },
+			};
+		}),
+	};
+
 	const { pdf: _omitPdf, ...paperJobTools } = jobTools({
 		chatId: ctx.chatId,
 		jobStore: ctx.jobStore,
@@ -375,6 +461,8 @@ export function createPaperTools(
 				paper_outline,
 				paper_read,
 				paper_search,
+				paper_set_outline,
+				paper_advance_section,
 				ask_user_question: askUserQuestionTool,
 				read: readTool,
 				ls: lsTool,
