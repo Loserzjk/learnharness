@@ -30,6 +30,7 @@ export interface MineruPreparseJobSnapshot {
 	backend?: "doclib" | "local";
 	error?: string;
 	activity?: string;
+	archiveTitle?: string;
 }
 
 export interface MineruCacheEntrySummary {
@@ -42,6 +43,10 @@ export interface MineruCacheEntrySummary {
 	imageCount: number;
 	createdAt: string;
 	updatedAt: string;
+	title?: string;
+	dirName?: string;
+	markdownFile?: string;
+	submittedName?: string;
 }
 
 export interface MineruPreparseAvailability {

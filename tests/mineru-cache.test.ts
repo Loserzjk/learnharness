@@ -271,4 +271,213 @@ describe("MinerU cache lifecycle, deduplication, and restricted source access", 
 		assert.equal((await inspectMineruPathCache(path.join(home, "allowed", "notes.md"), {})).status, "unsupported");
 		assert.equal((await inspectMineruPathCache(path.join(home, "allowed", "missing.pdf"), {})).status, "unavailable");
 	});
+
+	it("names new PDF archives after extracted paper title with noise filtering, sanitization, truncation, and non-PDF fallback", async () => {
+		const arxivPdf = path.join(home, "allowed", "1706.03762.pdf");
+		const longPdf = path.join(home, "allowed", "long-paper.pdf");
+		const reservedPdf = path.join(home, "allowed", "CON.pdf");
+		const pptx = path.join(home, "allowed", "lecture-slides.pptx");
+		await fs.writeFile(arxivPdf, "%PDF-1.4 arxiv-paper");
+		await fs.writeFile(longPdf, "%PDF-1.4 long-title-paper");
+		await fs.writeFile(reservedPdf, "%PDF-1.4 reserved-name-paper");
+		await fs.writeFile(pptx, "PK\x03\x04pptx-slides");
+
+		const pagesByPath: Record<string, string> = {
+			[arxivPdf]: [
+				"# ARTICLE",
+				"Preprint. Under review.",
+				"arXiv:1706.03762v5 [cs.CL] 2 Aug 2017",
+				"# **Attention** Is All You Need: $O(n^2)$ Survey?...",
+			].join("\n\n"),
+			[longPdf]: `# ${"A".repeat(130)}`,
+			[reservedPdf]: "1\n\ndoi:10.1000/xyz\n\nNo heading here.",
+			[pptx]: "# Slide 1 Heading Should Be Ignored\n\nBullet points.",
+		};
+
+		const exec: MineruBridgeExecutor = async (req) => {
+			const pageMd = pagesByPath[req.sourcePath] ?? "# Fallback";
+			await fs.writeFile(path.join(req.stagingDir, "markdown.md"), `--- Page 1 ---\n\n${pageMd}\n`, "utf8");
+			await fs.writeFile(
+				path.join(req.stagingDir, "pages.json"),
+				JSON.stringify({
+					pageCount: 1,
+					pages: [{ page: 1, markdown: pageMd, textLength: pageMd.length, imageCount: 0, mathDensity: 0, images: [] }],
+				}),
+				"utf8",
+			);
+			return { ok: true, backend: "local", tier: req.tier, pageCount: 1, imageFiles: [] };
+		};
+
+		const arxivRes = await prepareMineruDocument(arxivPdf, { enabled: true, tier: "standard" }, { executor: exec });
+		assert.ok(arxivRes.ok);
+		assert.equal(path.basename(arxivRes.cacheDir), "Attention Is All You Need - O(n^2) Survey");
+		assert.equal(path.basename(arxivRes.markdownPath), "Attention Is All You Need - O(n^2) Survey.md");
+		assert.equal(arxivRes.meta.dirName, "Attention Is All You Need - O(n^2) Survey");
+		assert.equal(arxivRes.meta.markdownFile, "Attention Is All You Need - O(n^2) Survey.md");
+		assert.equal(arxivRes.meta.title, "Attention Is All You Need - O(n^2) Survey");
+		assert.equal(arxivRes.meta.submittedName, "1706.03762.pdf");
+
+		const longRes = await prepareMineruDocument(longPdf, { enabled: true, tier: "standard" }, { executor: exec });
+		assert.ok(longRes.ok);
+		assert.ok(path.basename(longRes.cacheDir).length <= 100);
+		assert.equal(path.basename(longRes.markdownPath), `${path.basename(longRes.cacheDir)}.md`);
+
+		const reservedRes = await prepareMineruDocument(reservedPdf, { enabled: true, tier: "standard" }, { executor: exec });
+		assert.ok(reservedRes.ok);
+		const reservedDir = path.basename(reservedRes.cacheDir);
+		assert.notEqual(reservedDir.toUpperCase(), "CON");
+
+		const pptxRes = await prepareMineruDocument(pptx, { enabled: true, tier: "advanced" }, { executor: exec });
+		assert.ok(pptxRes.ok);
+		assert.equal(path.basename(pptxRes.cacheDir), "lecture-slides");
+		assert.equal(path.basename(pptxRes.markdownPath), "lecture-slides.md");
+	});
+
+	it("disambiguates multi-tier and same-title collisions on outer dir only and refreshes in-place on force", async () => {
+		const paper1 = path.join(home, "allowed", "collide-1.pdf");
+		const paper2 = path.join(home, "allowed", "collide-2.pdf");
+		await fs.writeFile(paper1, "%PDF-1.4 collide-one");
+		await fs.writeFile(paper2, "%PDF-1.4 collide-two");
+
+		const exec: MineruBridgeExecutor = async (req) => {
+			const pageMd = "# Shared Paper Title\n\nBody.";
+			await fs.writeFile(path.join(req.stagingDir, "markdown.md"), `--- Page 1 ---\n\n${pageMd}\n`, "utf8");
+			await fs.writeFile(
+				path.join(req.stagingDir, "pages.json"),
+				JSON.stringify({
+					pageCount: 1,
+					pages: [{ page: 1, markdown: pageMd, textLength: pageMd.length, imageCount: 0, mathDensity: 0, images: [] }],
+				}),
+				"utf8",
+			);
+			return { ok: true, backend: "local", tier: req.tier, pageCount: 1, imageFiles: [] };
+		};
+
+		// First parse: clean directory
+		const p1Std = await prepareMineruDocument(paper1, { enabled: true, tier: "standard" }, { executor: exec });
+		assert.ok(p1Std.ok);
+		assert.equal(path.basename(p1Std.cacheDir), "Shared Paper Title");
+		assert.equal(path.basename(p1Std.markdownPath), "Shared Paper Title.md");
+
+		// Same content, different tier -> "Shared Paper Title (advanced)", inner md still "Shared Paper Title.md"
+		const p1Adv = await prepareMineruDocument(paper1, { enabled: true, tier: "advanced" }, { executor: exec });
+		assert.ok(p1Adv.ok);
+		assert.equal(path.basename(p1Adv.cacheDir), "Shared Paper Title (advanced)");
+		assert.equal(path.basename(p1Adv.markdownPath), "Shared Paper Title.md");
+
+		// Different content, same title -> "Shared Paper Title (<6-char sha256>)", inner md still "Shared Paper Title.md"
+		const p2Std = await prepareMineruDocument(paper2, { enabled: true, tier: "standard" }, { executor: exec });
+		assert.ok(p2Std.ok);
+		assert.equal(path.basename(p2Std.cacheDir), `Shared Paper Title (${p2Std.meta.sha256.slice(0, 6)})`);
+		assert.equal(path.basename(p2Std.markdownPath), "Shared Paper Title.md");
+
+		// Force re-parse on p1Adv refreshes in-place without creating another directory
+		const dirsBefore = await fs.readdir(PATHS.mineruCache);
+		const p1AdvForced = await prepareMineruDocument(
+			paper1,
+			{ enabled: true, tier: "advanced" },
+			{ executor: exec, force: true },
+		);
+		assert.ok(p1AdvForced.ok);
+		assert.equal(p1AdvForced.cacheDir, p1Adv.cacheDir);
+		const dirsAfter = await fs.readdir(PATHS.mineruCache);
+		assert.deepEqual(dirsAfter.sort(), dirsBefore.sort());
+	});
+
+	it("self-heals manually renamed archive dirs and upgrades legacy hash dirs on force re-parse", async () => {
+		const renamedPdf = path.join(home, "allowed", "manual-rename.pdf");
+		await fs.writeFile(renamedPdf, "%PDF-1.4 manual-rename");
+		const exec: MineruBridgeExecutor = async (req) => {
+			const pageMd = "# Renamed Archive Paper\n\nContent.";
+			await fs.writeFile(path.join(req.stagingDir, "markdown.md"), `--- Page 1 ---\n\n${pageMd}\n`, "utf8");
+			await fs.writeFile(
+				path.join(req.stagingDir, "pages.json"),
+				JSON.stringify({
+					pageCount: 1,
+					pages: [{ page: 1, markdown: pageMd, textLength: pageMd.length, imageCount: 0, mathDensity: 0, images: [] }],
+				}),
+				"utf8",
+			);
+			return { ok: true, backend: "local", tier: req.tier, pageCount: 1, imageFiles: [] };
+		};
+
+		const initial = await prepareMineruDocument(renamedPdf, { enabled: true, tier: "standard" }, { executor: exec });
+		assert.ok(initial.ok);
+		const manuallyRenamedDir = path.join(PATHS.mineruCache, "User Custom Folder Name");
+		await fs.rename(initial.cacheDir, manuallyRenamedDir);
+
+		// Self-healing scan finds the renamed directory by cacheKey
+		const inspected = await inspectMineruPathCache(renamedPdf, { enabled: true, tier: "standard" });
+		assert.equal(inspected.status, "cached");
+		const hit = await prepareMineruDocument(renamedPdf, { enabled: true, tier: "standard" }, { executor: exec });
+		assert.ok(hit.ok);
+		assert.equal(hit.hit, true);
+		assert.equal(hit.cacheDir, manuallyRenamedDir);
+
+		// Legacy <sha256>_<tier> directory: normal hit reuses it with zero modification; force upgrades & removes legacy dir
+		const legacyPdf = path.join(home, "allowed", "legacy-paper.pdf");
+		await fs.writeFile(legacyPdf, "%PDF-1.4 legacy-content");
+		const { createHash } = await import("node:crypto");
+		const legacySha = createHash("sha256").update("%PDF-1.4 legacy-content").digest("hex");
+		const legacyKey = `${legacySha}_standard`;
+		const legacyDir = path.join(PATHS.mineruCache, legacyKey);
+		await fs.mkdir(legacyDir, { recursive: true });
+		await fs.writeFile(path.join(legacyDir, "markdown.md"), "--- Page 1 ---\n\n# Legacy Upgraded Title\n", "utf8");
+		await fs.writeFile(
+			path.join(legacyDir, "pages.json"),
+			JSON.stringify({
+				pageCount: 1,
+				pages: [{ page: 1, markdown: "# Legacy Upgraded Title\n", textLength: 23, imageCount: 0, mathDensity: 0, images: [] }],
+			}),
+			"utf8",
+		);
+		await fs.writeFile(
+			path.join(legacyDir, "meta.json"),
+			JSON.stringify({
+				version: 1,
+				sha256: legacySha,
+				tier: "standard",
+				parser: "mineru",
+				backend: "local",
+				pageCount: 1,
+				sourcePaths: [legacyPdf],
+				imageFiles: [],
+				createdAt: "2026-01-01T00:00:00Z",
+				updatedAt: "2026-01-01T00:00:00Z",
+			}),
+			"utf8",
+		);
+
+		const legacyHit = await prepareMineruDocument(legacyPdf, { enabled: true, tier: "standard" }, { executor: exec });
+		assert.ok(legacyHit.ok);
+		assert.equal(legacyHit.hit, true);
+		assert.equal(legacyHit.cacheDir, legacyDir);
+		assert.equal(path.basename(legacyHit.markdownPath), "markdown.md");
+
+		const upgraded = await prepareMineruDocument(
+			legacyPdf,
+			{ enabled: true, tier: "standard" },
+			{
+				executor: async (req) => {
+					const pageMd = "# Legacy Upgraded Title\n\nFresh.";
+					await fs.writeFile(path.join(req.stagingDir, "markdown.md"), `--- Page 1 ---\n\n${pageMd}\n`, "utf8");
+					await fs.writeFile(
+						path.join(req.stagingDir, "pages.json"),
+						JSON.stringify({
+							pageCount: 1,
+							pages: [{ page: 1, markdown: pageMd, textLength: pageMd.length, imageCount: 0, mathDensity: 0, images: [] }],
+						}),
+						"utf8",
+					);
+					return { ok: true, backend: "local", tier: req.tier, pageCount: 1, imageFiles: [] };
+				},
+				force: true,
+			},
+		);
+		assert.ok(upgraded.ok);
+		assert.equal(upgraded.hit, false);
+		assert.equal(path.basename(upgraded.cacheDir), "Legacy Upgraded Title");
+		assert.equal(path.basename(upgraded.markdownPath), "Legacy Upgraded Title.md");
+		await assert.rejects(() => fs.stat(legacyDir));
+	});
 });

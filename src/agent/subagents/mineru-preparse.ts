@@ -105,6 +105,8 @@ interface InternalPreparseJob {
 	backend?: "doclib" | "local";
 	error?: string;
 	activity?: string;
+	archiveTitle?: string;
+	submittedName?: string;
 	controller: AbortController;
 }
 
@@ -145,6 +147,7 @@ function toSnapshot(job: InternalPreparseJob): MineruPreparseJobSnapshot {
 		...(job.backend !== undefined ? { backend: job.backend } : {}),
 		...(job.error !== undefined ? { error: job.error } : {}),
 		...(job.activity !== undefined ? { activity: job.activity } : {}),
+		...(job.archiveTitle !== undefined ? { archiveTitle: job.archiveTitle } : {}),
 	};
 }
 
@@ -234,6 +237,7 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				abortSignal: job.controller.signal,
 				force: job.force,
 				recordSourcePath: job.recordSourcePath,
+				...(job.submittedName ? { submittedName: job.submittedName } : {}),
 				executor: deps.executor,
 				allowAmbientInTest: deps.allowAmbientInTest,
 				onActivity: (line) => {
@@ -260,6 +264,7 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				job.cacheKey = result.cacheKey;
 				job.pageCount = result.meta.pageCount;
 				job.backend = result.meta.backend;
+				if (result.meta.title) job.archiveTitle = result.meta.title;
 				job.error = undefined;
 			} else if (result.reason === "aborted") {
 				job.status = "aborted";
@@ -551,6 +556,7 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				upload: true,
 				force: opts.force === true,
 				recordSourcePath: false,
+				submittedName: file.name,
 				tempDir,
 				status: "queued",
 				createdAt: now,

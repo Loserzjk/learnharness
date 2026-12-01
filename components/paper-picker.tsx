@@ -30,11 +30,13 @@ export interface SelectedPaper {
 }
 
 function entryLabel(entry: MineruCacheEntrySummary): string {
+	if (entry.title?.trim()) return entry.title.trim();
 	const first = entry.sourcePaths[0];
 	if (first) {
 		const normalized = first.replace(/\\/g, "/");
 		return normalized.split("/").pop() || first;
 	}
+	if (entry.submittedName?.trim()) return entry.submittedName.trim();
 	return entry.cacheKey.slice(0, 12);
 }
 
@@ -65,10 +67,10 @@ export function PaperPickerControl({
 		void fetch("/api/mineru/preparse")
 			.then(async (res) => {
 				if (!res.ok) throw new Error(`HTTP ${res.status}`);
-				return (await res.json()) as { entries?: MineruCacheEntrySummary[] };
+				return (await res.json()) as { cache?: MineruCacheEntrySummary[] };
 			})
 			.then((data) => {
-				if (!cancelled) setEntries(Array.isArray(data.entries) ? data.entries : []);
+				if (!cancelled) setEntries(Array.isArray(data.cache) ? data.cache : []);
 			})
 			.catch(() => {
 				if (!cancelled) setError("Could not load MinerU cache.");
