@@ -58,6 +58,7 @@ export type { ComposerToken } from "./composer-tokens.ts";
 // the deleted server projection to the client side. Pure, browser-safe.
 export * from "./view.ts";
 export * from "./tool-parts.ts";
+export * from "./paper-excerpt.ts";
 export * from "./answer-presentation.ts";
 export * from "./prices.ts";
 export * from "./context-usage.ts";

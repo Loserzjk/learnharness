@@ -21,6 +21,7 @@
  */
 
 import { citationsToReadableText } from "./citations.ts";
+import { formatBilingualExcerptMarkdown, parseBilingualExcerptDetails } from "./paper-excerpt.ts";
 import type { LhMessage } from "./native-messages.ts";
 import {
 	failedOutputCallIds,
@@ -167,6 +168,39 @@ function toolResultBody(result: ToolResultMessage, ctx?: MarkdownContext): { hea
 		else if (out?.dismissed === true) body.push("The learner skipped this question.");
 		if (typeof out?.note === "string" && out.note) body.push(`*(his thinking: ${out.note})*`);
 		return { heading: "Question", body };
+	}
+
+	if (result.toolName === "paper_bilingual_excerpt") {
+		const excerpt = parseBilingualExcerptDetails(result.details);
+		if (excerpt) {
+			return {
+				heading: excerpt.bilingual ? "Bilingual Excerpt" : "Original Excerpt",
+				body: [formatBilingualExcerptMarkdown(excerpt)],
+			};
+		}
+	}
+
+	if (result.toolName === "show_image") {
+		const imgDetails = result.details as { path?: unknown; caption?: unknown } | undefined;
+		const callArgs = ctx?.calls.get(result.toolCallId)?.args;
+		const imgPath =
+			typeof imgDetails?.path === "string" && imgDetails.path.trim()
+				? imgDetails.path.trim()
+				: typeof callArgs?.path === "string" && callArgs.path.trim()
+					? callArgs.path.trim()
+					: "";
+		const caption =
+			typeof imgDetails?.caption === "string" && imgDetails.caption.trim()
+				? imgDetails.caption.trim()
+				: typeof callArgs?.caption === "string" && callArgs.caption.trim()
+					? callArgs.caption.trim()
+					: undefined;
+		if (imgPath) {
+			return {
+				heading: "Figure",
+				body: [`![${caption ?? "Figure"}](${imgPath})`],
+			};
+		}
 	}
 
 	// Parity with the line builder: other clean tool results are one line.

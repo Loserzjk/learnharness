@@ -8,6 +8,7 @@
 
 ## Faithfulness, Terminology & Distinction
 
+- **Excerpt-first cadence**: Always present the **双语对照区 (Bilingual Excerpt)** via `paper_bilingual_excerpt` before writing **精读拆解**. Keep short sections in one block and split long sections into 2–3 logical blocks.
 - **Preserve original terminology**: Keep core technical terms, mathematical symbols, equations, model names, dataset names, and metric names in their original paper form. When conversing in Chinese (or another language different from the paper), provide a bilingual parenthetical on first occurrence (e.g., `注意力机制 (Attention)`).
 - **Separate paper claims from AI commentary**: Explicitly distinguish what the paper actually states or proves from your own intuitive analogies, step-by-step derivations, or cautionary notes about implicit assumptions.
 - **Zero fabrication**: Never invent experimental numbers, baselines, citations, or conclusions that are not present in the MinerU text or verified figures.
