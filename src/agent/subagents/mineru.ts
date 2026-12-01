@@ -9,10 +9,13 @@ import { emit } from "../../core/events.ts";
 import {
 	DEFAULT_MINERU_SETTINGS,
 	effectiveMineruTierForPath,
+	formatMineruProgressActivity,
 	isMineruSupportedPath,
 	isMineruTier,
 	isValidMineruCacheKey,
 	type MineruCacheEntrySummary,
+	type MineruProgress,
+	type MineruProgressStage,
 	type MineruSettings,
 	type MineruTier,
 } from "../../core/mineru.ts";
@@ -80,7 +83,12 @@ export type MineruBridgeResponse =
 
 export type MineruBridgeExecutor = (
 	req: MineruBridgeRequest,
-	ctx: { pythonPath: string; scriptPath: string; signal?: AbortSignal },
+	ctx: {
+		pythonPath: string;
+		scriptPath: string;
+		signal?: AbortSignal;
+		onProgress?: (progress: MineruProgress) => void;
+	},
 ) => Promise<MineruBridgeResponse>;
 
 export type MineruPrepareResult =
@@ -223,8 +231,46 @@ export function resolveMineruEnvironment(
 	return null;
 }
 
-/** Default executor: spawns `mineru-bridge.py` with stdin JSON and parses one stdout JSON envelope. */
-export const spawnMineruBridge: MineruBridgeExecutor = async (req, { pythonPath, scriptPath, signal }) => {
+const PROGRESS_STAGES = new Set<MineruProgressStage>([
+	"queued",
+	"preflight",
+	"connecting",
+	"parsing",
+	"fetching",
+	"images",
+	"finalizing",
+]);
+
+function parseProgressEvent(raw: unknown): MineruProgress | null {
+	if (!raw || typeof raw !== "object") return null;
+	const obj = raw as Record<string, unknown>;
+	if (obj.type !== "progress") return null;
+	if (typeof obj.stage !== "string" || !PROGRESS_STAGES.has(obj.stage as MineruProgressStage)) return null;
+	if (typeof obj.label !== "string" || !obj.label.trim()) return null;
+	const progress: MineruProgress = {
+		stage: obj.stage as MineruProgressStage,
+		label: obj.label,
+	};
+	if (typeof obj.percent === "number" && Number.isFinite(obj.percent)) {
+		progress.percent = Math.max(0, Math.min(100, Math.round(obj.percent)));
+	}
+	if (typeof obj.completed === "number" && Number.isFinite(obj.completed)) {
+		progress.completed = obj.completed;
+	}
+	if (typeof obj.total === "number" && Number.isFinite(obj.total)) {
+		progress.total = obj.total;
+	}
+	if (obj.unit === "pages" || obj.unit === "images") {
+		progress.unit = obj.unit;
+	}
+	if (typeof obj.detail === "string" && obj.detail.trim()) {
+		progress.detail = obj.detail;
+	}
+	return progress;
+}
+
+/** Default executor: spawns `mineru-bridge.py` with stdin JSON and streams NDJSON progress + final envelope. */
+export const spawnMineruBridge: MineruBridgeExecutor = async (req, { pythonPath, scriptPath, signal, onProgress }) => {
 	signal?.throwIfAborted();
 	const timeoutMs = Number(process.env.LH_MINERU_TIMEOUT_MS) || DEFAULT_BRIDGE_TIMEOUT_MS;
 	return await new Promise<MineruBridgeResponse>((resolve, reject) => {
@@ -232,9 +278,28 @@ export const spawnMineruBridge: MineruBridgeExecutor = async (req, { pythonPath,
 			stdio: ["pipe", "pipe", "pipe"],
 			env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
 		});
-		let stdout = "";
+		let stdoutBuf = "";
 		let stderr = "";
 		let settled = false;
+		let finalResponse: MineruBridgeResponse | null = null;
+
+		const processStdoutLine = (rawLine: string) => {
+			const trimmed = rawLine.trim();
+			if (!trimmed) return;
+			try {
+				const parsed = JSON.parse(trimmed) as unknown;
+				const progress = parseProgressEvent(parsed);
+				if (progress) {
+					onProgress?.(progress);
+					return;
+				}
+				if (parsed && typeof parsed === "object" && typeof (parsed as MineruBridgeResponse).ok === "boolean") {
+					finalResponse = parsed as MineruBridgeResponse;
+				}
+			} catch {
+				/* ignore noisy non-JSON lines */
+			}
+		};
 
 		const cleanup = () => {
 			clearTimeout(timer);
@@ -284,7 +349,14 @@ export const spawnMineruBridge: MineruBridgeExecutor = async (req, { pythonPath,
 		child.stdout.setEncoding("utf8");
 		child.stderr.setEncoding("utf8");
 		child.stdout.on("data", (chunk: string) => {
-			stdout += chunk;
+			stdoutBuf += chunk;
+			let newlineIdx = stdoutBuf.indexOf("\n");
+			while (newlineIdx !== -1) {
+				const line = stdoutBuf.slice(0, newlineIdx);
+				stdoutBuf = stdoutBuf.slice(newlineIdx + 1);
+				processStdoutLine(line);
+				newlineIdx = stdoutBuf.indexOf("\n");
+			}
 		});
 		child.stderr.on("data", (chunk: string) => {
 			if (stderr.length < 16_384) stderr += chunk;
@@ -299,20 +371,13 @@ export const spawnMineruBridge: MineruBridgeExecutor = async (req, { pythonPath,
 			if (settled) return;
 			settled = true;
 			cleanup();
-			const lines = stdout
-				.split(/\r?\n/)
-				.map((l) => l.trim())
-				.filter(Boolean);
-			for (let i = lines.length - 1; i >= 0; i--) {
-				try {
-					const parsed = JSON.parse(lines[i]!) as MineruBridgeResponse;
-					if (parsed && typeof parsed.ok === "boolean") {
-						resolve(parsed);
-						return;
-					}
-				} catch {
-					/* scan backwards for valid envelope */
-				}
+			if (stdoutBuf.trim()) {
+				processStdoutLine(stdoutBuf);
+				stdoutBuf = "";
+			}
+			if (finalResponse) {
+				resolve(finalResponse);
+				return;
 			}
 			const tail = stderr.trim().split(/\r?\n/).slice(-3).join(" ").trim();
 			resolve({
@@ -581,6 +646,7 @@ export interface PrepareMineruOptions {
 	recordSourcePath?: boolean;
 	executor?: MineruBridgeExecutor;
 	onActivity?: (line: string) => void;
+	onProgress?: (progress: MineruProgress) => void;
 	allowAmbientInTest?: boolean;
 }
 
@@ -712,6 +778,10 @@ export async function prepareMineruDocument(
 			await fs.mkdir(stagingDir, { recursive: true });
 
 			try {
+				const emitProgress = (progress: MineruProgress) => {
+					opts.onProgress?.(progress);
+					opts.onActivity?.(formatMineruProgressActivity(effectiveTier, progress));
+				};
 				opts.onActivity?.(`mineru (${effectiveTier}): preprocessing`);
 				const bridgeResp = await runExec(
 					{
@@ -722,7 +792,7 @@ export async function prepareMineruDocument(
 						autoStartServer,
 						maxPages: opts.maxPages ?? null,
 					},
-					{ pythonPath: env.pythonPath, scriptPath: BRIDGE_SCRIPT_PATH, signal: controller.signal },
+					{ pythonPath: env.pythonPath, scriptPath: BRIDGE_SCRIPT_PATH, signal: controller.signal, onProgress: emitProgress },
 				);
 
 				if (!bridgeResp.ok) {
