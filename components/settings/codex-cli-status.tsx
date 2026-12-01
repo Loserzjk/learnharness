@@ -1,19 +1,19 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { type CodexInstallationStatus, type UserSettings } from "@/src/core";
+import { type CodexCliRuntimeStatus, type UserSettings } from "@/src/core";
 import { notifyModelCatalogChanged, notifySettingsSaved, useSettingsSaved } from "@/components/settings-signal";
 import { Button } from "@/components/ui/button";
 import { Toggle } from "./controls";
 
-export function codexCliStatusLabel(status: (CodexInstallationStatus & { signedIn?: boolean | null; error?: string }) | null): string {
+export function codexCliStatusLabel(status: CodexCliRuntimeStatus | null): string {
 	switch (status?.state) {
 		case "disabled": return "Disabled";
 		case "not-found": return "Not found";
-		case "meets-minimum": return status.signedIn === false ? "Sign in to Codex CLI in your terminal" : status.signedIn === true ? `Version ${status.version} - signed in` : status.error ?? "Login status could not be checked";
+		case "meets-minimum": return `Version ${status.version} meets minimum`;
 		case "update-required": return `Update to ${status.minimumVersion} or newer`;
 		case "protocol-incompatible": return status.message ?? "Codex App Server protocol is incompatible";
-		case "not-signed-in": return "Sign in to Codex CLI in your terminal";
-		case "available": return status.version ? `Version ${status.version} · ready` : "Codex CLI ready";
+		case "not-signed-in": return "Codex configuration is not recognized";
+		case "available": return "Codex configuration recognized — models are available";
 		default: return "Version could not be checked";
 	}
 }
@@ -23,7 +23,8 @@ export function CodexCliInstallationStatus() {
 	const [loaded, setLoaded] = useState(false);
 	const [saving, setSaving] = useState(false);
 	const [error, setError] = useState<string | null>(null);
-	const [status, setStatus] = useState<(CodexInstallationStatus & { signedIn?: boolean | null; error?: string }) | null>(null);
+	const [checkError, setCheckError] = useState<string | null>(null);
+	const [status, setStatus] = useState<CodexCliRuntimeStatus | null>(null);
 	const [busy, setBusy] = useState(false);
 	const request = useRef<AbortController | null>(null);
 	const settingsRead = useRef<AbortController | null>(null);
@@ -81,37 +82,47 @@ export function CodexCliInstallationStatus() {
 		}
 	};
 
-	const refresh = useCallback(async () => {
+	const refresh = useCallback(async (explicit = false) => {
 		if (!enabled) return;
 		request.current?.abort();
 		const controller = new AbortController();
 		request.current = controller;
 		setBusy(true);
+		setCheckError(null);
+		if (explicit) setStatus((current) => current ? { ...current, providerConnectivity: "unverified", lastRequestError: null, checking: true } : current);
 		try {
 			const response = await fetch("/api/codex-cli", {
+				method: explicit ? "POST" : "GET",
 				cache: "no-store",
 				signal: controller.signal,
 				headers: { "x-learnharness-codex-cli": "1" },
 			});
 			if (!response.ok) throw new Error("status unavailable");
-			const value = await response.json() as CodexInstallationStatus & { signedIn?: boolean | null; error?: string };
+			const value = await response.json() as CodexCliRuntimeStatus;
 			if (!["disabled", "not-found", "meets-minimum", "update-required", "version-unchecked", "protocol-incompatible", "not-signed-in", "available"].includes(value.state)
-				|| (value.version !== null && (typeof value.version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(value.version)))) {
+				|| (value.version !== null && (typeof value.version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(value.version)))
+				|| !["unverified", "verified"].includes(value.providerConnectivity)
+				|| (value.lastRequestError !== null && typeof value.lastRequestError !== "string")
+				|| typeof value.checking !== "boolean") {
 				throw new Error("invalid status");
 			}
 			if (!controller.signal.aborted) {
 				setStatus(value);
+				setCheckError(null);
 				notifyModelCatalogChanged();
 			}
 		} catch {
-			if (!controller.signal.aborted) setStatus(null);
+			if (!controller.signal.aborted) {
+				setStatus(null);
+				setCheckError("Could not check Codex configuration. Check the CLI installation and try again.");
+			}
 		} finally {
 			if (!controller.signal.aborted) setBusy(false);
 		}
 	}, [enabled]);
 	useEffect(() => {
 		if (enabled) void refresh();
-		else { request.current?.abort(); setStatus(null); setBusy(false); }
+		else { request.current?.abort(); setStatus(null); setBusy(false); setCheckError(null); }
 		return () => request.current?.abort();
 	}, [enabled, refresh]);
 
@@ -126,11 +137,16 @@ export function CodexCliInstallationStatus() {
 		</div>}
 		{enabled && <>
 			<div className="flex flex-wrap items-center gap-3">
-				<span role="status" className="text-xs text-muted-foreground">{busy ? "Checking…" : codexCliStatusLabel(status)}</span>
-				<Button type="button" size="xs" variant="outline" className="cursor-pointer disabled:cursor-not-allowed" disabled={busy} onClick={() => void refresh()} data-testid="codex-cli-check-again">Check again</Button>
+				<span role="status" className="text-xs text-muted-foreground">{busy || status?.checking ? "Checking…" : codexCliStatusLabel(status)}</span>
+				<Button type="button" size="xs" variant="outline" className="cursor-pointer disabled:cursor-not-allowed" disabled={busy || status?.checking === true} onClick={() => void refresh(true)} data-testid="codex-cli-check-again">Check again</Button>
 			</div>
+			{checkError && <p role="alert" className="text-xs text-error">{checkError}</p>}
+			{status?.state === "available" && <div className="space-y-1 text-xs text-muted-foreground">
+				<p role="status">{status.providerConnectivity === "verified" ? "Provider connectivity verified during this session" : "Provider connectivity has not been verified yet"}</p>
+				{status.lastRequestError && <p role="alert" className="text-error">{status.lastRequestError}</p>}
+			</div>}
 			<p className="text-xs leading-relaxed text-muted-foreground" data-testid="codex-cli-tool-boundary-warning">Codex native tools may be used during learning turns without LearnHarness tool authorization, so available tools are not limited to LearnHarness tools. Each turn uses a temporary working directory with a read-only sandbox and network access disabled; user-configured MCP servers are disabled.</p>
-			<p className="text-xs leading-relaxed text-muted-foreground">Install and sign in to <code className="font-mono">codex</code> in your terminal, then select a verified model. See the Codex CLI setup guide for <code className="font-mono">CODEX_HOME</code>, protocol status, and troubleshooting.</p>
+			<p className="text-xs leading-relaxed text-muted-foreground">Configure and enable your Codex provider in CC Switch, then use the same Windows user and <code className="font-mono">CODEX_HOME</code> for CC Switch, Codex CLI, and LearnHarness. Enable Codex CLI here; the first status read checks its configuration without sending an inference request. Use <strong className="font-medium">Check again</strong> after switching providers. Recognition confirms a usable model catalog, while connectivity is verified only by a real learning request. See the Codex CLI setup guide for details.</p>
 		</>}
 	</div>;
 }

@@ -78,4 +78,4 @@ export { antigravityCliInstallationResponse } from "./antigravity-cli.ts";
 export * from "./custom-provider.ts";
 export { customProviderGet, customProviderMutation } from "./custom-provider-http.ts";
 
-export { codexCliInstallationResponse } from "./codex-cli.ts";
+export { codexCliInstallationResponse, codexCliStatusResponse, codexCliSettingsChanged } from "./codex-cli.ts";

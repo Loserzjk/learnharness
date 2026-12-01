@@ -1,6 +1,5 @@
 import { CODEX_CLI_PROVIDER } from "../core/contracts/codex-cli.ts";
 import { codexCliAvailable } from "./codex-cli-config.ts";
-import { refreshCodexModels } from "./codex-cli.ts";
 /**
  * The model catalog's server surface (model-control wave, 2026-09-12;
  * federated since the model-slots wave, 2026-09-20): pi-ai's catalog for
@@ -31,7 +30,6 @@ import { nativeSubscriptionId, nativeSubscriptionConnected, nativeSubscriptionMo
 
 export async function refreshConnectionCatalog(provider?: string): Promise<void> {
 	await Promise.all([
-		provider === CODEX_CLI_PROVIDER ? refreshCodexModels() : Promise.resolve(),
 		// The subscription bridge still trusts only the bundled OpenAI catalog.
 		!provider || provider === "chatgpt" ? refreshChatGPTCatalog() : Promise.resolve(),
 		!provider || nativeSubscriptionId(provider) ? refreshSubscriptionModels() : Promise.resolve(),
@@ -47,8 +45,7 @@ type ModelCatalogConnectionRefreshers = {
 	subscriptions: () => Promise<void>;
 };
 
-/** Picker reads refresh connection-owned catalogs without launching Codex.
- * Codex's compatibility probe runs from the provider status action instead. */
+/** Picker reads refresh other connection-owned catalogs. Codex configuration is read only by its status route. */
 export async function refreshModelCatalogConnections(
 	refreshers: ModelCatalogConnectionRefreshers = {
 		chatGPT: refreshChatGPTCatalog,

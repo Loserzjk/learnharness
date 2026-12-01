@@ -58,7 +58,7 @@ test("a failed settings read offers retry and unlocks the Codex toggle after rec
 test("settings explains that Codex native tools are allowed inside the restricted sandbox", async () => {
 	globalThis.fetch = (async (url) => {
 		if (url === "/api/settings") return Response.json({ settings: { version: 1, codexCli: { enabled: true } } });
-		if (url === "/api/codex-cli") return Response.json({ state: "available", version: "0.172.0", minimumVersion: "0.171.0" });
+		if (url === "/api/codex-cli") return Response.json({ state: "available", version: "0.172.0", minimumVersion: "0.171.0", providerConnectivity: "unverified", lastRequestError: null, checking: false });
 		throw new Error(`Unexpected request: ${String(url)}`);
 	}) as typeof fetch;
 
@@ -76,4 +76,36 @@ test("settings explains that Codex native tools are allowed inside the restricte
 	assert.match(host.textContent ?? "", /network access disabled/i);
 	assert.match(host.textContent ?? "", /configured MCP servers are disabled/i);
 	assert.match(host.textContent ?? "", /not limited to LearnHarness tools/i);
+});
+
+test("settings separates recognized configuration from connectivity and posts deliberate checks", async () => {
+	const calls: Array<{ url: string; method: string }> = [];
+	globalThis.fetch = (async (input, init) => {
+		const url = String(input);
+		const method = init?.method ?? "GET";
+		calls.push({ url, method });
+		if (url === "/api/settings") return Response.json({ settings: { version: 1, codexCli: { enabled: true } } });
+		if (url === "/api/codex-cli") return Response.json({
+			state: "available", version: "0.172.0", minimumVersion: "0.171.0",
+			providerConnectivity: "unverified", lastRequestError: "Check model access and quota.", checking: false,
+		});
+		throw new Error(`Unexpected request: ${url}`);
+	}) as typeof fetch;
+
+	host = document.createElement("div");
+	document.body.append(host);
+	root = createRoot(host);
+	await act(async () => {
+		root!.render(<CodexCliInstallationStatus />);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	});
+
+	assert.match(host.textContent ?? "", /Codex configuration recognized — models are available/);
+	assert.match(host.textContent ?? "", /Provider connectivity has not been verified yet/);
+	assert.match(host.textContent ?? "", /Check model access and quota/);
+	assert.match(host.textContent ?? "", /same Windows user/);
+	assert.deepEqual(calls.filter((call) => call.url === "/api/codex-cli").map((call) => call.method), ["GET"]);
+	const checkAgain = document.querySelector<HTMLButtonElement>('[data-testid="codex-cli-check-again"]')!;
+	await act(async () => checkAgain.click());
+	assert.deepEqual(calls.filter((call) => call.url === "/api/codex-cli").map((call) => call.method), ["GET", "POST"]);
 });

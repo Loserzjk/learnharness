@@ -9,7 +9,8 @@ process.env.LH_DATA_DIR = data;
 const { PUT } = await import("../app/api/settings/[section]/route.ts");
 const { sanitizeUserSettings } = await import("../src/core/settings.ts");
 const { codexCliAvailable } = await import("../src/server/codex-cli-config.ts");
-const { codexCliInstallationResponse } = await import("../src/server/codex-cli.ts");
+const { codexCliStatusResponse, createCodexCliStatusSession } = await import("../src/server/codex-cli.ts");
+const { readCodexCliStatus } = await import("../src/server/codex-cli.ts");
 const { inspectCodexRuntime } = await import("../src/server/codex-cli.ts");
 const { codexCliInstallationStatus } = await import("../src/server/codex-cli.ts");
 const { getCodexModels, setCodexModels } = await import("../src/agent/codex-cli/provider.ts");
@@ -22,9 +23,86 @@ test("Codex CLI can be enabled before its runtime compatibility check", async ()
  assert.equal(codexCliAvailable(), false);
  assert.equal(sanitizeUserSettings({ version: 1, codexCli: { enabled: "yes" } })?.codexCli?.enabled, undefined);
 });
-test("Codex CLI installation check rejects cross-site requests", async () => {
- const response = await codexCliInstallationResponse(new Request("http://test/api/codex-cli", { headers: { "x-learnharness-codex-cli": "1", "sec-fetch-site": "cross-site" } }));
- assert.equal(response.status, 403);
+
+test("disabling clears the active catalog and re-enabling arms one new automatic check without changing saved pins", async () => {
+ const savedModel = { provider: "codex-cli", id: "saved-choice" };
+ writeSettings({ ...(readSettings() ?? { version: 1 }), codexCli: { enabled: false }, models: { strong: { model: savedModel } } });
+ const saveEnabled = async (enabled: boolean) => PUT(new Request("http://test/api/settings/codexCli", {
+  method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }),
+ }), { params: Promise.resolve({ section: "codexCli" }) });
+ const model: CodexAppModel = { id: "fresh-model", name: "Fresh", reasoningEfforts: ["medium"], defaultReasoningEffort: "medium", inputModalities: ["text"] };
+ let probes = 0;
+ let inferenceCalls = 0;
+ const inspect = async () => {
+  probes++;
+  return { status: { state: "available" as const, version: "0.172.0", minimumVersion: "0.171.0", protocolVersion: "codex/0.172.0" }, models: [model] };
+ };
+
+ assert.equal((await saveEnabled(true)).status, 200);
+ assert.equal((await readCodexCliStatus(inspect)).state, "available");
+ assert.equal(probes, 1);
+ assert.deepEqual(getCodexModels().map((entry) => entry.id), ["fresh-model"]);
+
+ assert.equal((await saveEnabled(false)).status, 200);
+ assert.equal((await readCodexCliStatus(inspect)).state, "disabled");
+ assert.deepEqual(getCodexModels(), []);
+ assert.deepEqual(readSettings()?.models?.strong?.model, savedModel);
+
+ assert.equal((await saveEnabled(true)).status, 200);
+ assert.equal((await readCodexCliStatus(inspect)).state, "available");
+ assert.equal(probes, 2, "re-enabling starts one new automatic check");
+ assert.deepEqual(getCodexModels().map((entry) => entry.id), ["fresh-model"]);
+ assert.deepEqual(readSettings()?.models?.strong?.model, savedModel);
+});
+test("status reads auto-check once per session; explicit checks start a clean non-inference cycle", async () => {
+ let probes = 0;
+ let inferenceCalls = 0;
+ const model: CodexAppModel = { id: "status-model", name: "Status", reasoningEfforts: ["medium"], defaultReasoningEffort: "medium", inputModalities: ["text"] };
+ const session = createCodexCliStatusSession();
+ const inspect = async () => {
+  probes++;
+  return { status: { state: "available" as const, version: "0.172.0", minimumVersion: "0.171.0", protocolVersion: "codex/0.172.0" }, models: [model] };
+ };
+ const firstRead = session.read(true, inspect);
+ const concurrentRead = session.read(true, inspect);
+ const [first, concurrent] = await Promise.all([firstRead, concurrentRead]);
+ assert.equal(first.state, "available");
+ assert.equal(concurrent.state, "available");
+ assert.equal(first.providerConnectivity, "unverified");
+ assert.equal(first.lastRequestError, null);
+ assert.equal(probes, 1);
+ await session.read(true, inspect);
+ assert.equal(probes, 1, "ordinary browser refreshes only read current state");
+
+ session.setLastRequestError("Quota or access issue");
+ assert.equal(session.get().lastRequestError, "Quota or access issue");
+ const checked = await session.checkAgain(true, inspect);
+ assert.equal(probes, 2);
+ assert.equal(checked.providerConnectivity, "unverified");
+ assert.equal(checked.lastRequestError, null, "a new verification cycle clears the prior request error");
+ assert.equal(checked.checking, false);
+ assert.equal(inferenceCalls, 0, "configuration checks never invoke generation");
+});
+
+test("status HTTP seam separates GET reads from explicit POST checks and rejects cross-site requests", async () => {
+ let reads = 0;
+ let checks = 0;
+ const status = { state: "version-unchecked" as const, version: null, minimumVersion: "0.171.0", providerConnectivity: "unverified" as const, lastRequestError: null, checking: false };
+ const response = (method: "GET" | "POST", origin = "http://test", site = "same-origin") => codexCliStatusResponse(
+  new Request("http://test/api/codex-cli", { method, headers: { origin, "sec-fetch-site": site, "x-learnharness-codex-cli": "1" } }),
+  async () => { reads++; return status; },
+  async () => { checks++; return status; },
+  () => true,
+ );
+ assert.equal((await response("GET")).status, 200);
+ assert.equal(reads, 1);
+ assert.equal(checks, 0);
+ assert.equal((await response("POST")).status, 200);
+ assert.equal(reads, 1);
+ assert.equal(checks, 1);
+ assert.equal((await response("POST", "http://attacker")).status, 403);
+ assert.equal((await response("GET", "http://attacker")).status, 403);
+ assert.equal(checks, 1);
 });
 
 test("Codex CLI is available when the protocol is compatible even if Codex native tools cannot be hidden", async () => {

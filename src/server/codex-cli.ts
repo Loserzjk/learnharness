@@ -2,7 +2,7 @@ import { inspectCodexInstallation, readCodexVersion, type ReadCodexVersion } fro
 import { getCodexBinary } from "../agent/codex-cli/binary.ts";
 import { openCodexAppServer, type CodexAppModel, type CodexAppServer } from "../agent/codex-cli/app-server.ts";
 import { setCodexModels } from "../agent/codex-cli/provider.ts";
-import type { CodexInstallationStatus } from "../core/contracts/codex-cli.ts";
+import type { CodexCliRuntimeStatus, CodexInstallationStatus } from "../core/contracts/codex-cli.ts";
 import { initAuthEnv } from "./keys.ts";
 import { subscriptionRequestOrigin } from "./web-subscription-http.ts";
 import { codexCliEnabled } from "./codex-cli-config.ts";
@@ -20,6 +20,110 @@ const defaultRuntimeDeps: CodexRuntimeDeps = {
 	openAppServer: (binary) => openCodexAppServer({ binary }),
 };
 const MINIMUM_CODEX_VERSION = "0.171.0";
+const STATUS_KEY = Symbol.for("lh.codex-cli-runtime-status");
+type CodexStatusSession = {
+	status: CodexCliRuntimeStatus;
+	probeRequired: boolean;
+	cycle: number;
+	probePromise?: Promise<CodexCliRuntimeStatus>;
+};
+const statusGlobal = globalThis as typeof globalThis & { [STATUS_KEY]?: CodexStatusSession };
+
+function initialCodexStatus(): CodexCliRuntimeStatus {
+	return {
+		state: "version-unchecked",
+		version: null,
+		minimumVersion: MINIMUM_CODEX_VERSION,
+		providerConnectivity: "unverified",
+		lastRequestError: null,
+		checking: false,
+	};
+}
+
+function statusSession(): CodexStatusSession {
+	return statusGlobal[STATUS_KEY] ??= { status: initialCodexStatus(), probeRequired: true, cycle: 0 };
+}
+
+export type CodexStatusProbe = () => Promise<RuntimeProbeResult>;
+
+/** A testable session seam for the status route. Checks probe only the local
+ * app-server and catalog; provider connectivity is updated by real stream
+ * evidence at the shared Codex stream boundary. */
+export function createCodexCliStatusSession(
+	publishModels: (models: CodexAppModel[]) => void = setCodexModels,
+	session: CodexStatusSession = { status: initialCodexStatus(), probeRequired: true, cycle: 0 },
+) {
+
+	const clearDisabled = (): CodexCliRuntimeStatus => {
+		session.cycle++;
+		session.probeRequired = true;
+		session.probePromise = undefined;
+		publishModels([]);
+		session.status = { ...initialCodexStatus(), state: "disabled" };
+		return { ...session.status };
+	};
+
+	const probe = (inspect: CodexStatusProbe): Promise<CodexCliRuntimeStatus> => {
+		const probeCycle = ++session.cycle;
+		session.status = { ...session.status, providerConnectivity: "unverified", lastRequestError: null, checking: true };
+		const pending = (async () => {
+			let result: RuntimeProbeResult;
+			try {
+				initAuthEnv();
+				result = await inspect();
+			} catch {
+				result = {
+					status: { state: "protocol-incompatible", version: null, minimumVersion: MINIMUM_CODEX_VERSION, message: "Codex App Server check failed. Check the CLI installation and try again." },
+					models: [],
+				};
+			}
+			if (probeCycle === session.cycle) {
+				const requestError = session.status.lastRequestError;
+				const connectivity = result.status.state === "available" ? session.status.providerConnectivity : "unverified";
+				publishModels(result.status.state === "available" ? result.models : []);
+				session.status = {
+					...result.status,
+					providerConnectivity: connectivity,
+					lastRequestError: requestError,
+					checking: false,
+				};
+			}
+			return { ...session.status };
+		})();
+		session.probePromise = pending;
+		const clearProbe = () => {
+			if (session.probePromise === pending) session.probePromise = undefined;
+		};
+		void pending.then(clearProbe, clearProbe);
+		return pending;
+	};
+
+	return {
+		get: () => ({ ...session.status }),
+		read: async (enabled: boolean, inspect: CodexStatusProbe = inspectCodexRuntime): Promise<CodexCliRuntimeStatus> => {
+			if (!enabled) return clearDisabled();
+			if (session.probeRequired) {
+				session.probeRequired = false;
+				return probe(inspect);
+			}
+			if (session.status.checking && session.probePromise) return session.probePromise;
+			return { ...session.status };
+		},
+		checkAgain: async (enabled: boolean, inspect: CodexStatusProbe = inspectCodexRuntime): Promise<CodexCliRuntimeStatus> => {
+			if (!enabled) return clearDisabled();
+			session.probeRequired = false;
+			return probe(inspect);
+		},
+		verificationCycle: () => session.cycle,
+		markProviderVerified: (observedCycle: number) => {
+			if (observedCycle !== session.cycle || session.status.state !== "available") return;
+			session.status = { ...session.status, providerConnectivity: "verified" };
+		},
+		setLastRequestError: (error: string | null) => { session.status = { ...session.status, lastRequestError: error }; },
+	};
+}
+
+const codexStatusSession = createCodexCliStatusSession(setCodexModels, statusSession());
 
 function probeFailureMessage(error: unknown): string {
 	const message = error instanceof Error ? error.message.toLowerCase() : "";
@@ -88,21 +192,50 @@ export async function codexCliInstallationStatus(
 	return (await inspectAndPublishCodexModels(inspect)).status;
 }
 
-/** Same-origin browser intent, not user authentication. No CORS grants. */
-export async function codexCliInstallationResponse(
+export async function readCodexCliStatus(
+	inspect: CodexStatusProbe = inspectCodexRuntime,
+	enabled = codexCliEnabled,
+): Promise<CodexCliRuntimeStatus> {
+	return codexStatusSession.read(enabled(), inspect);
+}
+
+export async function checkCodexCliAgain(
+	inspect: CodexStatusProbe = inspectCodexRuntime,
+	enabled = codexCliEnabled,
+): Promise<CodexCliRuntimeStatus> {
+	return codexStatusSession.checkAgain(enabled(), inspect);
+}
+
+/** A persisted enable/disable transition starts a clean session check cycle.
+ * Saved model selections live in settings and are intentionally untouched. */
+export function codexCliSettingsChanged(enabled: boolean): void {
+	const session = statusSession();
+	session.cycle++;
+	session.probeRequired = true;
+	setCodexModels([]);
+	session.status = { ...initialCodexStatus(), state: enabled ? "version-unchecked" : "disabled" };
+}
+
+/** Same-origin browser intent, not user authentication. GET reads the current
+ * session status; POST explicitly starts a fresh, non-inference configuration check. */
+export async function codexCliStatusResponse(
 	request: Request,
-	inspect = codexCliInstallationStatus,
+	readStatus = readCodexCliStatus,
+	checkAgain = checkCodexCliAgain,
 	enabled = codexCliEnabled,
 ): Promise<Response> {
 	const origin = subscriptionRequestOrigin(request);
 	const supplied = request.headers.get("origin");
 	const headers = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
-	if (request.method !== "GET" || !origin
+	if ((request.method !== "GET" && request.method !== "POST") || !origin
 		|| request.headers.get("x-learnharness-codex-cli") !== "1"
 		|| request.headers.get("sec-fetch-site") === "cross-site"
-		|| (supplied !== null && supplied !== origin)) {
+		|| (request.method === "POST" ? supplied !== origin : supplied !== null && supplied !== origin)) {
 		return Response.json({ error: "Codex CLI checks require a same-origin LearnHarness request." }, { status: 403, headers });
 	}
-	if (!enabled()) return Response.json({ error: "Codex CLI is disabled." }, { status: 403, headers });
-	return Response.json(await inspect(), { headers });
+	if (request.method === "POST" && !enabled()) return Response.json({ error: "Codex CLI is disabled." }, { status: 403, headers });
+	return Response.json(request.method === "GET" ? await readStatus() : await checkAgain(), { headers });
 }
+
+/** Backward-compatible name for integrations that used the original status route helper. */
+export const codexCliInstallationResponse = codexCliStatusResponse;
