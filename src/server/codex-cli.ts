@@ -32,11 +32,11 @@ function probeFailureMessage(error: unknown): string {
 	if (message.includes("mcp") || message.includes("external tools")) {
 		return "Codex CLI's configured MCP servers could not be disabled for LearnHarness.";
 	}
-	return "Codex App Server protocol capabilities could not be verified. Check the CLI version and native login.";
+	return "Codex App Server protocol capabilities could not be verified. Check the CLI version and app-server protocol.";
 }
 
-/** One local-only check for installation, required protocol behavior, and
- * the existing Codex account. It never reads or writes LearnHarness keys. */
+/** One local-only check for installation, required protocol behavior, and a
+ * complete model catalog. It never reads or writes LearnHarness keys. */
 export async function inspectCodexRuntime(deps: CodexRuntimeDeps = defaultRuntimeDeps): Promise<RuntimeProbeResult> {
 	const binary = deps.findBinary();
 	const install = await inspectCodexInstallation(() => binary, deps.readVersion);
@@ -49,7 +49,6 @@ export async function inspectCodexRuntime(deps: CodexRuntimeDeps = defaultRuntim
 		if (!compatibility.ephemeralThread || !compatibility.dynamicTools || !compatibility.cancellation) {
 			return { status: { ...install, state: "protocol-incompatible", message: "Codex App Server is missing a required LearnHarness runtime capability." }, models: [] };
 		}
-		if (!await app.isSignedIn()) return { status: { ...install, state: "not-signed-in" }, models: [] };
 		return {
 			status: { ...install, state: "available", protocolVersion: compatibility.serverUserAgent },
 			models: compatibility.models,

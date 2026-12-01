@@ -5,10 +5,10 @@ LearnHarness can use an externally installed **Codex CLI app-server** as a model
 ## Set up
 
 1. Install Codex CLI on the machine running the LearnHarness server. The server process must be able to discover a directly runnable executable; on Windows this means a native `codex.exe`, not only a shell shim.
-2. Sign in and select the account outside LearnHarness by running `codex` in a terminal as the same OS user that runs LearnHarness.
-3. Keep the intended global configuration in `CODEX_HOME` (or the Codex default home). Global configuration and global `AGENTS.md` files remain available to the provider.
-4. Enable **Settings → Providers → External CLI → Codex CLI**, then choose **Check again**. LearnHarness performs a local executable/version check, the app-server handshake, model metadata discovery, login check, cancellation check, MCP-disabled check, and sandbox check.
-5. Select only models reported by the app-server. Reasoning efforts and image input are taken from the reported metadata; a model is not Vision-selectable because of its name.
+2. In CC Switch or another Codex configuration tool, configure and enable a Codex-compatible provider, including its model and API key when required. Codex CLI owns the provider credentials and routing; LearnHarness does not copy them or inspect CC Switch's private files.
+3. Run CC Switch, Codex CLI, and LearnHarness as the same Windows user. If you use a non-default Codex configuration directory, set `CODEX_HOME` before starting LearnHarness so its Codex CLI child inherits the same value. Otherwise Codex CLI's default home is used. Global configuration and global `AGENTS.md` files remain available to the provider.
+4. Enable **Settings → Providers → External CLI → Codex CLI**, then choose **Check again**. LearnHarness checks executable discovery, the app-server handshake, complete model metadata, cancellation, disabled MCP servers, and the required sandbox. The check does not send a model request and does not require an official Codex account.
+5. Select only models reported by the active app-server. Reasoning efforts and image input come from that model's metadata; LearnHarness does not infer them from the model name or configured defaults.
 
 The request itself runs from a fresh temporary working directory. Project-local instructions and state are rejected. Each request uses a new ephemeral Codex thread and rebuilds context from the LearnHarness transcript. LearnHarness registers the current turn's dynamic tools, but **Codex native tools may also be used without LearnHarness tool authorization**. Tool access is therefore not limited to LearnHarness-declared tools. User-configured MCP servers remain disabled. Each thread must report the required read-only sandbox with network access disabled before its turn starts.
 
@@ -25,8 +25,8 @@ LearnHarness does not verify or promise an effective Codex tool allowlist. Codex
 | **Not found** | Check the server process `PATH` and native executable discovery. Restart the server after changing the environment. |
 | **Version could not be checked** | Run `codex --version` as the LearnHarness OS user and repair the installation. The probe is bounded and does not reveal the executable path. |
 | **Protocol incompatible** | Update Codex CLI, then run **Check again**. The status distinguishes startup, timeout, protocol, and tool-isolation failures without echoing raw CLI output. |
-| **Not signed in** | Sign in with the native Codex CLI account in a terminal on the server machine. LearnHarness has no sign-in or account-switching control. |
-| **Model absent** | Confirm the model is returned by app-server model metadata and that the provider is enabled and available. Missing capability metadata is handled conservatively. |
+| **Custom provider or model absent** | Confirm the provider is enabled in CC Switch or the Codex configuration tool, that the processes share the same Windows user and `CODEX_HOME`, and that the active app-server returns complete model metadata. |
+| **Configuration recognized but requests fail** | Check Codex CLI's provider credentials, routing, quota, network, and model permissions outside LearnHarness. |
 | **Authentication, quota, network, or model-access failure during a turn** | Check Codex CLI's native account, routing, quota, network, and model permissions outside LearnHarness. |
 | **Images rejected** | Choose a model whose reported input modalities explicitly include `image`. |
 | **CLI billing appears in LearnHarness** | Codex billing and entitlement are CLI-owned. LearnHarness records available token usage but does not show a zero-dollar price as free inference. |

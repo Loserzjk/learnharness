@@ -186,7 +186,7 @@ export type ProductionCodexOpenerDependencies = {
  openAppServer: (binary: string) => Promise<CodexAppServer>;
 };
 
-/** Opens Codex only after the transport, turn and login checks pass. Native
+/** Opens Codex only after the transport and turn compatibility checks pass. Native
  * Codex tools are intentionally allowed here; each learning thread separately
  * verifies its read-only/no-network sandbox and disabled MCP surface. */
 export function createProductionCodexOpener(
@@ -204,7 +204,6 @@ export function createProductionCodexOpener(
    if (!compatibility.ephemeralThread || !compatibility.dynamicTools || !compatibility.cancellation) {
     throw new Error("Codex App Server is missing a required LearnHarness runtime capability.");
    }
-   if (!await app.isSignedIn()) throw new Error("Codex CLI is not signed in.");
    return app;
   } catch (error) {
    await app.close();

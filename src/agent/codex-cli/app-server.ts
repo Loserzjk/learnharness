@@ -187,11 +187,15 @@ class JsonRpcAppServer implements CodexAppServer {
 					id?: unknown; displayName?: unknown; hidden?: unknown; inputModalities?: unknown; model?: unknown;
 					defaultReasoningEffort?: unknown; supportedReasoningEfforts?: unknown;
 				};
-				if (typeof row.id !== "string" || !row.id || typeof row.displayName !== "string"
-					|| typeof row.model !== "string" || !Array.isArray(row.inputModalities)
+				if (typeof row.id !== "string" || !row.id.trim() || typeof row.displayName !== "string" || !row.displayName.trim()
+					|| typeof row.model !== "string" || !row.model.trim() || !Array.isArray(row.inputModalities)
 					|| !row.inputModalities.every((value) => typeof value === "string")
-					|| typeof row.defaultReasoningEffort !== "string"
+					|| typeof row.defaultReasoningEffort !== "string" || !row.defaultReasoningEffort.trim()
 					|| !Array.isArray(row.supportedReasoningEfforts) || typeof row.hidden !== "boolean") {
+					throw new Error("Codex App Server returned incomplete model metadata");
+				}
+				if (!row.supportedReasoningEfforts.every((item) => !!item && typeof item === "object"
+					&& typeof (item as { reasoningEffort?: unknown }).reasoningEffort === "string")) {
 					throw new Error("Codex App Server returned incomplete model metadata");
 				}
 				if (row.hidden === true || typeof row.id !== "string" || !row.id || seen.has(row.id)) continue;
@@ -206,7 +210,7 @@ class JsonRpcAppServer implements CodexAppServer {
 				const uniqueEfforts = [...new Set(efforts)];
 				models.push({
 					id: row.id,
-					name: typeof row.displayName === "string" && row.displayName ? row.displayName : row.id,
+					name: row.displayName,
 					reasoningEfforts: uniqueEfforts,
 					defaultReasoningEffort: uniqueEfforts.includes(row.defaultReasoningEffort) ? row.defaultReasoningEffort : null,
 					inputModalities: row.inputModalities.filter((value): value is "text" | "image" => value === "text" || value === "image"),
