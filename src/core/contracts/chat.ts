@@ -331,6 +331,11 @@ export function paperJumpText(section: Pick<PaperOutlineSection, "id" | "title" 
 	return `[SECTION JUMP] The learner selected "${section.title}" (sectionId: ${section.id}${pages}) from the reading outline. Call paper_advance_section(sectionId="${section.id}", action="enter") and read/explain this section (or re-read it if already visited), while keeping all remaining upcoming sections in the outline intact for continued full-paper coverage.`;
 }
 
+/** Model-facing text of a paper-continue marker (Ticket 05): the learner's
+ *  one-click "继续 / 下一节" or empty-Enter go-ahead when no check is pending. */
+export const PAPER_CONTINUE_TEXT =
+	"[CONTINUE] — the learner clicked Continue / Next section. Proceed with the next logical block or section in the reading outline (calling paper_advance_section as needed), or deliver the structured end-of-paper synthesis (收尾复盘) if all main sections are complete.";
+
 /** The compaction marker's model-facing header (owner round 14,
  *  2026-10-05). The marker's content is this header + the summary — the
  *  single text the provider sees in place of the dropped span. Wording

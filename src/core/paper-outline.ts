@@ -11,7 +11,7 @@
  *   records.
  */
 
-import type { PaperOutline, PaperOutlineSection } from "./contracts/chat.ts";
+import type { ChatKind, PaperOutline, PaperOutlineSection, PaperSessionStatus } from "./contracts/chat.ts";
 import type { LhMessage } from "./native-messages.ts";
 
 export type PaperSectionStatus = "current" | "visited" | "upcoming";
@@ -145,6 +145,33 @@ export function derivedPaperSectionStatus(
 	if (statuses.current === sectionId) return "current";
 	if (statuses.visited.has(sectionId)) return "visited";
 	return "upcoming";
+}
+
+export function isPaperOutlineComplete(
+	outline: PaperOutline | undefined,
+	statuses: DerivedPaperOutlineStatuses,
+): boolean {
+	if (!outline || outline.sections.length === 0) return false;
+	if (statuses.current !== null) return false;
+	return outline.sections.every((s) => statuses.visited.has(s.id));
+}
+
+export function isPaperContinueReady(state: {
+	kind?: ChatKind;
+	paperStatus?: PaperSessionStatus;
+	hasPendingQuestion: boolean;
+	busy: boolean;
+	compacting: boolean;
+	hasAssistantTurn: boolean;
+	outline?: PaperOutline;
+	statuses?: DerivedPaperOutlineStatuses;
+}): boolean {
+	if (state.kind !== "paper" || state.paperStatus !== "ready") return false;
+	if (state.hasPendingQuestion || state.busy || state.compacting || !state.hasAssistantTurn) return false;
+	if (state.outline && state.statuses && isPaperOutlineComplete(state.outline, state.statuses)) {
+		return false;
+	}
+	return true;
 }
 
 function applyAdvanceEvent(

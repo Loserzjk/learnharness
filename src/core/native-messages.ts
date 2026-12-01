@@ -44,6 +44,7 @@ import {
 	CONCLUDE_ACK_TEXT,
 	HANDOFF_TEXT,
 	NEXT_PROBLEM_TEXT,
+	PAPER_CONTINUE_TEXT,
 	paperJumpText,
 	THINKING_LABEL,
 	type PaperOutlineSection,
@@ -84,6 +85,7 @@ export interface LhMarkerMessage {
 		| "plugin-problem-submission"
 		| "practice-next"
 		| "paper-jump"
+		| "paper-continue"
 		| "problem-dismissed"
 		| "compaction"
 		| "side-question"
@@ -402,6 +404,18 @@ export function newPaperJumpMessage(section: PaperOutlineSection): LhMarkerMessa
 			...(section.pageStart !== undefined ? { pageStart: section.pageStart } : {}),
 			...(section.pageEnd !== undefined ? { pageEnd: section.pageEnd } : {}),
 		},
+		timestamp: Date.now(),
+	};
+}
+
+export function newPaperContinueMessage(): LhMarkerMessage {
+	return {
+		id: newMessageId(),
+		role: "custom",
+		customType: "paper-continue",
+		content: PAPER_CONTINUE_TEXT,
+		display: true,
+		details: {},
 		timestamp: Date.now(),
 	};
 }
@@ -1007,7 +1021,7 @@ export function nativeInputCause(message: AgentMessage, history: readonly AgentM
 	if (message.role === "system" || message.role === "assistant") return "neutral";
 	if (message.role === "custom") {
 		if (["probe-handoff", "subagent-steer", "subagent-abort"].includes(message.customType)) return "automatic";
-		if (["practice-thinking", "plugin-problem-submission", "practice-next", "paper-jump"].includes(message.customType)) return "learner";
+		if (["practice-thinking", "plugin-problem-submission", "practice-next", "paper-jump", "paper-continue"].includes(message.customType)) return "learner";
 		return ["graph-context", "plan-block", "problem-dismissed", "compaction", "side-question", "side-question-told"].includes(message.customType) ? "neutral" : "unrecognizable";
 	}
 	if (message.role === "toolResult") {

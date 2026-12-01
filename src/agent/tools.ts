@@ -65,7 +65,7 @@ export type { ProbeDoneContext } from "./tools/probe.ts";
  *  again in normalizeOptions (question-core), the same parseOptionsIfString.
  *  Anything unparseable passes through untouched: validation then reports
  *  honestly and the agent retries with a real error to learn from. */
-function prepareQuestionArguments<T extends object>(args: unknown): T {
+export function prepareQuestionArguments<T extends object>(args: unknown): T {
 	if (args && typeof args === "object" && !Array.isArray(args)) {
 		const o = args as { options?: unknown };
 		if (typeof o.options === "string") {
@@ -142,7 +142,8 @@ export const quizExampleBody = {
  *  own fields (its NAME among them — the probe-phase tools self-reference
  *  as probe/recall, owner 2026-10-09). All mechanics, zero doctrine — plus
  *  the one sanctioned example (above). */
-function quizDescription(delta: { name: "quiz" | "probe"; nodeId: boolean; types: boolean }): string {
+export function quizDescription(delta: { name: "quiz" | "probe"; nodeId: boolean; types: boolean; positionField?: "nodeId" | "sectionId" }): string {
+	const posField = delta.positionField ?? (delta.nodeId ? "nodeId" : undefined);
 	const base =
 		"Ask the learner a GRADED question with a known correct answer, then instantly grade and give feedback. " +
 		"Unlike ask_user_question (which collects preferences/decisions with no right answer), " +
@@ -157,19 +158,30 @@ function quizDescription(delta: { name: "quiz" | "probe"; nodeId: boolean; types
 		(delta.types
 			? "Every call declares `type` — the question's role in the teaching cycle; the field's own description says when each kind fires. "
 			: "") +
-		(delta.nodeId
-			? "Set `nodeId` (required) to the plan node this question is about — validated at call time against the session's plan map. For off-map checks use ask_user_question. "
-			: "");
+		(posField === "sectionId"
+			? "Set `sectionId` (required) to the reading-outline section id this check is about — validated at call time against paper_set_outline. For off-outline questions use ask_user_question. "
+			: posField === "nodeId"
+				? "Set `nodeId` (required) to the plan node this question is about — validated at call time against the session's plan map. For off-map checks use ask_user_question. "
+				: "");
 	// Phase-correct shape: the teach example LEADS with the required pair
 	// (type, nodeId — the 2026-10-09 drop-order ruling); the probe example
 	// carries no phase metadata at all, exactly like the probe schema.
-	const example = delta.nodeId ? { type: "check" as const, nodeId: "chain-rule", ...quizExampleBody } : quizExampleBody;
+	const example =
+		posField === "sectionId"
+			? { type: "check" as const, sectionId: "method", ...quizExampleBody }
+			: posField === "nodeId"
+				? { type: "check" as const, nodeId: "chain-rule", ...quizExampleBody }
+				: quizExampleBody;
 	return (
 		base +
 		"\nExample arguments — copy the escaping exactly: inside JSON strings a LaTeX backslash is \\\\ and a newline is \\n.\n```json\n" +
 		JSON.stringify(example, null, 2) +
 		"\n```" +
-		(delta.nodeId ? " The example's nodeId is illustrative — copy an exact id from this session's plan_init." : "")
+		(posField === "sectionId"
+			? " The example's sectionId is illustrative — copy an exact id from this session's paper_set_outline."
+			: posField === "nodeId"
+				? " The example's nodeId is illustrative — copy an exact id from this session's plan_init."
+				: "")
 	);
 }
 
@@ -178,7 +190,8 @@ function quizDescription(delta: { name: "quiz" | "probe"; nodeId: boolean; types
  *  (near-miss reading, genuine gaps) lives in the shared prompt chunk.
  *  `name`: the teach tool self-references as explain, the probe variant
  *  as recall (owner 2026-10-09). */
-function explainDescription(name: "explain" | "recall", nodeId: boolean): string {
+export function explainDescription(name: "explain" | "recall", nodeId: boolean, positionField?: "nodeId" | "sectionId"): string {
+	const posField = positionField ?? (nodeId ? "nodeId" : undefined);
 	return (
 		"Ask the learner to EXPLAIN something in his own words — a graded check with NO options: he types a free-text " +
 		"answer. Unlike ask_user_question (no right answer), " +
@@ -187,9 +200,11 @@ function explainDescription(name: "explain" | "recall", nodeId: boolean): string
 		"correctAnswer is the FULL correct answer in your own words, reasoning included, COMMITTED before he ever " +
 		"sees the question. When his answer returns, grade it strictly against the commitment — never revise it " +
 		"after seeing his words. He sees the committed answer on submit. " +
-		(nodeId
-			? "Set `nodeId` (required) to the plan node this question is about — validated at call time against the session's plan map. "
-			: "")
+		(posField === "sectionId"
+			? "Set `sectionId` (required) to the reading-outline section id this check is about — validated at call time against paper_set_outline. "
+			: posField === "nodeId"
+				? "Set `nodeId` (required) to the plan node this question is about — validated at call time against the session's plan map. "
+				: "")
 	);
 }
 
@@ -424,7 +439,7 @@ export function quizMechanics(enabled?: EnabledTools): "choice" | "free" {
 
 /** Strip the mechanics keys so filterEnabledTools can never drop the
  *  quizzing tools (the derivation above is their only switch). */
-function withoutMechanics(enabled?: EnabledTools): EnabledTools | undefined {
+export function withoutMechanics(enabled?: EnabledTools): EnabledTools | undefined {
 	if (!enabled) return undefined;
 	const { explain: _e, quiz: _q, ...rest } = enabled;
 	return rest;
