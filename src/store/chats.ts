@@ -237,6 +237,15 @@ function savePaperState(id: string, paper: PaperSessionState): void {
 	writeChat(record);
 }
 
+function mergePaperTranslations(id: string, translations: Record<string, string>): Record<string, string> | null {
+	const record = getChat(id);
+	if (!record || !record.paper) return null;
+	const merged = { ...(record.paper.translations ?? {}), ...translations };
+	record.paper = { ...record.paper, translations: merged };
+	writeChat(record);
+	return merged;
+}
+
 /** Side-question threads (2026-11-02): one synchronous read-modify-write,
  *  so a concurrent turn's saveMessages (which re-reads the record) never
  *  loses a thread and a thread write never loses messages. Null when the
@@ -260,6 +269,7 @@ export const chatStore: ChatStore = {
 	saveImageSnapshot,
 	saveTree,
 	savePaperState,
+	mergePaperTranslations,
 	saveSettings,
 	renameChat,
 	deleteChat,
