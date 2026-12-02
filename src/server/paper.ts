@@ -5,7 +5,7 @@ import { isMineruPdfPath, isValidMineruCacheKey, type ChatRecord, type PaperSess
 import { inspectMineruPathCache, resolveMineruArchiveArtifacts } from "../agent/subagents/mineru.ts";
 import { abortPreparseJob, getMineruPreparseManager } from "../agent/subagents/mineru-preparse.ts";
 import { resolveSourcePath } from "../agent/tools/fs-shared.ts";
-import { resolveMarkdownImageCandidates } from "../agent/tools/paper-document.ts";
+import { relocatePaperArtifactsIfStale, resolveMarkdownImageCandidates } from "../agent/tools/paper-document.ts";
 import { effectiveSettings, stores } from "./stores.ts";
 
 export type PaperCreationResolution =
@@ -369,29 +369,14 @@ export async function syncPaperSessionState(chatId: string): Promise<ChatRecord 
 	if (!record || record.kind !== "paper" || !record.paper) return record;
 	if (record.paper.status === "ready") {
 		const artifacts = record.paper.artifacts;
-		if (artifacts?.cacheKey && isValidMineruCacheKey(artifacts.cacheKey)) {
-			const mdOk = await isExistingFile(artifacts.markdownPath);
-			const pagesOk = !artifacts.pagesJsonPath || (await isExistingFile(artifacts.pagesJsonPath));
-			const imagesOk = !artifacts.imagesDir || (await isExistingDir(artifacts.imagesDir));
-			const pdfOk = !artifacts.pdfPath || (await isExistingFile(artifacts.pdfPath));
-			if (!mdOk || !pagesOk || !imagesOk || !pdfOk) {
-				const archive = await resolveMineruArchiveArtifacts(artifacts.cacheKey);
-				if (archive) {
-					const archivedPdf =
-						archive.originalPath && isMineruPdfPath(archive.originalPath) ? archive.originalPath : undefined;
-					stores.chatStore.savePaperState(chatId, {
-						...record.paper,
-						artifacts: {
-							...artifacts,
-							markdownPath: archive.markdownPath,
-							pagesJsonPath: archive.pagesJsonPath,
-							...(archive.imagesDir ? { imagesDir: archive.imagesDir } : {}),
-							...(archivedPdf ? { pdfPath: archivedPdf } : {}),
-							...(archive.meta.title && !artifacts.title ? { title: archive.meta.title } : {}),
-						},
-					});
-					return stores.chatStore.getChat(chatId);
-				}
+		if (artifacts) {
+			const relocated = await relocatePaperArtifactsIfStale(artifacts);
+			if (relocated !== artifacts) {
+				stores.chatStore.savePaperState(chatId, {
+					...record.paper,
+					artifacts: relocated,
+				});
+				return stores.chatStore.getChat(chatId);
 			}
 		}
 		return record;

@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
 	CheckCircle2Icon,
 	CircleDotIcon,
@@ -19,7 +19,7 @@ import {
 	type PaperSessionState,
 } from "@/src/core";
 import { Hint } from "@/components/ui/hint";
-import { copyTextToClipboard, requestOpenMineruFolder } from "./mineru-open-folder";
+import { copyTextToClipboard, formatOpenFolderFeedback, requestOpenMineruFolder } from "./mineru-open-folder";
 import { InteractionLayerOwner, useInteractionLayer } from "./interaction-layers";
 
 function parentDirPath(filePath: string): string | undefined {
@@ -51,35 +51,68 @@ export function PaperOpenFolderButton({
 	dirPath: string;
 }) {
 	const [statusHint, setStatusHint] = useState<string | null>(null);
+	const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+	useEffect(() => {
+		return () => {
+			if (clearTimerRef.current) clearTimeout(clearTimerRef.current);
+		};
+	}, []);
+
+	const clearFeedback = () => {
+		if (clearTimerRef.current) {
+			clearTimeout(clearTimerRef.current);
+			clearTimerRef.current = null;
+		}
+		setStatusHint(null);
+	};
+
+	const showFeedback = (message: string) => {
+		if (clearTimerRef.current) clearTimeout(clearTimerRef.current);
+		setStatusHint(message);
+		clearTimerRef.current = setTimeout(() => {
+			setStatusHint(null);
+			clearTimerRef.current = null;
+		}, 4000);
+	};
 
 	const handleClick = async () => {
 		const res = await requestOpenMineruFolder({ chatId }, dirPath);
-		if (res.ok) {
-			setStatusHint(null);
+		const feedback = formatOpenFolderFeedback(res, { fallbackDirPath: dirPath, locale: "zh" });
+		if (feedback.kind === "opened") {
+			clearFeedback();
 			return;
 		}
-		if (res.copied) {
-			setStatusHint(`无法直接打开，已复制路径：${res.dirPath ?? dirPath}`);
-		} else {
-			setStatusHint(res.error);
-		}
+		showFeedback(feedback.message);
 	};
 
 	const label = statusHint ?? `打开解析文件夹：${dirPath}`;
 
 	return (
-		<Hint label={label} side="bottom">
-			<button
-				type="button"
-				data-testid="paper-topbar-open-folder"
-				aria-label="打开解析文件夹"
-				title={label}
-				onClick={() => void handleClick()}
-				className="lh-no-drag flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-			>
-				<FolderOpenIcon className="size-3.5" aria-hidden="true" />
-			</button>
-		</Hint>
+		<span className="inline-flex items-center gap-1.5">
+			<Hint label={label} side="bottom">
+				<button
+					type="button"
+					data-testid="paper-topbar-open-folder"
+					aria-label="打开解析文件夹"
+					title={label}
+					onClick={() => void handleClick()}
+					className="lh-no-drag flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+				>
+					<FolderOpenIcon className="size-3.5" aria-hidden="true" />
+				</button>
+			</Hint>
+			{statusHint && (
+				<span
+					role="status"
+					data-testid="paper-topbar-folder-status"
+					title={statusHint}
+					className="lh-no-drag max-w-56 truncate rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground"
+				>
+					{statusHint}
+				</span>
+			)}
+		</span>
 	);
 }
 
@@ -255,13 +288,9 @@ export function PaperOutlineDrawer({
 											return;
 										}
 										void requestOpenMineruFolder({ chatId }, paperDirPath).then((res) => {
-											if (res.ok) {
-												setFolderStatus("已打开解析文件夹");
-											} else if (res.copied) {
-												setFolderStatus(`无法直接打开，已复制路径：${res.dirPath ?? paperDirPath}`);
-											} else {
-												setFolderStatus(res.error);
-											}
+											setFolderStatus(
+												formatOpenFolderFeedback(res, { fallbackDirPath: paperDirPath, locale: "zh" }).message,
+											);
 										});
 									}}
 									className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"

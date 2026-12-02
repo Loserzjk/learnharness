@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { PaperArtifacts } from "../../core/contracts.ts";
+import { isMineruPdfPath, isValidMineruCacheKey } from "../../core/mineru.ts";
 import { resolveMineruArchiveArtifacts, type MineruPageEntry } from "../subagents/mineru.ts";
 import { resolveSourcePath } from "./fs-shared.ts";
 
@@ -149,25 +150,42 @@ function splitMarkdownBlocks(markdown: string): string[] {
 	return blocks;
 }
 
-async function relocateArtifactsIfStale(artifacts: PaperArtifacts): Promise<PaperArtifacts> {
-	if (!artifacts.cacheKey) return artifacts;
-	const mdExists = await fs.stat(artifacts.markdownPath).then((s) => s.isFile()).catch(() => false);
-	const pagesExists = !artifacts.pagesJsonPath || (await fs.stat(artifacts.pagesJsonPath).then((s) => s.isFile()).catch(() => false));
-	const imagesExists = !artifacts.imagesDir || (await fs.stat(artifacts.imagesDir).then((s) => s.isDirectory()).catch(() => false));
-	if (mdExists && pagesExists && imagesExists) return artifacts;
+function isExistingFile(filePath: string): Promise<boolean> {
+	return fs.stat(filePath).then((s) => s.isFile()).catch(() => false);
+}
+
+function isExistingDir(dirPath: string): Promise<boolean> {
+	return fs.stat(dirPath).then((s) => s.isDirectory()).catch(() => false);
+}
+
+/**
+ * Relocate stale `PaperArtifacts` via `cacheKey` when any referenced artifact
+ * path is missing on disk. Returns the original `artifacts` reference if all
+ * paths exist or no valid archive can be resolved.
+ */
+export async function relocatePaperArtifactsIfStale(artifacts: PaperArtifacts): Promise<PaperArtifacts> {
+	if (!artifacts.cacheKey || !isValidMineruCacheKey(artifacts.cacheKey)) return artifacts;
+	const mdExists = await isExistingFile(artifacts.markdownPath);
+	const pagesExists = !artifacts.pagesJsonPath || (await isExistingFile(artifacts.pagesJsonPath));
+	const imagesExists = !artifacts.imagesDir || (await isExistingDir(artifacts.imagesDir));
+	const pdfExists = !artifacts.pdfPath || (await isExistingFile(artifacts.pdfPath));
+	if (mdExists && pagesExists && imagesExists && pdfExists) return artifacts;
 	const archive = await resolveMineruArchiveArtifacts(artifacts.cacheKey);
 	if (!archive) return artifacts;
+	const archivedPdf =
+		archive.originalPath && isMineruPdfPath(archive.originalPath) ? archive.originalPath : undefined;
 	return {
 		...artifacts,
 		markdownPath: archive.markdownPath,
 		pagesJsonPath: archive.pagesJsonPath,
 		...(archive.imagesDir ? { imagesDir: archive.imagesDir } : {}),
+		...(archivedPdf ? { pdfPath: archivedPdf } : {}),
 		...(archive.meta.title && !artifacts.title ? { title: archive.meta.title } : {}),
 	};
 }
 
 export async function loadPaperDocument(rawArtifacts: PaperArtifacts): Promise<PaperDocumentIndex> {
-	const artifacts = await relocateArtifactsIfStale(rawArtifacts);
+	const artifacts = await relocatePaperArtifactsIfStale(rawArtifacts);
 	const resolvedMd = resolveSourcePath(artifacts.markdownPath);
 	const markdown = await fs.readFile(resolvedMd, "utf8");
 
