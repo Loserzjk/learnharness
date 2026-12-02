@@ -71,6 +71,8 @@ export interface MineruPreparseJobSnapshot {
 	progress?: MineruProgress;
 }
 
+export type MineruArchiveOrigin = "local" | "upload";
+
 export interface MineruCacheEntrySummary {
 	cacheKey: string;
 	sha256: string;
@@ -85,6 +87,9 @@ export interface MineruCacheEntrySummary {
 	dirName?: string;
 	archiveDir?: string;
 	markdownFile?: string;
+	originalFile?: string;
+	hasOriginal?: boolean;
+	origin?: MineruArchiveOrigin;
 	submittedName?: string;
 }
 

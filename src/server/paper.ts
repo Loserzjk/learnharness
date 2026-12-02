@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { PATHS } from "../../config.ts";
-import { isValidMineruCacheKey, type ChatRecord, type PaperSessionState, type PaperSourceSpec } from "../core/index.ts";
+import { isMineruPdfPath, isValidMineruCacheKey, type ChatRecord, type PaperSessionState, type PaperSourceSpec } from "../core/index.ts";
 import { inspectMineruPathCache, resolveMineruArchiveArtifacts } from "../agent/subagents/mineru.ts";
 import { abortPreparseJob, getMineruPreparseManager } from "../agent/subagents/mineru-preparse.ts";
 import { resolveSourcePath } from "../agent/tools/fs-shared.ts";
@@ -32,7 +32,7 @@ async function resolveCacheKeyCreation(
 		return { ok: false, status: 400, error: "Selected MinerU cache entry is missing or invalid." };
 	}
 
-	const { meta, markdownPath, pagesJsonPath, imagesDir } = archive;
+	const { meta, markdownPath, pagesJsonPath, imagesDir, originalPath } = archive;
 
 	let resolvedMdPath: string;
 	try {
@@ -50,6 +50,8 @@ async function resolveCacheKeyCreation(
 	}
 
 	const firstSource = sourceOverride?.sourcePath ?? meta.sourcePaths[0];
+	const archivedPdf = originalPath && isMineruPdfPath(originalPath) ? originalPath : undefined;
+	const preferredPdfPath = archivedPdf ?? firstSource;
 	const baseName = firstSource ? path.basename(firstSource, path.extname(firstSource)) : undefined;
 	const title = detectedTitle || meta.title;
 	const defaultTitle = title || baseName || "Untitled paper";
@@ -69,7 +71,7 @@ async function resolveCacheKeyCreation(
 				markdownPath,
 				pagesJsonPath,
 				...(imagesDir ? { imagesDir } : {}),
-				...(firstSource ? { pdfPath: firstSource } : {}),
+				...(preferredPdfPath ? { pdfPath: preferredPdfPath } : {}),
 				pageCount: meta.pageCount,
 				...(title ? { title } : {}),
 				tier: meta.tier,
@@ -371,9 +373,12 @@ export async function syncPaperSessionState(chatId: string): Promise<ChatRecord 
 			const mdOk = await isExistingFile(artifacts.markdownPath);
 			const pagesOk = !artifacts.pagesJsonPath || (await isExistingFile(artifacts.pagesJsonPath));
 			const imagesOk = !artifacts.imagesDir || (await isExistingDir(artifacts.imagesDir));
-			if (!mdOk || !pagesOk || !imagesOk) {
+			const pdfOk = !artifacts.pdfPath || (await isExistingFile(artifacts.pdfPath));
+			if (!mdOk || !pagesOk || !imagesOk || !pdfOk) {
 				const archive = await resolveMineruArchiveArtifacts(artifacts.cacheKey);
 				if (archive) {
+					const archivedPdf =
+						archive.originalPath && isMineruPdfPath(archive.originalPath) ? archive.originalPath : undefined;
 					stores.chatStore.savePaperState(chatId, {
 						...record.paper,
 						artifacts: {
@@ -381,6 +386,7 @@ export async function syncPaperSessionState(chatId: string): Promise<ChatRecord 
 							markdownPath: archive.markdownPath,
 							pagesJsonPath: archive.pagesJsonPath,
 							...(archive.imagesDir ? { imagesDir: archive.imagesDir } : {}),
+							...(archivedPdf ? { pdfPath: archivedPdf } : {}),
 							...(archive.meta.title && !artifacts.title ? { title: archive.meta.title } : {}),
 						},
 					});

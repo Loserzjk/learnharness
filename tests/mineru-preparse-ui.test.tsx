@@ -426,6 +426,121 @@ describe("MinerU pre-parse UI", () => {
 		assert.match(doneDuration.textContent ?? "", /1m 15s/);
 	});
 
+	it("Archives tab enables Re-parse for uploads with archived originals, shows original status, and confirms before deleting", async () => {
+		const uploadKey = `${"d".repeat(64)}_standard`;
+		const legacyKey = `${"e".repeat(64)}_flash`;
+		const reparsed: string[] = [];
+		const deleted: string[] = [];
+
+		host = document.createElement("div");
+		document.body.appendChild(host);
+		root = createRoot(host);
+
+		await act(async () => {
+			root!.render(
+				<MineruPreparseDialogBody
+					snapshot={{
+						availability: { enabled: true, available: true, tier: "standard", autoPreparse: true, preparseConcurrency: 1 },
+						jobs: [],
+						cache: [
+							{
+								cacheKey: uploadKey,
+								sha256: "d".repeat(64),
+								tier: "standard",
+								backend: "local",
+								pageCount: 8,
+								sourcePaths: [],
+								imageCount: 2,
+								title: "Uploaded Paper",
+								originalFile: "Uploaded Paper.pdf",
+								hasOriginal: true,
+								origin: "upload",
+								submittedName: "upload.pdf",
+								createdAt: "2026-12-01T00:00:00Z",
+								updatedAt: "2026-12-01T00:00:00Z",
+							},
+							{
+								cacheKey: legacyKey,
+								sha256: "e".repeat(64),
+								tier: "flash",
+								backend: "local",
+								pageCount: 3,
+								sourcePaths: [],
+								imageCount: 0,
+								hasOriginal: false,
+								createdAt: "2026-12-01T00:00:00Z",
+								updatedAt: "2026-12-01T00:00:00Z",
+							},
+						],
+					}}
+					onClose={() => {}}
+					onRefresh={async () => {}}
+					onPreparsePaths={async () => ({ ok: true })}
+					onPreparseUploads={async () => ({ ok: true })}
+					onAbortJob={async () => {}}
+					onClearFinished={async () => {}}
+					onReparseCache={async (key) => {
+						reparsed.push(key);
+						return { ok: true };
+					}}
+					onDeleteCache={async (key) => {
+						deleted.push(key);
+						return true;
+					}}
+					onOpenSettings={() => {}}
+				/>,
+			);
+		});
+
+		const archivesTab = host.querySelector<HTMLButtonElement>('[data-testid="mineru-tab-cache"]')!;
+		await act(async () => {
+			archivesTab.click();
+		});
+
+		const uploadRow = host.querySelector(`[data-testid="mineru-cache-row-${uploadKey}"]`)!;
+		assert.ok(uploadRow);
+		assert.match(uploadRow.textContent ?? "", /Original archived/i);
+
+		const uploadReparseBtn = uploadRow.querySelector<HTMLButtonElement>('[data-testid="mineru-cache-reparse"]')!;
+		assert.equal(uploadReparseBtn.disabled, false);
+		await act(async () => {
+			uploadReparseBtn.click();
+		});
+		assert.deepEqual(reparsed, [uploadKey]);
+
+		const legacyRow = host.querySelector(`[data-testid="mineru-cache-row-${legacyKey}"]`)!;
+		const legacyReparseBtn = legacyRow.querySelector<HTMLButtonElement>('[data-testid="mineru-cache-reparse"]')!;
+		assert.equal(legacyReparseBtn.disabled, true);
+
+		// Delete requires explicit confirmation warning about parsed results & archived original
+		const deleteBtn = uploadRow.querySelector<HTMLButtonElement>('[data-testid="mineru-cache-delete"]')!;
+		await act(async () => {
+			deleteBtn.click();
+		});
+		assert.deepEqual(deleted, []);
+
+		const confirmBox = host.querySelector('[data-testid="mineru-cache-delete-confirm-box"]')!;
+		assert.ok(confirmBox);
+		assert.match(confirmBox.textContent ?? "", /parsed results/i);
+		assert.match(confirmBox.textContent ?? "", /archived original/i);
+
+		const cancelBtn = host.querySelector<HTMLButtonElement>('[data-testid="mineru-cache-delete-cancel"]')!;
+		await act(async () => {
+			cancelBtn.click();
+		});
+		assert.deepEqual(deleted, []);
+		assert.equal(host.querySelector('[data-testid="mineru-cache-delete-confirm-box"]'), null);
+
+		await act(async () => {
+			uploadRow.querySelector<HTMLButtonElement>('[data-testid="mineru-cache-delete"]')!.click();
+		});
+		const confirmBtn = host.querySelector<HTMLButtonElement>('[data-testid="mineru-cache-delete-confirm"]')!;
+		await act(async () => {
+			confirmBtn.click();
+		});
+		assert.deepEqual(deleted, [uploadKey]);
+	});
+
 	it("MineruPreparseDialogBody provides Open folder and Copy path on completed Queue rows and Archives rows, with fallbackCopy", async () => {
 		const cacheKey = `${"b".repeat(64)}_standard`;
 		const archiveDir = "/data/mineru-cache/Attention Is All You Need";

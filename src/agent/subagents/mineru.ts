@@ -14,6 +14,7 @@ import {
 	isMineruSupportedPath,
 	isMineruTier,
 	isValidMineruCacheKey,
+	type MineruArchiveOrigin,
 	type MineruCacheEntrySummary,
 	type MineruProgress,
 	type MineruProgressStage,
@@ -56,6 +57,8 @@ export interface MineruCacheMeta {
 	updatedAt: string;
 	dirName?: string;
 	markdownFile?: string;
+	originalFile?: string;
+	origin?: MineruArchiveOrigin;
 	title?: string;
 	submittedName?: string;
 }
@@ -105,6 +108,7 @@ export type MineruPrepareResult =
 			markdownPath: string;
 			pagesJsonPath: string;
 			imagesDir?: string;
+			originalPath?: string;
 			meta: MineruCacheMeta;
 			pages: MineruPageEntry[];
 			markdown: string;
@@ -709,7 +713,14 @@ export async function readValidMineruCache(
 	cacheDir: string,
 	expectedSha256: string,
 	expectedTier: MineruTier,
-): Promise<{ meta: MineruCacheMeta; pages: MineruPageEntry[]; markdown: string; imagesDir?: string; markdownFile: string } | null> {
+): Promise<{
+	meta: MineruCacheMeta;
+	pages: MineruPageEntry[];
+	markdown: string;
+	imagesDir?: string;
+	markdownFile: string;
+	originalFile?: string;
+} | null> {
 	try {
 		const metaRaw = await fs.readFile(path.join(cacheDir, "meta.json"), "utf8");
 		const meta = JSON.parse(metaRaw) as MineruCacheMeta;
@@ -756,7 +767,16 @@ export async function readValidMineruCache(
 		} catch {
 			/* no images dir */
 		}
-		return { meta, pages, markdown, imagesDir, markdownFile };
+		let originalFile: string | undefined;
+		if (isSafeSingleFilename(meta.originalFile)) {
+			try {
+				const st = await fs.stat(path.join(cacheDir, meta.originalFile));
+				if (st.isFile() && st.size > 0) originalFile = meta.originalFile;
+			} catch {
+				/* archived original missing */
+			}
+		}
+		return { meta, pages, markdown, imagesDir, markdownFile, ...(originalFile ? { originalFile } : {}) };
 	} catch {
 		return null;
 	}
@@ -813,6 +833,7 @@ export interface ResolvedMineruArchiveArtifacts {
 	markdownPath: string;
 	pagesJsonPath: string;
 	imagesDir?: string;
+	originalPath?: string;
 	meta: MineruCacheMeta;
 }
 
@@ -833,6 +854,7 @@ export async function resolveMineruArchiveArtifacts(
 		markdownPath: path.join(entryDir, valid.markdownFile),
 		pagesJsonPath: path.join(entryDir, "pages.json"),
 		...(valid.imagesDir ? { imagesDir: valid.imagesDir } : {}),
+		...(valid.originalFile ? { originalPath: path.join(entryDir, valid.originalFile) } : {}),
 		meta: valid.meta,
 	};
 }
@@ -878,6 +900,9 @@ export async function listMineruCacheEntries(cacheDir?: string): Promise<MineruC
 			dirName: entry.name,
 			archiveDir: entryDir,
 			markdownFile: valid.markdownFile,
+			...(valid.originalFile ? { originalFile: valid.originalFile } : {}),
+			hasOriginal: Boolean(valid.originalFile),
+			...(valid.meta.origin ? { origin: valid.meta.origin } : {}),
 			...(valid.meta.submittedName ? { submittedName: valid.meta.submittedName } : {}),
 		});
 	}
@@ -952,6 +977,10 @@ export interface PrepareMineruOptions {
 	force?: boolean;
 	/** Record `sourcePath` in `meta.json` (true for learner filesystem paths; false for HTTP upload temp files). */
 	recordSourcePath?: boolean;
+	/** Additional sourcePaths to preserve (e.g. when re-parsing from an archived original at a new tier). */
+	seedSourcePaths?: string[];
+	/** Origin of this parse archive ("local" filesystem path or "upload" browser upload). */
+	origin?: MineruArchiveOrigin;
 	/** Original filename when `sourcePath` is a sanitized upload temp path. */
 	submittedName?: string;
 	executor?: MineruBridgeExecutor;
@@ -1060,6 +1089,7 @@ export async function prepareMineruDocument(
 				markdownPath: path.join(existingDir, cached.markdownFile),
 				pagesJsonPath: path.join(existingDir, "pages.json"),
 				...(cached.imagesDir ? { imagesDir: cached.imagesDir } : {}),
+				...(cached.originalFile ? { originalPath: path.join(existingDir, cached.originalFile) } : {}),
 				meta,
 				pages: cached.pages,
 				markdown: cached.markdown,
@@ -1122,6 +1152,7 @@ export async function prepareMineruDocument(
 						markdownPath: path.join(currentExistingDir, rechecked.markdownFile),
 						pagesJsonPath: path.join(currentExistingDir, "pages.json"),
 						...(rechecked.imagesDir ? { imagesDir: rechecked.imagesDir } : {}),
+						...(rechecked.originalFile ? { originalPath: path.join(currentExistingDir, rechecked.originalFile) } : {}),
 						meta: rechecked.meta,
 						pages: rechecked.pages,
 						markdown: rechecked.markdown,
@@ -1182,6 +1213,10 @@ export async function prepareMineruDocument(
 						/* validated below */
 					}
 				}
+				const rawExt = path.extname(submittedName) || path.extname(sourcePath);
+				const safeExt = rawExt && !/[\\/\0]/.test(rawExt) ? rawExt : "";
+				const originalFile = safeExt ? `${baseName}${safeExt}` : baseName;
+				await fs.copyFile(sourcePath, path.join(stagingDir, originalFile));
 
 				const isLegacyExisting = currentExistingDir ? path.basename(currentExistingDir) === cacheKey : false;
 				const targetDirName =
@@ -1192,8 +1227,8 @@ export async function prepareMineruDocument(
 
 				const now = new Date().toISOString();
 				const sourcePaths = recordSource
-					? Array.from(new Set([...priorSources, sourcePath]))
-					: priorSources;
+					? Array.from(new Set([...(opts.seedSourcePaths ?? []), ...priorSources, sourcePath]))
+					: Array.from(new Set([...(opts.seedSourcePaths ?? []), ...priorSources]));
 				const meta: MineruCacheMeta = {
 					version: 1,
 					sha256,
@@ -1207,13 +1242,15 @@ export async function prepareMineruDocument(
 					updatedAt: now,
 					dirName: targetDirName,
 					markdownFile,
+					originalFile,
+					origin: opts.origin ?? (recordSource ? "local" : "upload"),
 					title: baseName,
 					submittedName,
 				};
 				await fs.writeFile(path.join(stagingDir, "meta.json"), JSON.stringify(meta, null, 2), "utf8");
 
 				const stagedValid = await readValidMineruCache(stagingDir, sha256, effectiveTier);
-				if (!stagedValid) {
+				if (!stagedValid || !stagedValid.originalFile) {
 					return {
 						ok: false,
 						reason: "failed",
@@ -1247,6 +1284,7 @@ export async function prepareMineruDocument(
 					markdownPath: path.join(targetDir, finalLoaded.markdownFile),
 					pagesJsonPath: path.join(targetDir, "pages.json"),
 					...(finalLoaded.imagesDir ? { imagesDir: finalLoaded.imagesDir } : {}),
+					...(finalLoaded.originalFile ? { originalPath: path.join(targetDir, finalLoaded.originalFile) } : {}),
 					meta: finalLoaded.meta,
 					pages: finalLoaded.pages,
 					markdown: finalLoaded.markdown,

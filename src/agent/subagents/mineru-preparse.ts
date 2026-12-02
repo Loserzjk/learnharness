@@ -29,7 +29,7 @@ import {
 	listMineruCacheEntries,
 	mineruRunnerOverride,
 	prepareMineruDocument,
-	readMineruCacheEntryMeta,
+	resolveMineruArchiveArtifacts,
 	resolveMineruEnvironment,
 	type MineruBridgeExecutor,
 } from "./mineru.ts";
@@ -97,6 +97,7 @@ interface InternalPreparseJob {
 	upload: boolean;
 	force: boolean;
 	recordSourcePath: boolean;
+	seedSourcePaths?: string[];
 	tempDir?: string;
 	status: MineruPreparseStatus;
 	createdAt: string;
@@ -266,6 +267,8 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				abortSignal: job.controller.signal,
 				force: job.force,
 				recordSourcePath: job.recordSourcePath,
+				...(job.seedSourcePaths ? { seedSourcePaths: job.seedSourcePaths } : {}),
+				origin: job.upload ? "upload" : "local",
 				...(job.submittedName ? { submittedName: job.submittedName } : {}),
 				executor: deps.executor,
 				allowAmbientInTest: deps.allowAmbientInTest,
@@ -639,10 +642,72 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 	}
 
 	async function reparseCacheEntry(cacheKey: string, tier?: MineruTier): Promise<EnqueuePreparseResult> {
-		const meta = await readMineruCacheEntryMeta(cacheKey, deps.cacheDir);
-		if (!meta) {
+		const resolvedArchive = await resolveMineruArchiveArtifacts(cacheKey, deps.cacheDir);
+		if (!resolvedArchive) {
 			return { ok: false, reason: "invalid", error: "Cache entry not found." };
 		}
+		const { meta, originalPath } = resolvedArchive;
+		const settings = getSettings();
+		const availability = getAvailability();
+		if (!availability.enabled) {
+			return { ok: false, reason: "disabled", error: availability.reason! };
+		}
+		if (!availability.available) {
+			return { ok: false, reason: "unavailable", error: availability.reason! };
+		}
+		const requestedTier = tier !== undefined ? (isMineruTier(tier) ? tier : null) : meta.tier;
+		if (requestedTier === null) {
+			return { ok: false, reason: "invalid", error: "Invalid MinerU quality tier." };
+		}
+
+		// Prefer the self-contained archived original so uploads and moved/deleted local files can re-parse directly.
+		if (originalPath && isMineruSupportedPath(originalPath)) {
+			try {
+				const st = await fs.stat(originalPath);
+				if (st.isFile() && st.size > 0) {
+					const submittedName = meta.submittedName ?? path.basename(originalPath);
+					const effectiveTier = effectiveMineruTierForPath(submittedName, requestedTier);
+					const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "lh-mineru-preparse-"));
+					const safeBase = path.basename(submittedName).replace(/[^a-zA-Z0-9._-]/g, "_") || "document.bin";
+					const tmpPath = path.join(tempDir, safeBase);
+					try {
+						await fs.copyFile(originalPath, tmpPath);
+					} catch (err) {
+						await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+						return { ok: false, reason: "invalid", error: err instanceof Error ? err.message : String(err) };
+					}
+					const isUpload = meta.origin === "upload" || (meta.origin !== "local" && meta.sourcePaths.length === 0);
+					const now = new Date().toISOString();
+					const job: InternalPreparseJob = {
+						id: `preparse_${randomUUID()}`,
+						sourcePath: isUpload ? submittedName : (meta.sourcePaths[0] ?? submittedName),
+						execPath: tmpPath,
+						displayName: meta.title ?? displayNameOf(submittedName),
+						tier: effectiveTier,
+						source: "manual",
+						upload: isUpload,
+						force: true,
+						recordSourcePath: false,
+						...(!isUpload && meta.sourcePaths.length > 0 ? { seedSourcePaths: meta.sourcePaths } : {}),
+						submittedName,
+						tempDir,
+						status: "queued",
+						createdAt: now,
+						activity: `queued (${effectiveTier})`,
+						progress: { stage: "queued", label: "Queued" },
+						controller: new AbortController(),
+					};
+					jobs.push(job);
+					queue.push(job.id);
+					notifyChange();
+					pumpQueue();
+					return { ok: true, enqueued: [toSnapshot(job)], deduplicated: [], skipped: [], errors: [] };
+				}
+			} catch {
+				/* fall back to external sourcePaths below */
+			}
+		}
+
 		let policy: ResolvedFileAccessPolicy;
 		try {
 			policy = getPolicy();
@@ -656,7 +721,7 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				if (stat.isFile() && stat.size > 0 && isMineruSupportedPath(resolved)) {
 					return await enqueuePaths({
 						paths: [resolved],
-						tier: tier ?? meta.tier,
+						tier: requestedTier,
 						allowDirectories: false,
 						force: true,
 						source: "manual",

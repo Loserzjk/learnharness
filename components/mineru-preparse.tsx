@@ -567,6 +567,7 @@ export function MineruPreparseDialogBody({
 	const [dragging, setDragging] = useState(false);
 	const [notice, setNotice] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
+	const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
 	const [nowMs, setNowMs] = useState(() => Date.now());
 
 	const jobs = snapshot?.jobs ?? [];
@@ -1263,87 +1264,144 @@ export function MineruPreparseDialogBody({
 									(primary
 										? filePathLabel(primary)
 										: entry.submittedName?.trim() || `Uploaded (${entry.sha256.slice(0, 10)}…)`);
+								const hasOriginal = entry.hasOriginal === true;
+								const canReparse = canSubmit && (hasOriginal || entry.sourcePaths.length > 0);
+								const isConfirmingDelete = confirmDeleteKey === entry.cacheKey;
 								return (
 									<div
 										key={entry.cacheKey}
 										data-testid={`mineru-cache-row-${entry.cacheKey}`}
-										className="flex items-center justify-between gap-3 rounded-md border border-border/70 bg-background/60 px-3 py-2 text-xs"
+										className="flex flex-col gap-2 rounded-md border border-border/70 bg-background/60 px-3 py-2 text-xs"
 									>
-										<div className="min-w-0 flex-1">
-											<div className="flex items-center gap-1.5">
-												<span className="truncate font-medium text-foreground" title={primary ?? entry.cacheKey}>
-													{title}
-												</span>
-												<span className="rounded bg-muted px-1.5 py-0.5 font-ui text-[10px] text-muted-foreground">
-													{entry.tier}
-												</span>
-												<span className="font-ui text-[11px] text-muted-foreground">
-													{entry.pageCount} {entry.pageCount === 1 ? "page" : "pages"}
-													{entry.imageCount > 0 ? ` · ${entry.imageCount} img` : ""}
-												</span>
+										<div className="flex items-center justify-between gap-3">
+											<div className="min-w-0 flex-1">
+												<div className="flex items-center gap-1.5">
+													<span className="truncate font-medium text-foreground" title={primary ?? entry.cacheKey}>
+														{title}
+													</span>
+													<span className="rounded bg-muted px-1.5 py-0.5 font-ui text-[10px] text-muted-foreground">
+														{entry.tier}
+													</span>
+													<span className="font-ui text-[11px] text-muted-foreground">
+														{entry.pageCount} {entry.pageCount === 1 ? "page" : "pages"}
+														{entry.imageCount > 0 ? ` · ${entry.imageCount} img` : ""}
+													</span>
+													<span
+														data-testid="mineru-cache-original-status"
+														className={`rounded px-1.5 py-0.5 font-ui text-[10px] ${
+															hasOriginal
+																? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+																: "bg-muted/60 text-muted-foreground"
+														}`}
+														title={entry.originalFile ?? undefined}
+													>
+														{hasOriginal ? "Original archived" : "No archived original"}
+													</span>
+												</div>
+												<div
+													className="mt-0.5 truncate text-[11px] text-muted-foreground"
+													title={entry.sourcePaths.join("\n") || entry.cacheKey}
+												>
+													{entry.sourcePaths.length > 0
+														? entry.sourcePaths.join(", ")
+														: entry.origin === "upload"
+															? "Uploaded archive"
+															: "Uploaded file (no recorded local path)"}
+													{` · ${formatDateShort(entry.updatedAt)}`}
+												</div>
 											</div>
+											<div className="flex shrink-0 items-center gap-1">
+												<Button
+													type="button"
+													size="xs"
+													variant="outline"
+													data-testid="mineru-cache-open-folder"
+													title={entry.archiveDir ?? "Open archive folder"}
+													onClick={() => void handleOpenFolder(entry.cacheKey, entry.archiveDir)}
+												>
+													<FolderOpenIcon className="mr-1 size-3" />
+													Open folder
+												</Button>
+												<Button
+													type="button"
+													size="xs"
+													variant="ghost"
+													data-testid="mineru-cache-copy-path"
+													title={entry.archiveDir ?? entry.dirName ?? entry.cacheKey}
+													onClick={() => void handleCopyPath(entry.archiveDir ?? entry.dirName ?? entry.cacheKey)}
+												>
+													<CopyIcon className="mr-1 size-3" />
+													Copy path
+												</Button>
+												<Button
+													type="button"
+													size="xs"
+													variant="outline"
+													disabled={!canReparse}
+													title={
+														!hasOriginal && entry.sourcePaths.length === 0
+															? "No archived original or local source path available to re-parse"
+															: hasOriginal
+																? "Force re-parse from archived original"
+																: "Force re-parse from source file"
+													}
+													data-testid="mineru-cache-reparse"
+													onClick={() =>
+														void onReparseCache(entry.cacheKey, effectiveRequestedTier).then(applyResult)
+													}
+												>
+													<RotateCwIcon className="mr-1 size-3" />
+													Re-parse
+												</Button>
+												<Button
+													type="button"
+													size="xs"
+													variant="ghost"
+													aria-label={`Delete archive for ${title}`}
+													data-testid="mineru-cache-delete"
+													onClick={() => setConfirmDeleteKey(entry.cacheKey)}
+												>
+													<Trash2Icon className="size-3.5 text-muted-foreground hover:text-destructive" />
+												</Button>
+											</div>
+										</div>
+										{isConfirmingDelete && (
 											<div
-												className="mt-0.5 truncate text-[11px] text-muted-foreground"
-												title={entry.sourcePaths.join("\n") || entry.cacheKey}
+												data-testid="mineru-cache-delete-confirm-box"
+												className="flex items-center justify-between gap-2 rounded border border-destructive/40 bg-destructive/5 px-2.5 py-1.5 text-[11px] text-destructive"
 											>
-												{entry.sourcePaths.length > 0
-													? entry.sourcePaths.join(", ")
-													: "Uploaded file (no recorded local path)"}
-												{` · ${formatDateShort(entry.updatedAt)}`}
+												<span>
+													Delete archive? Both parsed results and the archived original
+													{entry.origin === "upload" || entry.sourcePaths.length === 0
+														? " (the only copy of this upload)"
+														: ""}{" "}
+													will be permanently removed.
+												</span>
+												<div className="flex shrink-0 items-center gap-1.5">
+													<Button
+														type="button"
+														size="xs"
+														variant="ghost"
+														data-testid="mineru-cache-delete-cancel"
+														onClick={() => setConfirmDeleteKey(null)}
+													>
+														Cancel
+													</Button>
+													<Button
+														type="button"
+														size="xs"
+														variant="destructive"
+														data-testid="mineru-cache-delete-confirm"
+														onClick={() => {
+															setConfirmDeleteKey(null);
+															void onDeleteCache(entry.cacheKey);
+														}}
+													>
+														Confirm delete
+													</Button>
+												</div>
 											</div>
-										</div>
-										<div className="flex shrink-0 items-center gap-1">
-											<Button
-												type="button"
-												size="xs"
-												variant="outline"
-												data-testid="mineru-cache-open-folder"
-												title={entry.archiveDir ?? "Open archive folder"}
-												onClick={() => void handleOpenFolder(entry.cacheKey, entry.archiveDir)}
-											>
-												<FolderOpenIcon className="mr-1 size-3" />
-												Open folder
-											</Button>
-											<Button
-												type="button"
-												size="xs"
-												variant="ghost"
-												data-testid="mineru-cache-copy-path"
-												title={entry.archiveDir ?? entry.dirName ?? entry.cacheKey}
-												onClick={() => void handleCopyPath(entry.archiveDir ?? entry.dirName ?? entry.cacheKey)}
-											>
-												<CopyIcon className="mr-1 size-3" />
-												Copy path
-											</Button>
-											<Button
-												type="button"
-												size="xs"
-												variant="outline"
-												disabled={!canSubmit || entry.sourcePaths.length === 0}
-												title={
-													entry.sourcePaths.length === 0
-														? "Uploaded files have no local source path to re-parse"
-														: "Force re-parse from source file"
-												}
-												data-testid="mineru-cache-reparse"
-												onClick={() =>
-													void onReparseCache(entry.cacheKey, effectiveRequestedTier).then(applyResult)
-												}
-											>
-												<RotateCwIcon className="mr-1 size-3" />
-												Re-parse
-											</Button>
-											<Button
-												type="button"
-												size="xs"
-												variant="ghost"
-												aria-label={`Delete cache for ${title}`}
-												data-testid="mineru-cache-delete"
-												onClick={() => void onDeleteCache(entry.cacheKey)}
-											>
-												<Trash2Icon className="size-3.5 text-muted-foreground hover:text-destructive" />
-											</Button>
-										</div>
+										)}
 									</div>
 								);
 							})

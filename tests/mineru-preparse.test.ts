@@ -304,7 +304,7 @@ describe("MinerU pre-parse queue manager", () => {
 		assert.match(statuses[0]?.error ?? "", /synthetic parse error/);
 		assert.equal(statuses[1]?.status, "idle");
 
-		// Upload pre-parse writes cache without sourcePaths; reparseCacheEntry refuses upload-only entry.
+		// Upload pre-parse writes cache without sourcePaths, archives original, and supports reparseCacheEntry (including tier upgrade).
 		const uploadEnq = await manager.enqueueUploadedFiles([{ name: "browser-upload.pdf", bytes: Buffer.from("%PDF-1.4 browser-bytes") }]);
 		assert.ok(uploadEnq.ok);
 		assert.equal(uploadEnq.enqueued.length, 1);
@@ -315,8 +315,31 @@ describe("MinerU pre-parse queue manager", () => {
 		const cacheList = await listMineruCacheEntries(cacheDir);
 		const uploadEntry = cacheList.find((c) => c.cacheKey === uploadedJob.cacheKey)!;
 		assert.deepEqual(uploadEntry.sourcePaths, []);
-		const reparseUpload = await manager.reparseCacheEntry(uploadEntry.cacheKey);
-		assert.equal(reparseUpload.ok, false);
+		assert.equal(uploadEntry.origin, "upload");
+		assert.equal(uploadEntry.hasOriginal, true);
+		const reparseUpload = await manager.reparseCacheEntry(uploadEntry.cacheKey, "advanced");
+		assert.equal(reparseUpload.ok, true);
+		await waitUntil(() => manager.activeActivities().length === 0);
+		const upgradedUpload = (await listMineruCacheEntries(cacheDir)).find(
+			(c) => c.sha256 === uploadEntry.sha256 && c.tier === "advanced",
+		);
+		assert.ok(upgradedUpload);
+		assert.equal(upgradedUpload.origin, "upload");
+		assert.equal(upgradedUpload.hasOriginal, true);
+
+		// Local archive re-parse succeeds even after external source file is deleted
+		const tempLocal = path.join(home, "allowed", "will-be-deleted.pdf");
+		await fs.writeFile(tempLocal, "%PDF-1.4 delete-me-after-parse");
+		const localEnq = await manager.enqueuePaths({ paths: [tempLocal], allowDirectories: false });
+		assert.ok(localEnq.ok);
+		await waitUntil(() => manager.activeActivities().length === 0);
+		const localKey = manager.listJobs().find((j) => j.id === localEnq.enqueued[0]!.id)!.cacheKey!;
+		await fs.rm(tempLocal);
+		const reparseDeleted = await manager.reparseCacheEntry(localKey);
+		assert.equal(reparseDeleted.ok, true);
+		await waitUntil(() => manager.activeActivities().length === 0);
+		const reparsedLocalJob = manager.listJobs().find((j) => j.id === (reparseDeleted.ok ? reparseDeleted.enqueued[0]!.id : ""));
+		assert.equal(reparsedLocalJob?.status, "completed");
 
 		// clearFinished drops completed/failed/aborted entries.
 		assert.ok(manager.clearFinished() >= 3);
