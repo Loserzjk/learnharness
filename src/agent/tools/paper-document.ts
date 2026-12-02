@@ -283,6 +283,6 @@ export async function loadPaperDocument(rawArtifacts: PaperArtifacts): Promise<P
 		paragraphs,
 		sections,
 		imagesDir: artifacts.imagesDir,
-		hasPdf: Boolean(artifacts.pdfPath),
+		hasPdf: artifacts.pdfPath ? await isExistingFile(artifacts.pdfPath) : false,
 	};
 }
