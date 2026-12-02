@@ -2061,7 +2061,7 @@ export function Chat({
 												<SubmittedImages images={m.parts.filter((part) => part.type === "image").map(part => ({ type: "image" as const, data: part.data as string, mimeType: part.mimeType as string }))} />
 											</div>
 									) : (
-									<Message from="assistant" className="max-w-full" data-older-transcript-row={mi < newestTurnFrom ? "" : undefined}>
+									<Message from="assistant" className="max-w-full" data-message-id={m.id} data-older-transcript-row={mi < newestTurnFrom ? "" : undefined}>
 									<MessageContent className="w-full">
 											{m.parts.map((part, pi) => {
 												if (part.pluginProblem) return <ProblemCard key={pi} part={{ ...part, state: part.state ?? "input-available", toolCallId: part.toolCallId ?? "" }} />;
@@ -2347,7 +2347,7 @@ export function Chat({
 				</Conversation>
 					);
 					return kind === "paper" && paperState?.status === "ready" ? (
-						<PaperWorkbench chatId={chatId} paperState={paperState} messages={messages}>
+						<PaperWorkbench chatId={chatId} paperState={paperState} messages={messages} rightScrollElement={transcriptElement}>
 							{conversationNode}
 						</PaperWorkbench>
 					) : (
