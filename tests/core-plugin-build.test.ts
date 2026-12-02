@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
-import { buildCorePlugins, validateCorePackages } from "../scripts/build-core-plugins.mjs";
+import { buildCorePlugins, buildCorePluginsIfNeeded, validateCorePackages } from "../scripts/build-core-plugins.mjs";
 
 function fixture(run: (root: string, calls: string[]) => void) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "lh-core-build-"));
@@ -71,3 +71,17 @@ test("all supported development/build entry points stage core packages", () => {
 	for (const command of ["dev", "build"]) assert.match(pkg.scripts[command], /npm run plugins:build-core && npm run plugins:build-authoring && next /);
 	assert.match(pkg.scripts["desktop:dev"], /npm run dev/); assert.match(pkg.scripts["desktop:dist"], /npm run build/);
 });
+
+test("incremental core plugin builder skips unchanged builds and rebuilds on input change or force", () => fixture((root) => {
+	let runs = 0;
+	const run = () => { runs++; };
+	assert.equal(buildCorePluginsIfNeeded(root, { run }), true);
+	assert.equal(runs, 2);
+	assert.equal(buildCorePluginsIfNeeded(root, { run }), false);
+	assert.equal(runs, 2, "unchanged inputs should skip rebuild");
+	fs.writeFileSync(path.join(root, "plugins", "one", "src.txt"), "changed");
+	assert.equal(buildCorePluginsIfNeeded(root, { run }), true);
+	assert.equal(runs, 4, "input change invalidates cache");
+	assert.equal(buildCorePluginsIfNeeded(root, { force: true, run }), true);
+	assert.equal(runs, 6, "force bypasses cache");
+}));

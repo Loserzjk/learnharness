@@ -251,6 +251,14 @@ test("App Server startup enables sandboxed native tools and disables configured 
 		assert.match(args, /features\.shell_tool=true/);
 		assert.match(args, /web_search="disabled"/);
 		assert.match(args, /features\.browser_use=false/);
+		assert.match(args, /features\.apps=false/);
+		assert.match(args, /features\.plugins=false/);
+		assert.match(args, /features\.plugin_sharing=false/);
+		assert.match(args, /features\.daemon_auto_start=false/);
+		assert.match(args, /features\.skill_search=false/);
+		assert.match(args, /features\.skill_mcp_dependency_install=false/);
+		assert.match(args, /features\.codex_apps_mcp_2026_07_28=false/);
+		assert.match(args, /features\.api_key_model_discovery=false/);
 		assert.deepEqual(child.requests[0]?.method, "initialize");
 		assert.deepEqual(child.requests[0]?.params, {
 			clientInfo: { name: "learnharness", title: "LearnHarness", version: "0.7.0" },
@@ -353,4 +361,45 @@ test("App Server delivers an admitted dynamic tool call and returns its result",
 		await new Promise((resolve) => setImmediate(resolve));
 		assert.deepEqual(child.responses, [{ id: "tool-1", result: { contentItems: [{ type: "inputText", text: "4" }], success: true } }]);
 	} finally { await app.close(); }
+});
+
+test("App Server startup aborts cleanly when cancelled before or during initialize", async () => {
+	const preAborted = new AbortController();
+	preAborted.abort();
+	let spawned = false;
+	await assert.rejects(
+		openCodexAppServer({
+			binary: "C:\\Codex\\codex.exe",
+			signal: preAborted.signal,
+			spawnProcess: (() => { spawned = true; return new ControlledAppServerProcess(); }) as never,
+		}),
+		/aborted/i,
+	);
+	assert.equal(spawned, false);
+
+	const midflight = new AbortController();
+	const hangingChild = new ControlledAppServerProcess();
+	(hangingChild as unknown as { handle: (m: unknown) => void }).handle = () => {};
+	hangingChild.stdin.removeAllListeners("data");
+	const opening = openCodexAppServer({
+		binary: "C:\\Codex\\codex.exe",
+		signal: midflight.signal,
+		spawnProcess: (() => hangingChild) as never,
+	});
+	midflight.abort();
+	await assert.rejects(opening, /closed|exited/i);
+	assert.ok(hangingChild.killed.includes("SIGTERM"));
+});
+
+test("App Server close settles promptly on exit even if close is delayed by inherited pipes", async () => {
+	const child = new ControlledAppServerProcess();
+	child.kill = (signal = "SIGTERM") => {
+		child.killed.push(signal);
+		child.emit("exit", 0, signal);
+		return true;
+	};
+	const app = await openCodexAppServer({ binary: "C:\\Codex\\codex.exe", spawnProcess: (() => child) as never });
+	const start = Date.now();
+	await app.close();
+	assert.ok(Date.now() - start < 100, "close should not wait for SIGKILL grace timer after child exits");
 });

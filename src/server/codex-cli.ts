@@ -13,13 +13,13 @@ type RuntimeProbeResult = { status: CodexInstallationStatus; models: CodexAppMod
 type CodexRuntimeDeps = {
 	findBinary: () => string | null;
 	readVersion: ReadCodexVersion;
-	openAppServer: (binary: string) => Promise<CodexAppServer>;
+	openAppServer: (binary: string, signal?: AbortSignal) => Promise<CodexAppServer>;
 };
 
 const defaultRuntimeDeps: CodexRuntimeDeps = {
 	findBinary: getCodexBinary,
 	readVersion: readCodexVersion,
-	openAppServer: (binary) => openCodexAppServer({ binary }),
+	openAppServer: (binary, signal) => openCodexAppServer({ binary, signal }),
 };
 const MINIMUM_CODEX_VERSION = "0.171.0";
 const STATUS_KEY = Symbol.for("lh.codex-cli-runtime-status");
@@ -28,6 +28,7 @@ type CodexStatusSession = {
 	probeRequired: boolean;
 	cycle: number;
 	probePromise?: Promise<CodexCliRuntimeStatus>;
+	probeAbort?: AbortController;
 };
 const statusGlobal = globalThis as typeof globalThis & { [STATUS_KEY]?: CodexStatusSession };
 
@@ -46,7 +47,7 @@ function statusSession(): CodexStatusSession {
 	return statusGlobal[STATUS_KEY] ??= { status: initialCodexStatus(), probeRequired: true, cycle: 0 };
 }
 
-export type CodexStatusProbe = () => Promise<RuntimeProbeResult>;
+export type CodexStatusProbe = (signal?: AbortSignal) => Promise<RuntimeProbeResult>;
 
 /** A testable session seam for the status route. Checks probe only the local
  * app-server and catalog; provider connectivity is updated by real stream
@@ -59,6 +60,8 @@ export function createCodexCliStatusSession(
 	const clearDisabled = (): CodexCliRuntimeStatus => {
 		session.cycle++;
 		session.probeRequired = true;
+		session.probeAbort?.abort();
+		session.probeAbort = undefined;
 		session.probePromise = undefined;
 		publishModels([]);
 		session.status = { ...initialCodexStatus(), state: "disabled" };
@@ -97,12 +100,15 @@ export function createCodexCliStatusSession(
 
 	const probe = (inspect: CodexStatusProbe): Promise<CodexCliRuntimeStatus> => {
 		const probeCycle = ++session.cycle;
+		session.probeAbort?.abort();
+		const probeAbort = new AbortController();
+		session.probeAbort = probeAbort;
 		session.status = { ...session.status, providerConnectivity: "unverified", lastRequestError: null, checking: true };
 		const pending = (async () => {
 			let result: RuntimeProbeResult;
 			try {
 				initAuthEnv();
-				result = await inspect();
+				result = await inspect(probeAbort.signal);
 			} catch {
 				result = {
 					status: { state: "protocol-incompatible", version: null, minimumVersion: MINIMUM_CODEX_VERSION, message: "Codex App Server check failed. Check the CLI installation and try again." },
@@ -125,6 +131,7 @@ export function createCodexCliStatusSession(
 		session.probePromise = pending;
 		const clearProbe = () => {
 			if (session.probePromise === pending) session.probePromise = undefined;
+			if (session.probeAbort === probeAbort) session.probeAbort = undefined;
 		};
 		void pending.then(clearProbe, clearProbe);
 		return pending;
@@ -132,7 +139,7 @@ export function createCodexCliStatusSession(
 
 	return {
 		get: () => ({ ...session.status }),
-		read: async (enabled: boolean, inspect: CodexStatusProbe = inspectCodexRuntime): Promise<CodexCliRuntimeStatus> => {
+		read: async (enabled: boolean, inspect: CodexStatusProbe = (signal) => inspectCodexRuntime(defaultRuntimeDeps, signal)): Promise<CodexCliRuntimeStatus> => {
 			if (!enabled) return clearDisabled();
 			if (session.probeRequired) {
 				session.probeRequired = false;
@@ -141,7 +148,7 @@ export function createCodexCliStatusSession(
 			if (session.status.checking && session.probePromise) return session.probePromise;
 			return { ...session.status };
 		},
-		checkAgain: async (enabled: boolean, inspect: CodexStatusProbe = inspectCodexRuntime): Promise<CodexCliRuntimeStatus> => {
+		checkAgain: async (enabled: boolean, inspect: CodexStatusProbe = (signal) => inspectCodexRuntime(defaultRuntimeDeps, signal)): Promise<CodexCliRuntimeStatus> => {
 			if (!enabled) return clearDisabled();
 			session.probeRequired = false;
 			return probe(inspect);
@@ -185,14 +192,22 @@ function probeFailureMessage(error: unknown): string {
 
 /** One local-only check for installation, required protocol behavior, and a
  * complete model catalog. It never reads or writes LearnHarness keys. */
-export async function inspectCodexRuntime(deps: CodexRuntimeDeps = defaultRuntimeDeps): Promise<RuntimeProbeResult> {
+export async function inspectCodexRuntime(
+	deps: CodexRuntimeDeps = defaultRuntimeDeps,
+	signal?: AbortSignal,
+): Promise<RuntimeProbeResult> {
 	const binary = deps.findBinary();
-	const install = await inspectCodexInstallation(() => binary, deps.readVersion);
-	if (!binary || install.state === "not-found") return { status: { ...install, state: "not-found", version: null }, models: [] };
+	if (!binary) {
+		return { status: { state: "not-found", version: null, minimumVersion: MINIMUM_CODEX_VERSION }, models: [] };
+	}
 
+	const installPromise = inspectCodexInstallation(() => binary, deps.readVersion);
 	let app: CodexAppServer | undefined;
+	const onAbort = () => { void app?.close(); };
+	signal?.addEventListener("abort", onAbort, { once: true });
 	try {
-		app = await deps.openAppServer(binary);
+		const [install, opened] = await Promise.all([installPromise, deps.openAppServer(binary, signal)]);
+		app = opened;
 		const compatibility = await app.probeCompatibility();
 		if (!compatibility.ephemeralThread || !compatibility.dynamicTools || !compatibility.cancellation) {
 			return { status: { ...install, state: "protocol-incompatible", message: "Codex App Server is missing a required LearnHarness runtime capability." }, models: [] };
@@ -202,11 +217,15 @@ export async function inspectCodexRuntime(deps: CodexRuntimeDeps = defaultRuntim
 			models: compatibility.models,
 		};
 	} catch (error) {
+		const install = await installPromise.catch(
+			(): CodexInstallationStatus => ({ state: "version-unchecked", version: null, minimumVersion: MINIMUM_CODEX_VERSION }),
+		);
 		return {
 			status: { ...install, state: "protocol-incompatible", message: probeFailureMessage(error) },
 			models: [],
 		};
 	} finally {
+		signal?.removeEventListener("abort", onAbort);
 		await app?.close();
 	}
 }
@@ -242,14 +261,14 @@ export async function codexCliInstallationStatus(
 }
 
 export async function readCodexCliStatus(
-	inspect: CodexStatusProbe = inspectCodexRuntime,
+	inspect: CodexStatusProbe = (signal) => inspectCodexRuntime(defaultRuntimeDeps, signal),
 	enabled = codexCliEnabled,
 ): Promise<CodexCliRuntimeStatus> {
 	return codexStatusSession.read(enabled(), inspect);
 }
 
 export async function checkCodexCliAgain(
-	inspect: CodexStatusProbe = inspectCodexRuntime,
+	inspect: CodexStatusProbe = (signal) => inspectCodexRuntime(defaultRuntimeDeps, signal),
 	enabled = codexCliEnabled,
 ): Promise<CodexCliRuntimeStatus> {
 	return codexStatusSession.checkAgain(enabled(), inspect);
@@ -261,6 +280,9 @@ export function codexCliSettingsChanged(enabled: boolean): void {
 	const session = statusSession();
 	session.cycle++;
 	session.probeRequired = true;
+	session.probeAbort?.abort();
+	session.probeAbort = undefined;
+	session.probePromise = undefined;
 	setCodexModels([]);
 	session.status = { ...initialCodexStatus(), state: enabled ? "version-unchecked" : "disabled" };
 }
