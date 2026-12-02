@@ -19,6 +19,11 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
 			language: chat.paper.artifacts.language,
 			excerptStats,
 		});
+		// Formal guided-reading excerpts (`paper_bilingual_excerpt`) override on-demand translations.
+		const translations: Record<string, string> = {
+			...(chat.paper.translations ?? {}),
+			...excerptStats.translations,
+		};
 
 		return Response.json({
 			title: doc.title,
@@ -27,7 +32,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
 			bilingual,
 			sections: doc.sections,
 			paragraphs: doc.paragraphs,
-			translations: excerptStats.translations,
+			translations,
 		});
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);

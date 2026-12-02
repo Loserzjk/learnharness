@@ -69,6 +69,8 @@ export interface PaperSessionState {
 	jobId?: string;
 	artifacts?: PaperArtifacts;
 	outline?: PaperOutline;
+	/** On-demand paragraph translations keyed by paragraphId (`p1`, `p2`, ...). */
+	translations?: Record<string, string>;
 }
 
 /** One persisted native session under data/chats/<id>.json. Messages retain
