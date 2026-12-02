@@ -30,6 +30,22 @@ describe("CitationChip", () => {
 		assert.equal(document.querySelector('button[aria-label="Add comment to citation"]'), null);
 		assert.ok(document.querySelector('[data-testid="citation-chip"]'));
 	});
+
+	it("shows clear paper provenance badge (¶34 · p. 4) in composer and transcript chips", () => {
+		const paperCitation: TutorCitation = {
+			...citation,
+			messageId: "paper_p34",
+			sourceType: "paper",
+			paragraphIndex: 34,
+			page: 4,
+		};
+		for (const variant of ["composer", "transcript"] as const) {
+			const document = documentFor(<CitationChip citation={paperCitation} variant={variant} />);
+			const badge = document.querySelector('[data-testid="citation-provenance"]');
+			assert.ok(badge, `expected provenance badge for ${variant}`);
+			assert.equal(badge.textContent, "¶34 · p. 4");
+		}
+	});
 });
 
 describe("CitationQuoteCard", () => {

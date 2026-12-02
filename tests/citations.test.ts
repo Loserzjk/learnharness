@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
-	CITATION_MAX_TEXT_LENGTH, citationLabel, citationsToReadableText, collectCitations, createTextSelector,
+	CITATION_MAX_TEXT_LENGTH, citationLabel, citationProvenanceLabel, citationsToReadableText, collectCitations, createTextSelector,
 	expandCitationsForModel, findCitationText, parseCitationHref, serializeCitation, withCitationComment,
 	type TutorCitation,
 } from "../src/core/citations.ts";
@@ -123,5 +123,71 @@ describe("text selector", () => {
 		const after = createTextSelector("yz" + "😀".repeat(20), 0, 1)!;
 		assert.equal(after.suffix.length, 31);
 		assert.doesNotMatch(after.suffix, /[\uD800-\uDBFF]$/);
+	});
+});
+
+describe("paper citations", () => {
+	const paperQuote: TutorCitation = {
+		version: 1,
+		chatId: "chat_paper_1",
+		messageId: "paper_p34",
+		text: "Self-attention connects all positions with O(1) sequential operations.",
+		start: 0,
+		end: 68,
+		prefix: "",
+		suffix: "",
+		sourceType: "paper",
+		paragraphIndex: 34,
+		page: 4,
+	};
+
+	it("round-trips paper paragraph and page provenance", () => {
+		const withComment = { ...paperQuote, comment: "Why O(1)?" };
+		assert.deepEqual(parseCitationHref(hrefOf(serializeCitation(withComment))), withComment);
+
+		const pdfPageOnly: TutorCitation = {
+			...paperQuote,
+			messageId: "paper_page_4",
+			paragraphIndex: undefined,
+			page: 4,
+		};
+		const parsedPdf = parseCitationHref(hrefOf(serializeCitation(pdfPageOnly)));
+		assert.equal(parsedPdf?.sourceType, "paper");
+		assert.equal(parsedPdf?.paragraphIndex, undefined);
+		assert.equal(parsedPdf?.page, 4);
+	});
+
+	it("rejects malformed paper provenance query params", () => {
+		const good = hrefOf(serializeCitation(paperQuote));
+		const transcript = hrefOf(serializeCitation(base));
+		for (const bad of [
+			good.replace("source=paper", "source=other"),
+			good.replace("paragraph=34", "paragraph=0"),
+			good.replace("page=4", "page=-2"),
+			`${transcript}&paragraph=3`,
+		]) {
+			assert.equal(parseCitationHref(bad), null, bad);
+		}
+	});
+
+	it("formats clear provenance labels", () => {
+		assert.equal(citationProvenanceLabel(base), null);
+		assert.equal(citationProvenanceLabel(paperQuote), "¶34 · p. 4");
+		assert.equal(citationProvenanceLabel({ ...paperQuote, page: undefined }), "¶34");
+		assert.equal(citationProvenanceLabel({ ...paperQuote, paragraphIndex: undefined }), "p. 4");
+	});
+
+	it("expands paper quote, provenance, and comment for the model and readable text", () => {
+		const link = serializeCitation({ ...paperQuote, comment: "Compare with RNN" });
+		const expanded = expandCitationsForModel(`Explain ${link}`);
+		assert.match(expanded, /"source": "paper"/);
+		assert.match(expanded, /"paragraph": 34/);
+		assert.match(expanded, /"page": 4/);
+		assert.match(expanded, /"comment": "Compare with RNN"/);
+		assert.match(expanded, /"text": "Self-attention connects all positions with O\(1\) sequential operations\."/);
+
+		const readable = citationsToReadableText(`See ${link}`);
+		assert.match(readable, /> Paper quote \(¶34 · p\. 4\):/);
+		assert.match(readable, /Comment: Compare with RNN/);
 	});
 });

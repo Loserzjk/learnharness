@@ -248,11 +248,27 @@ export function parseSideAnchor(raw: unknown): SideChatAnchor {
 		throw new SideChatInputError("anchor.blockIndex must be a non-negative integer");
 	}
 	if (typeof a.blockText !== "string" || !a.blockText.trim()) throw new SideChatInputError("anchor.blockText must be non-empty");
+	if (a.sourceType !== undefined && a.sourceType !== "transcript" && a.sourceType !== "paper") {
+		throw new SideChatInputError("anchor.sourceType is invalid");
+	}
+	if (a.paragraphId !== undefined && (typeof a.paragraphId !== "string" || !ID_RE.test(a.paragraphId))) {
+		throw new SideChatInputError("anchor.paragraphId is invalid");
+	}
+	if (a.paragraphIndex !== undefined && (typeof a.paragraphIndex !== "number" || !Number.isSafeInteger(a.paragraphIndex) || a.paragraphIndex < 1)) {
+		throw new SideChatInputError("anchor.paragraphIndex must be a positive integer");
+	}
+	if (a.page !== undefined && (typeof a.page !== "number" || !Number.isSafeInteger(a.page) || a.page < 1)) {
+		throw new SideChatInputError("anchor.page must be a positive integer");
+	}
 	return {
 		messageId: a.messageId,
 		partId: a.partId,
 		blockIndex: a.blockIndex,
 		blockText: clip(a.blockText, SIDE_QUOTE_MAX_CHARS),
+		...(a.sourceType ? { sourceType: a.sourceType } : {}),
+		...(typeof a.paragraphId === "string" ? { paragraphId: a.paragraphId } : {}),
+		...(typeof a.paragraphIndex === "number" ? { paragraphIndex: a.paragraphIndex } : {}),
+		...(typeof a.page === "number" ? { page: a.page } : {}),
 	};
 }
 
@@ -594,16 +610,18 @@ function quoteBlocks(quotes: readonly string[] | undefined): string {
  * user turn; earlier answers replay as assistant turns (a failed or
  * stopped answer keeps its partial text plus a note, so roles alternate).
  */
-export function sideChatModelTurns(thread: SideChatThread, lessonDocument: string): SideModelTurn[] {
+export function sideChatModelTurns(thread: SideChatThread, lessonDocument: string, paperContext?: string): SideModelTurn[] {
 	const turns: SideModelTurn[] = [];
 	thread.messages.forEach((message, i) => {
 		if (message.role === "user") {
 			const parts: string[] = [];
 			if (i === 0) {
-				parts.push(
-					`<lesson>\n${lessonDocument || "(The session has no teaching content yet.)"}\n</lesson>`,
-					`The learner opened this side question on the following passage of the lesson:\n\n<passage>\n${thread.anchor.blockText}\n</passage>`,
-				);
+				parts.push(`<lesson>\n${lessonDocument || "(The session has no teaching content yet.)"}\n</lesson>`);
+				if (paperContext?.trim()) {
+					parts.push(`<paper_context>\n${paperContext.trim()}\n</paper_context>`);
+				}
+				const origin = thread.anchor.sourceType === "paper" ? "paper" : "lesson";
+				parts.push(`The learner opened this side question on the following passage of the ${origin}:\n\n<passage>\n${thread.anchor.blockText}\n</passage>`);
 			}
 			const quotes = quoteBlocks(message.quotes);
 			if (quotes) parts.push(`The learner highlighted:\n\n${quotes}`);

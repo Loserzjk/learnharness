@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { PanelLeftOpenIcon } from "lucide-react";
-import type { LhViewMessage, PaperSessionState } from "@/src/core";
+import type { LhViewMessage, PaperSessionState, TutorCitation } from "@/src/core";
 import {
 	PaperWorkbenchContext,
 	extractShowImageTurnsFromUiMessages,
@@ -78,10 +78,22 @@ interface PaperWorkbenchProps {
 	paperState: PaperSessionState;
 	messages: ReadonlyArray<LhViewMessage>;
 	children: ReactNode;
+	rightOverlay?: ReactNode;
 	pdfLoader?: PdfDocumentLoader;
+	onRegisterLeftPane?: (element: HTMLElement | null) => void;
+	onRegisterCitationLocator?: (locator: ((citation: TutorCitation) => boolean) | null) => void;
 }
 
-export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoader }: PaperWorkbenchProps) {
+export function PaperWorkbench({
+	chatId,
+	paperState,
+	messages,
+	children,
+	rightOverlay,
+	pdfLoader,
+	onRegisterLeftPane,
+	onRegisterCitationLocator,
+}: PaperWorkbenchProps) {
 	const rootRef = useRef<HTMLDivElement | null>(null);
 	const leftPaneRef = useRef<HTMLDivElement | null>(null);
 	const leftScrollRef = useRef<HTMLDivElement | null>(null);
@@ -442,6 +454,49 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 		[doc?.hasPdf, doc?.paragraphs, handleToggleCollapse, isNarrow, leftCollapsed, readerViewMode],
 	);
 
+	const locatePaperCitation = useCallback(
+		(citation: TutorCitation): boolean => {
+			if (citation.sourceType !== "paper") return false;
+			if (citation.paragraphIndex && citation.paragraphIndex > 0) {
+				locateParagraphRange(citation.paragraphIndex, citation.paragraphIndex);
+				return true;
+			}
+			if (citation.page && citation.page > 0) {
+				if (doc?.hasPdf && readerViewMode === "pdf") {
+					jumpToPdfPage(citation.page);
+					return true;
+				}
+				const para = doc?.paragraphs.find((p) => p.page === citation.page);
+				if (para) {
+					locateParagraphRange(para.index, para.index);
+					return true;
+				}
+				if (doc?.hasPdf) {
+					jumpToPdfPage(citation.page);
+					return true;
+				}
+			}
+			return false;
+		},
+		[doc?.hasPdf, doc?.paragraphs, jumpToPdfPage, locateParagraphRange, readerViewMode],
+	);
+
+	useEffect(() => {
+		onRegisterCitationLocator?.(locatePaperCitation);
+		return () => onRegisterCitationLocator?.(null);
+	}, [locatePaperCitation, onRegisterCitationLocator]);
+
+	useEffect(() => {
+		onRegisterLeftPane?.(leftCollapsed && !isNarrow ? null : leftPaneRef.current);
+		return () => onRegisterLeftPane?.(null);
+	}, [isNarrow, leftCollapsed, narrowTab, onRegisterLeftPane]);
+
+	useEffect(() => {
+		if (isNarrow && rightOverlay) {
+			setNarrowTab("chat");
+		}
+	}, [isNarrow, rightOverlay]);
+
 	const handleStageResizePointerDown = useCallback(
 		(e: React.PointerEvent<HTMLDivElement>) => {
 			const container = leftPaneRef.current;
@@ -671,6 +726,7 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 							className={cn("relative min-h-0 min-w-0 flex-1 flex-col", narrowTab === "chat" ? "flex" : "hidden")}
 						>
 							{children}
+							{rightOverlay}
 						</div>
 					</>
 				) : (
@@ -719,6 +775,7 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 								</button>
 							)}
 							{children}
+							{rightOverlay}
 						</section>
 					</div>
 				)}
