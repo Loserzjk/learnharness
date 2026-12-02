@@ -36,28 +36,54 @@ const MIN_STAGE_HEIGHT_PERCENT = 22;
 const MAX_STAGE_HEIGHT_PERCENT = 75;
 const NARROW_BREAKPOINT = 960;
 
-function readStoredStageHeight(): number {
+function readStoredClampedNumber(key: string, fallback: number, min: number, max: number): number {
 	try {
-		const raw = window.localStorage.getItem(STAGE_HEIGHT_STORAGE_KEY);
-		if (!raw) return DEFAULT_STAGE_HEIGHT_PERCENT;
+		const raw = window.localStorage.getItem(key);
+		if (!raw) return fallback;
 		const parsed = Number.parseFloat(raw);
-		if (!Number.isFinite(parsed)) return DEFAULT_STAGE_HEIGHT_PERCENT;
-		return Math.min(MAX_STAGE_HEIGHT_PERCENT, Math.max(MIN_STAGE_HEIGHT_PERCENT, parsed));
+		if (!Number.isFinite(parsed)) return fallback;
+		return Math.min(max, Math.max(min, parsed));
 	} catch {
-		return DEFAULT_STAGE_HEIGHT_PERCENT;
+		return fallback;
 	}
 }
 
-function readStoredSplit(): number {
-	try {
-		const raw = window.localStorage.getItem(SPLIT_STORAGE_KEY);
-		if (!raw) return DEFAULT_SPLIT_PERCENT;
-		const parsed = Number.parseFloat(raw);
-		if (!Number.isFinite(parsed)) return DEFAULT_SPLIT_PERCENT;
-		return Math.min(MAX_SPLIT_PERCENT, Math.max(MIN_SPLIT_PERCENT, parsed));
-	} catch {
-		return DEFAULT_SPLIT_PERCENT;
-	}
+function startPointerResize(
+	e: React.PointerEvent<HTMLDivElement>,
+	opts: {
+		container: HTMLElement | null;
+		axis: "x" | "y";
+		initialValue: number;
+		min: number;
+		max: number;
+		storageKey: string;
+		onUpdate: (next: number) => void;
+	},
+): void {
+	if (!opts.container) return;
+	e.preventDefault();
+	const rect = opts.container.getBoundingClientRect();
+	const size = opts.axis === "x" ? rect?.width : rect?.height;
+	if (!rect || !size || size <= 0) return;
+
+	let latest = opts.initialValue;
+	const onMove = (ev: PointerEvent) => {
+		const offset = opts.axis === "x" ? ev.clientX - rect.left : ev.clientY - rect.top;
+		const pct = (offset / size) * 100;
+		latest = Math.round(Math.min(opts.max, Math.max(opts.min, pct)) * 10) / 10;
+		opts.onUpdate(latest);
+	};
+	const onUp = () => {
+		window.removeEventListener("pointermove", onMove);
+		window.removeEventListener("pointerup", onUp);
+		try {
+			window.localStorage.setItem(opts.storageKey, String(latest));
+		} catch {
+			// Ignore storage failures
+		}
+	};
+	window.addEventListener("pointermove", onMove);
+	window.addEventListener("pointerup", onUp);
 }
 
 function readStoredCollapsed(): boolean {
@@ -119,7 +145,9 @@ export function PaperWorkbench({
 	const [fetchNonce, setFetchNonce] = useState(0);
 
 	const [splitPercent, setSplitPercent] = useState<number>(() =>
-		typeof window !== "undefined" ? readStoredSplit() : DEFAULT_SPLIT_PERCENT,
+		typeof window !== "undefined"
+			? readStoredClampedNumber(SPLIT_STORAGE_KEY, DEFAULT_SPLIT_PERCENT, MIN_SPLIT_PERCENT, MAX_SPLIT_PERCENT)
+			: DEFAULT_SPLIT_PERCENT,
 	);
 	const [leftCollapsed, setLeftCollapsed] = useState<boolean>(() =>
 		typeof window !== "undefined" ? readStoredCollapsed() : false,
@@ -146,7 +174,14 @@ export function PaperWorkbench({
 	const [stageLocked, setStageLocked] = useState(false);
 	const [queuedNotice, setQueuedNotice] = useState<string | null>(null);
 	const [stageHeightPercent, setStageHeightPercent] = useState<number>(() =>
-		typeof window !== "undefined" ? readStoredStageHeight() : DEFAULT_STAGE_HEIGHT_PERCENT,
+		typeof window !== "undefined"
+			? readStoredClampedNumber(
+					STAGE_HEIGHT_STORAGE_KEY,
+					DEFAULT_STAGE_HEIGHT_PERCENT,
+					MIN_STAGE_HEIGHT_PERCENT,
+					MAX_STAGE_HEIGHT_PERCENT,
+				)
+			: DEFAULT_STAGE_HEIGHT_PERCENT,
 	);
 	const [readerViewMode, setReaderViewMode] = useState<PaperReaderViewMode>("structured");
 	const [bilingualDisplayMode, setBilingualDisplayMode] = useState<BilingualDisplayMode>("bilingual");
@@ -361,29 +396,15 @@ export function PaperWorkbench({
 
 	const handleResizePointerDown = useCallback(
 		(e: React.PointerEvent<HTMLDivElement>) => {
-			const container = rootRef.current;
-			if (!container) return;
-			e.preventDefault();
-			const rect = container.getBoundingClientRect();
-			if (!rect || rect.width <= 0) return;
-
-			let latest = splitPercent;
-			const onMove = (ev: PointerEvent) => {
-				const pct = ((ev.clientX - rect.left) / rect.width) * 100;
-				latest = Math.round(Math.min(MAX_SPLIT_PERCENT, Math.max(MIN_SPLIT_PERCENT, pct)) * 10) / 10;
-				setSplitPercent(latest);
-			};
-			const onUp = () => {
-				window.removeEventListener("pointermove", onMove);
-				window.removeEventListener("pointerup", onUp);
-				try {
-					window.localStorage.setItem(SPLIT_STORAGE_KEY, String(latest));
-				} catch {
-					// Ignore storage failures
-				}
-			};
-			window.addEventListener("pointermove", onMove);
-			window.addEventListener("pointerup", onUp);
+			startPointerResize(e, {
+				container: rootRef.current,
+				axis: "x",
+				initialValue: splitPercent,
+				min: MIN_SPLIT_PERCENT,
+				max: MAX_SPLIT_PERCENT,
+				storageKey: SPLIT_STORAGE_KEY,
+				onUpdate: setSplitPercent,
+			});
 		},
 		[splitPercent],
 	);
@@ -610,30 +631,15 @@ export function PaperWorkbench({
 
 	const handleStageResizePointerDown = useCallback(
 		(e: React.PointerEvent<HTMLDivElement>) => {
-			const container = leftPaneRef.current;
-			if (!container) return;
-			e.preventDefault();
-			const rect = container.getBoundingClientRect();
-			if (!rect || rect.height <= 0) return;
-
-			let latest = stageHeightPercent;
-			const onMove = (ev: PointerEvent) => {
-				const pct = ((ev.clientY - rect.top) / rect.height) * 100;
-				latest =
-					Math.round(Math.min(MAX_STAGE_HEIGHT_PERCENT, Math.max(MIN_STAGE_HEIGHT_PERCENT, pct)) * 10) / 10;
-				setStageHeightPercent(latest);
-			};
-			const onUp = () => {
-				window.removeEventListener("pointermove", onMove);
-				window.removeEventListener("pointerup", onUp);
-				try {
-					window.localStorage.setItem(STAGE_HEIGHT_STORAGE_KEY, String(latest));
-				} catch {
-					// Ignore storage failures
-				}
-			};
-			window.addEventListener("pointermove", onMove);
-			window.addEventListener("pointerup", onUp);
+			startPointerResize(e, {
+				container: leftPaneRef.current,
+				axis: "y",
+				initialValue: stageHeightPercent,
+				min: MIN_STAGE_HEIGHT_PERCENT,
+				max: MAX_STAGE_HEIGHT_PERCENT,
+				storageKey: STAGE_HEIGHT_STORAGE_KEY,
+				onUpdate: setStageHeightPercent,
+			});
 		},
 		[stageHeightPercent],
 	);

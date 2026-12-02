@@ -1,7 +1,13 @@
 "use client";
 
 import { createContext, useContext } from "react";
-import { parseBilingualExcerptDetails, type LhViewMessage, type ShowImageDetails } from "@/src/core";
+import {
+	aggregatePaperExcerpts,
+	parseBilingualExcerptDetails,
+	type BilingualExcerptDetails,
+	type LhViewMessage,
+	type ShowImageDetails,
+} from "@/src/core";
 
 export interface PaperWorkbenchParagraph {
 	index: number;
@@ -102,10 +108,7 @@ export function extractTranslationsFromUiMessages(messages: ReadonlyArray<LhView
 	latestExcerptTurnKey: string | null;
 	latestExcerptRange: { start: number; end: number } | null;
 } {
-	const translations: Record<string, string> = {};
-	let hasExcerpt = false;
-	let anyBilingual = false;
-	let allNonBilingual = true;
+	const excerpts: BilingualExcerptDetails[] = [];
 	let latestExcerptTurnKey: string | null = null;
 	let latestExcerptRange: { start: number; end: number } | null = null;
 
@@ -115,26 +118,14 @@ export function extractTranslationsFromUiMessages(messages: ReadonlyArray<LhView
 			if (p.type !== "tool-paper_bilingual_excerpt" || p.state !== "output-available") continue;
 			const parsed = parseBilingualExcerptDetails(p.output);
 			if (!parsed) continue;
-			hasExcerpt = true;
+			excerpts.push(parsed);
 			latestExcerptRange = { start: parsed.paragraphStart, end: parsed.paragraphEnd };
 			latestExcerptTurnKey = `${msg.id}:${p.toolCallId ?? partIdx}:${parsed.paragraphStart}-${parsed.paragraphEnd}`;
-			if (parsed.bilingual) {
-				anyBilingual = true;
-				allNonBilingual = false;
-			}
-			for (const item of parsed.items) {
-				if (typeof item.translation === "string" && item.translation.trim().length > 0) {
-					translations[item.id] = item.translation;
-				}
-			}
 		}
 	}
 
 	return {
-		translations,
-		hasExcerpt,
-		anyBilingual,
-		allNonBilingual: hasExcerpt && allNonBilingual,
+		...aggregatePaperExcerpts(excerpts),
 		latestExcerptTurnKey,
 		latestExcerptRange,
 	};

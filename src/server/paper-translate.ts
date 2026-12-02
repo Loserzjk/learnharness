@@ -10,6 +10,7 @@ import type { ChatRecord } from "../core/contracts.ts";
 import type { ChatStore, SettingsStore } from "../core/ports.ts";
 import { providerKeyPresent } from "./keys.ts";
 import { refreshConnectionCatalog } from "./model-catalog.ts";
+import { paperErrorResponse } from "./paper-errors.ts";
 import { stores } from "./stores.ts";
 
 export interface PaperTranslateRequestBody {
@@ -160,14 +161,7 @@ export function createPaperTranslateService(deps: PaperTranslateDeps) {
 			try {
 				doc = await loadPaperDocument(chat.paper.artifacts);
 			} catch (err) {
-				const message = err instanceof Error ? err.message : String(err);
-				if (/access denied|blocked|not allowed|restricted/i.test(message)) {
-					return Response.json({ error: message }, { status: 403 });
-				}
-				if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-					return Response.json({ error: "Paper markdown file not found" }, { status: 404 });
-				}
-				return Response.json({ error: message }, { status: 500 });
+				return paperErrorResponse(err, "Paper markdown file not found");
 			}
 
 			const byId = new Map(doc.paragraphs.map((p) => [p.id, p]));

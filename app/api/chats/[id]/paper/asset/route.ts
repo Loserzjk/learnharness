@@ -5,6 +5,7 @@ import { isWithin, realSourcePath } from "@/src/agent/tools/file-access.ts";
 import { resolveSourcePath } from "@/src/agent/tools/fs-shared.ts";
 import { relocatePaperArtifactsIfStale } from "@/src/agent/tools/paper-document.ts";
 import { isMineruPdfPath, isValidMineruCacheKey } from "@/src/core/mineru.ts";
+import { paperErrorResponse } from "@/src/server/paper-errors.ts";
 import { chatStore } from "@/src/store/chats.ts";
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
@@ -111,14 +112,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
 				},
 			});
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			if (/access denied|blocked|not allowed|restricted/i.test(message)) {
-				return Response.json({ error: message }, { status: 403 });
-			}
-			if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-				return Response.json({ error: "PDF asset not found" }, { status: 404 });
-			}
-			return Response.json({ error: message }, { status: 500 });
+			return paperErrorResponse(err, "PDF asset not found");
 		}
 	}
 
@@ -151,13 +145,6 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
 			},
 		});
 	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		if (/access denied|blocked|not allowed|restricted/i.test(message)) {
-			return Response.json({ error: message }, { status: 403 });
-		}
-		if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-			return Response.json({ error: "Image asset not found" }, { status: 404 });
-		}
-		return Response.json({ error: message }, { status: 500 });
+		return paperErrorResponse(err, "Image asset not found");
 	}
 }
