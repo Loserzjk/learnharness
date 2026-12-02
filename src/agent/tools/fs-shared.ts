@@ -222,6 +222,8 @@ export function isAuthorizedMineruCachePath(
 			tier?: unknown;
 			parser?: unknown;
 			markdownFile?: unknown;
+			originalFile?: unknown;
+			origin?: unknown;
 			sourcePaths?: unknown;
 		};
 		if (
@@ -234,15 +236,20 @@ export function isAuthorizedMineruCachePath(
 			return false;
 		}
 		const markdownFile = isSafeArchiveFilename(parsed.markdownFile) ? parsed.markdownFile : "markdown.md";
-		// Permit the archive dir itself, its named Markdown file, pages.json, or files/dirs under images/.
+		const originalFile = isSafeArchiveFilename(parsed.originalFile) ? parsed.originalFile : null;
+		// Permit the archive dir itself, its named Markdown file, archived original, pages.json, or files/dirs under images/.
 		if (
 			entrySubpath !== "" &&
 			entrySubpath !== markdownFile &&
+			entrySubpath !== originalFile &&
 			entrySubpath !== "pages.json" &&
 			entrySubpath !== "images" &&
 			!entrySubpath.startsWith("images/")
 		) {
 			return false;
+		}
+		if (parsed.origin === "upload") {
+			return true;
 		}
 		if (!Array.isArray(parsed.sourcePaths) || parsed.sourcePaths.length === 0) return false;
 		const denied = sourcePathCheck(home);

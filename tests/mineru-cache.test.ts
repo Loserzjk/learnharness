@@ -195,12 +195,42 @@ describe("MinerU cache lifecycle, deduplication, and restricted source access", 
 		assert.equal(resolvedMd, allowedPrep.markdownPath);
 		const resolvedImg = resolveSourcePath(path.join(allowedPrep.imagesDir!, "fig1.png"), restricted);
 		assert.equal(resolvedImg, path.join(allowedPrep.imagesDir!, "fig1.png"));
+		const resolvedOrig = resolveSourcePath(allowedPrep.originalPath!, restricted);
+		assert.equal(resolvedOrig, allowedPrep.originalPath);
+		assert.throws(() => resolveSourcePath(path.join(allowedPrep.cacheDir, "meta.json"), restricted), /Access denied/i);
 
 		// Cache created from an out-of-policy folder is blocked under restricted policy.
 		assert.throws(() => resolveSourcePath(forbiddenPrep.markdownPath, restricted), /Access denied/i);
+		assert.throws(() => resolveSourcePath(forbiddenPrep.originalPath!, restricted), /Access denied/i);
 
-		// Upload-only cache with empty sourcePaths is blocked under restricted policy.
-		assert.throws(() => resolveSourcePath(uploadPrep.markdownPath, restricted), /Access denied/i);
+		// Upload-marked archive (origin: "upload") authorizes its named markdown, pages.json, images/*, and archived original.
+		assert.equal(uploadPrep.meta.origin, "upload");
+		assert.equal(resolveSourcePath(uploadPrep.markdownPath, restricted), uploadPrep.markdownPath);
+		assert.equal(resolveSourcePath(uploadPrep.pagesJsonPath, restricted), uploadPrep.pagesJsonPath);
+		assert.equal(resolveSourcePath(path.join(uploadPrep.imagesDir!, "fig1.png"), restricted), path.join(uploadPrep.imagesDir!, "fig1.png"));
+		assert.equal(resolveSourcePath(uploadPrep.originalPath!, restricted), uploadPrep.originalPath);
+		assert.throws(() => resolveSourcePath(path.join(uploadPrep.cacheDir, "meta.json"), restricted), /Access denied/i);
+
+		// Unmarked cache with empty sourcePaths (no origin: "upload") remains blocked under restricted policy.
+		const unmarked = path.join(PATHS.mineruCache, `${"b".repeat(64)}_flash`);
+		await fs.mkdir(unmarked, { recursive: true });
+		await fs.writeFile(path.join(unmarked, "markdown.md"), "unmarked");
+		await fs.writeFile(
+			path.join(unmarked, "meta.json"),
+			JSON.stringify({
+				version: 1,
+				sha256: "b".repeat(64),
+				tier: "flash",
+				parser: "mineru",
+				backend: "local",
+				pageCount: 1,
+				sourcePaths: [],
+				imageFiles: [],
+				createdAt: new Date().toISOString(),
+				updatedAt: new Date().toISOString(),
+			}),
+		);
+		assert.throws(() => resolveSourcePath(path.join(unmarked, "markdown.md"), restricted), /Access denied/i);
 
 		// Staging dirs, cache root itself, and forged sensitive sourcePaths are always refused.
 		const stagingDir = path.join(PATHS.mineruCache, ".staging-fake");
@@ -479,5 +509,48 @@ describe("MinerU cache lifecycle, deduplication, and restricted source access", 
 		assert.equal(path.basename(upgraded.cacheDir), "Legacy Upgraded Title");
 		assert.equal(path.basename(upgraded.markdownPath), "Legacy Upgraded Title.md");
 		await assert.rejects(() => fs.stat(legacyDir));
+	});
+
+	it("archives original source file as <title>.<ext> with origin metadata and keeps independent copies across tiers", async () => {
+		const srcPdf = path.join(home, "allowed", "1706.03762.pdf");
+		const srcBytes = Buffer.from("%PDF-1.4\nattention-is-all-you-need-bytes\n");
+		await fs.writeFile(srcPdf, srcBytes);
+		const exec: MineruBridgeExecutor = async (req) => {
+			const pageMd = "# Attention Is All You Need\n\nBody.";
+			await fs.writeFile(path.join(req.stagingDir, "markdown.md"), `--- Page 1 ---\n\n${pageMd}\n`, "utf8");
+			await fs.writeFile(
+				path.join(req.stagingDir, "pages.json"),
+				JSON.stringify({
+					pageCount: 1,
+					pages: [{ page: 1, markdown: pageMd, textLength: pageMd.length, imageCount: 0, mathDensity: 0, images: [] }],
+				}),
+				"utf8",
+			);
+			return { ok: true, backend: "local", tier: req.tier, pageCount: 1, imageFiles: [] };
+		};
+
+		const std = await prepareMineruDocument(srcPdf, { enabled: true, tier: "standard" }, { executor: exec });
+		assert.ok(std.ok);
+		assert.equal(std.meta.originalFile, "Attention Is All You Need.pdf");
+		assert.equal(std.meta.origin, "local");
+		assert.equal(std.originalPath, path.join(std.cacheDir, "Attention Is All You Need.pdf"));
+		assert.deepEqual(await fs.readFile(std.originalPath!), srcBytes);
+
+		const adv = await prepareMineruDocument(srcPdf, { enabled: true, tier: "advanced" }, { executor: exec });
+		assert.ok(adv.ok);
+		assert.equal(adv.meta.originalFile, "Attention Is All You Need.pdf");
+		assert.equal(adv.originalPath, path.join(adv.cacheDir, "Attention Is All You Need.pdf"));
+		assert.notEqual(adv.cacheDir, std.cacheDir);
+		assert.deepEqual(await fs.readFile(adv.originalPath!), srcBytes);
+
+		const entries = await listMineruCacheEntries();
+		const stdEntry = entries.find((e) => e.cacheKey === std.cacheKey);
+		assert.equal(stdEntry?.originalFile, "Attention Is All You Need.pdf");
+		assert.equal(stdEntry?.hasOriginal, true);
+		assert.equal(stdEntry?.origin, "local");
+
+		// Deleting one tier does not affect the other tier's archived original
+		assert.equal(await deleteMineruCacheEntry(std.cacheKey), true);
+		assert.deepEqual(await fs.readFile(adv.originalPath!), srcBytes);
 	});
 });

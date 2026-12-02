@@ -13,6 +13,8 @@ import {
 import type { BilingualExcerptDetails } from "../../core/paper-excerpt.ts";
 import { invalidInputResult, questionResult, runWithAbortGuard, serverExecute } from "../tool-execute.ts";
 import { filterEnabledTools } from "../../core/pending.ts";
+import { isMineruPdfPath } from "../../core/mineru.ts";
+import { resolveMineruArchiveArtifacts } from "../subagents/mineru.ts";
 import { resolveSourcePath } from "./fs-shared.ts";
 import {
 	loadPaperDocument,
@@ -418,7 +420,14 @@ export function createPaperTools(
 									details: null,
 								};
 							}
-							const resolvedPdf = resolveSourcePath(artifacts.pdfPath);
+							let targetPdfPath = artifacts.pdfPath;
+							if (artifacts.cacheKey) {
+								const archive = await resolveMineruArchiveArtifacts(artifacts.cacheKey).catch(() => null);
+								if (archive?.originalPath && isMineruPdfPath(archive.originalPath)) {
+									targetPdfPath = archive.originalPath;
+								}
+							}
+							const resolvedPdf = resolveSourcePath(targetPdfPath);
 							const dpi = input.dpi ?? 150;
 							const wanted = [...new Set(input.pages)].slice(0, 5);
 							if (typeof artifacts.pageCount === "number" && wanted.some((p) => p > artifacts.pageCount!)) {

@@ -160,4 +160,83 @@ describe("paper_render_page visual check tool (Ticket 03)", () => {
 		const bad = await renderTool.execute("tc_render_bad", { pages: [5] });
 		assert.equal((bad as { isError?: boolean }).isError, true);
 	});
+
+	it("prefers archived original over external sourcePaths and renders uploaded or deleted-external PDFs", async () => {
+		const { prepareMineruDocument, mineruRunnerOverride } = await import("../src/agent/subagents/mineru.ts");
+		const { resolvePaperCreation } = await import("../src/server/paper.ts");
+
+		mineruRunnerOverride.current = async (req) => {
+			const pageMd = "# Archived Visual Paper\n\nBody.";
+			fs.writeFileSync(path.join(req.stagingDir, "markdown.md"), `--- Page 1 ---\n\n${pageMd}\n`, "utf8");
+			fs.writeFileSync(
+				path.join(req.stagingDir, "pages.json"),
+				JSON.stringify({
+					pageCount: 1,
+					pages: [{ page: 1, markdown: pageMd, textLength: pageMd.length, imageCount: 0, mathDensity: 0, images: [] }],
+				}),
+				"utf8",
+			);
+			return { ok: true, backend: "local", tier: req.tier, pageCount: 1, imageFiles: [] };
+		};
+
+		try {
+			// Case 1: Local PDF deleted after parsing — resolvePaperCreation binds archived original
+			const extPdf = path.join(TMP_DATA, "external-deleted.pdf");
+			fs.writeFileSync(extPdf, "%PDF-1.4\n%deleted-external\n");
+			const localPrep = await prepareMineruDocument(extPdf, { enabled: true, tier: "standard" });
+			assert.ok(localPrep.ok);
+			fs.rmSync(extPdf);
+
+			const localCreation = await resolvePaperCreation({ cacheKey: localPrep.cacheKey });
+			assert.equal(localCreation.ok, true);
+			if (!localCreation.ok) return;
+			assert.equal(localCreation.paper.artifacts?.pdfPath, localPrep.originalPath);
+
+			// Case 2: Browser upload (no sourcePaths) — resolvePaperCreation binds archived original & paper_render_page works
+			const uploadTmp = path.join(TMP_DATA, "upload-temp.pdf");
+			fs.writeFileSync(uploadTmp, "%PDF-1.4\n%uploaded-only\n");
+			const uploadPrep = await prepareMineruDocument(
+				uploadTmp,
+				{ enabled: true, tier: "standard" },
+				{ recordSourcePath: false, origin: "upload", submittedName: "uploaded-paper.pdf" },
+			);
+			assert.ok(uploadPrep.ok);
+			fs.rmSync(uploadTmp);
+
+			const uploadCreation = await resolvePaperCreation({ cacheKey: uploadPrep.cacheKey });
+			assert.equal(uploadCreation.ok, true);
+			if (!uploadCreation.ok) return;
+			assert.equal(uploadCreation.paper.artifacts?.pdfPath, uploadPrep.originalPath);
+
+			const chat = chatStore.createChat("Uploaded Visual", "paper", uploadCreation.paper);
+			const calls: string[] = [];
+			headlessOverride.current = {
+				available: () => true,
+				unavailableReason: () => null,
+				runDemo: async () => { throw new Error("unused"); },
+				renderSvg: async () => { throw new Error("unused"); },
+				renderPdfPages: async (pdfPath, pages) => {
+					calls.push(pdfPath);
+					return pages.map((page) => ({ page, png: PNG_1X1 }));
+				},
+			};
+			const agent = createPaperAgent(
+				{
+					chatId: chat.id,
+					chatStore,
+					jobStore: { list: () => [], get: () => null, create: () => { throw new Error("unused"); }, update: () => {}, delete: () => false } as never,
+					spawn: () => {},
+				},
+				{ engine: makeEngine(true) },
+			);
+			const renderTool = agent.state.tools.find((t) => t.name === "paper_render_page");
+			assert.ok(renderTool, "paper_render_page should be exposed for uploaded archive with archived original");
+			const res = await renderTool.execute("tc_upload_render", { pages: [1] });
+			assert.notEqual((res as { isError?: boolean }).isError, true);
+			assert.equal(calls.length, 1);
+			assert.equal(fs.realpathSync(calls[0]!), fs.realpathSync(uploadPrep.originalPath!));
+		} finally {
+			mineruRunnerOverride.current = undefined;
+		}
+	});
 });
