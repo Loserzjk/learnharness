@@ -1,5 +1,6 @@
 import { loadPaperDocument } from "@/src/agent/tools/paper-document.ts";
 import { collectPaperTranslationsFromMessages, inferPaperBilingual } from "@/src/core/paper-excerpt.ts";
+import { paperErrorResponse } from "@/src/server/paper-errors.ts";
 import { chatStore } from "@/src/store/chats.ts";
 
 export async function GET(_req: Request, { params }: { params: Promise<{ id: string }> }) {
@@ -44,13 +45,6 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
 			translations,
 		});
 	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		if (/access denied|blocked|not allowed|restricted/i.test(message)) {
-			return Response.json({ error: message }, { status: 403 });
-		}
-		if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-			return Response.json({ error: "Paper markdown file not found" }, { status: 404 });
-		}
-		return Response.json({ error: message }, { status: 500 });
+		return paperErrorResponse(err, "Paper markdown file not found");
 	}
 }

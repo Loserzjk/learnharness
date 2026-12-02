@@ -76,19 +76,23 @@ export function formatBilingualExcerptMarkdown(details: BilingualExcerptDetails)
 	return lines.join("\n\n");
 }
 
-/** Collect paragraph translations from persisted `paper_bilingual_excerpt` tool results in message history. */
-export function collectPaperTranslationsFromMessages(
-	messages: ReadonlyArray<{ role?: string; toolName?: string; details?: unknown }>,
-): { translations: Record<string, string>; hasExcerpt: boolean; anyBilingual: boolean; allNonBilingual: boolean } {
+export interface PaperExcerptAggregation {
+	translations: Record<string, string>;
+	hasExcerpt: boolean;
+	anyBilingual: boolean;
+	allNonBilingual: boolean;
+}
+
+/** Aggregate translation map and bilingual flags from parsed `paper_bilingual_excerpt` payloads. */
+export function aggregatePaperExcerpts(
+	excerpts: Iterable<BilingualExcerptDetails>,
+): PaperExcerptAggregation {
 	const translations: Record<string, string> = {};
 	let hasExcerpt = false;
 	let anyBilingual = false;
 	let allNonBilingual = true;
 
-	for (const msg of messages) {
-		if (msg.role !== "toolResult" || msg.toolName !== "paper_bilingual_excerpt") continue;
-		const parsed = parseBilingualExcerptDetails(msg.details);
-		if (!parsed) continue;
+	for (const parsed of excerpts) {
 		hasExcerpt = true;
 		if (parsed.bilingual) {
 			anyBilingual = true;
@@ -107,6 +111,19 @@ export function collectPaperTranslationsFromMessages(
 		anyBilingual,
 		allNonBilingual: hasExcerpt && allNonBilingual,
 	};
+}
+
+/** Collect paragraph translations from persisted `paper_bilingual_excerpt` tool results in message history. */
+export function collectPaperTranslationsFromMessages(
+	messages: ReadonlyArray<{ role?: string; toolName?: string; details?: unknown }>,
+): PaperExcerptAggregation {
+	const excerpts: BilingualExcerptDetails[] = [];
+	for (const msg of messages) {
+		if (msg.role !== "toolResult" || msg.toolName !== "paper_bilingual_excerpt") continue;
+		const parsed = parseBilingualExcerptDetails(msg.details);
+		if (parsed) excerpts.push(parsed);
+	}
+	return aggregatePaperExcerpts(excerpts);
 }
 
 /** Determine whether a paper session is cross-language (bilingual) vs same-language. */

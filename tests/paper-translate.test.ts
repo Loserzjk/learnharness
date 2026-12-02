@@ -373,4 +373,54 @@ describe("Model slot resolution, 503 refusals, faux translation & 1:1 alignment"
 		assert.equal(cacheHitBody.cached, true);
 		assert.deepEqual(cacheHitBody.translations, { p3: "Beta 译文。" });
 	});
+
+	it("defaults targetLanguage to 中文 when omitted and honors explicit targetLanguage", async () => {
+		const archive = seedMineruArchive({
+			title: "Language Fallback Paper",
+			markdown: "## 1 Introduction\n\nFirst sentence.\n\nSecond sentence.",
+		});
+		const chat = chatStore.createChat("Language Fallback", "paper", {
+			source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "Lang" },
+			status: "ready",
+			artifacts: {
+				markdownPath: archive.markdownPath,
+				pagesJsonPath: archive.pagesJsonPath,
+				cacheKey: archive.cacheKey,
+				title: "Language Fallback Paper",
+				language: "en",
+				pageCount: 1,
+			},
+		});
+
+		const capturedPrompts: string[] = [];
+		const faux = createFauxCore({});
+		const service = createPaperTranslateService({
+			chatStore,
+			settingsStore,
+			engineFor: async () => ({
+				model: faux.getModel(),
+				level: "off",
+				streamFn: (model, context, options) => {
+					const last = context.messages[context.messages.length - 1];
+					if (last && "content" in last && Array.isArray(last.content)) {
+						capturedPrompts.push(last.content.map((c) => ("text" in c ? c.text : "")).join(""));
+					}
+					return faux.streamSimple(model, context, options);
+				},
+			}),
+		});
+
+		faux.setResponses([
+			() => fauxAssistantMessage(JSON.stringify({ translations: ["第一句译文。"] })),
+			() => fauxAssistantMessage(JSON.stringify({ translations: ["二番目の文。"] })),
+		]);
+
+		const defaultRes = await service.translate(chat.id, { paragraphId: "p2" });
+		assert.equal(defaultRes.status, 200);
+		assert.match(capturedPrompts[0] ?? "", /"targetLanguage": "中文"/);
+
+		const explicitRes = await service.translate(chat.id, { paragraphId: "p3", targetLanguage: "日本語" });
+		assert.equal(explicitRes.status, 200);
+		assert.match(capturedPrompts[1] ?? "", /"targetLanguage": "日本語"/);
+	});
 });
