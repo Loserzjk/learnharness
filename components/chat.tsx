@@ -11,7 +11,7 @@ import { usePageSurfaceBoundary, SurfaceRegion } from "./plugin-surfaces";
 import { findSurfaceBoundary } from "./plugin-surface-targets";
 import { scheduleOpeningSubmission } from "./plugin-submission-opening";
 import { activeProblemOccurrenceOf, buildAnswer, toClientQuestion, type PluginSubmission, type PluginSubmissionTarget, type QuestionData } from "@/src/core";
-import { validatePluginBuiltinSubmissionAnswer } from "@/src/core";
+import { validatePluginBuiltinSubmissionAnswer, type TutorCitation } from "@/src/core";
 import { visibleQueuedSteers } from "@/components/session-core";
 import { SetupDialog } from "@/components/setup-dialog";
 import { Hint } from "@/components/ui/hint";
@@ -1134,6 +1134,8 @@ export function Chat({
 	const router = useRouter();
 	const transcriptElementRef = useRef<HTMLElement | null>(null);
 	transcriptElementRef.current = transcriptElement;
+	const [paperLeftPane, setPaperLeftPane] = useState<HTMLElement | null>(null);
+	const paperCitationLocatorRef = useRef<((citation: TutorCitation) => boolean) | null>(null);
 	const citationActions = useMemo<CitationActions>(() => ({
 		editComment: (citation, source) => setCitationEdit({ citation, link: source.link, start: source.start, host: source.host, input: source.host.closest<HTMLElement>("[data-file-path-input]") ?? undefined }),
 		openSource: (citation) => {
@@ -1144,6 +1146,7 @@ export function Chat({
 				citation,
 				currentChatId: chatId,
 				navigate: (href) => router.push(href),
+				locatePaper: (target) => paperCitationLocatorRef.current?.(target) ?? false,
 			});
 		},
 	}), [chatId, router]);
@@ -2346,33 +2349,51 @@ export function Chat({
 				/>
 				</Conversation>
 					);
-					return kind === "paper" && paperState?.status === "ready" ? (
-						<PaperWorkbench chatId={chatId} paperState={paperState} messages={messages} rightScrollElement={transcriptElement}>
-							{conversationNode}
-						</PaperWorkbench>
-					) : (
-						conversationNode
+					const paperWorkbenchActive = kind === "paper" && paperState?.status === "ready";
+					const sidePanelNode = sideThread.state?.mode === "panel" ? (
+						<SideThreadPanel variant={paperWorkbenchActive ? "overlay" : "column"}>
+							<SideThreadBody
+								key={sideThread.state.threadId}
+								state={sideThread.state}
+								chatId={chatId}
+								draft={sideThread.draftFor(sideThread.state.threadId)}
+								readDraft={sideThread.draftFor.bind(null, sideThread.state.threadId)}
+								dictation={sideDictationFor(sideThread.state.threadId)}
+								onDraftChange={sideThread.saveDraft.bind(null, sideThread.state.threadId)}
+								onAsk={(text, retry) => sideThread.ask(text, retry, sideThread.state!.threadId)}
+								onStop={sideThread.stop}
+								onExpand={sideThread.expand}
+								onFloat={sideThread.float}
+								onClose={closeSideThread}
+								onCurrentStep={goToCurrentSideStep}
+							/>
+						</SideThreadPanel>
+					) : null;
+					return (
+						<>
+							{paperWorkbenchActive ? (
+								<PaperWorkbench
+									chatId={chatId}
+									paperState={paperState}
+									messages={messages}
+									rightOverlay={sidePanelNode}
+									rightScrollElement={transcriptElement}
+									onRegisterLeftPane={setPaperLeftPane}
+									onRegisterCitationLocator={(locator) => {
+										paperCitationLocatorRef.current = locator;
+									}}
+								>
+									{conversationNode}
+								</PaperWorkbench>
+							) : (
+								<>
+									{conversationNode}
+									{sidePanelNode}
+								</>
+							)}
+						</>
 					);
 				})()}
-				{sideThread.state?.mode === "panel" && (
-					<SideThreadPanel>
-						<SideThreadBody
-							key={sideThread.state.threadId}
-							state={sideThread.state}
-							chatId={chatId}
-							draft={sideThread.draftFor(sideThread.state.threadId)}
-							readDraft={sideThread.draftFor.bind(null, sideThread.state.threadId)}
-							dictation={sideDictationFor(sideThread.state.threadId)}
-							onDraftChange={sideThread.saveDraft.bind(null, sideThread.state.threadId)}
-							onAsk={(text, retry) => sideThread.ask(text, retry, sideThread.state!.threadId)}
-							onStop={sideThread.stop}
-							onExpand={sideThread.expand}
-							onFloat={sideThread.float}
-							onClose={closeSideThread}
-							onCurrentStep={goToCurrentSideStep}
-						/>
-					</SideThreadPanel>
-				)}
 
 				{sideThread.state?.mode === "popover" && (
 					<SideThreadPopover
@@ -2420,7 +2441,11 @@ export function Chat({
 						onClose={() => setPaperOutlineOpen(false)}
 					/>
 				)}
-				<SelectionToolbar viewport={transcriptElement} actions={selectionActions} />
+				<SelectionToolbar
+					viewport={transcriptElement}
+					extraViewports={kind === "paper" && paperState?.status === "ready" && paperLeftPane ? [paperLeftPane] : []}
+					actions={selectionActions}
+				/>
 				{citationEdit && (
 					<CitationCommentPopover
 						key={`${citationEdit.start}:${citationEdit.link}`}

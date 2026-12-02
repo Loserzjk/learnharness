@@ -8,7 +8,15 @@ import { serializeCitation, sideSegmentId, type LhMessage, type TextSelector, ty
 import { useServerEvent, useServerResync } from "./server-events";
 
 export type SideThreadAnchor = { kind: "range"; range: Range } | { kind: "element"; element: HTMLElement } | { kind: "composer" };
-export interface SidePassage { text: string; sourceMessageId: string; selector?: Omit<TextSelector, "text"> }
+export interface SidePassage {
+	text: string;
+	sourceMessageId: string;
+	selector?: Omit<TextSelector, "text">;
+	sourceType?: "transcript" | "paper";
+	paragraphId?: string;
+	paragraphIndex?: number;
+	page?: number;
+}
 export interface SideThreadOpenArgs {
 	anchor: SideThreadAnchor;
 	passage?: SidePassage;
@@ -151,9 +159,10 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 			.catch((error) => { if (!controller.signal.aborted && token === connection.current?.token) dispatch({ type: "error", threadId: thread.id, error: String(error.message ?? error) }); });
 	}, [chatId, consume]);
 	const open = useCallback(({ anchor, passage, sourceMessageId, questionCallId }: SideThreadOpenArgs) => {
+		const isPaper = passage?.sourceType === "paper" || sourceMessageId?.startsWith("paper_");
 		const source = sourceMessageId ?? passage?.sourceMessageId ?? (questionCallId ? messagesRef.current.find((message) => message.role === "assistant" &&
 			message.content.some((block) => block.type === "toolCall" && block.id === questionCallId))?.id : undefined);
-		const segmentId = sideSegmentId(messagesRef.current, source);
+		const segmentId = isPaper ? (passage?.sourceMessageId ?? sourceMessageId ?? null) : sideSegmentId(messagesRef.current, source);
 		if (!segmentId) return;
 		const thread = threadsRef.current.find((entry) => entry.anchor.messageId === segmentId);
 		dispatch({ type: "open", segmentId, anchor, passage, thread });
@@ -169,8 +178,16 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 		const current = stateRef.current;
 		if (!current || (expectedThreadId && expectedThreadId !== current.threadId) || current.answering || (!text.trim() && !retry)) return false;
 		const passage = current.pendingPassage;
-		const quote = passage ? serializeCitation({ version: 1, chatId, messageId: passage.sourceMessageId, text: passage.text,
-			...(passage.selector ?? { start: 0, end: passage.text.length, prefix: "", suffix: "" }) }) : undefined;
+		const quote = passage ? serializeCitation({
+			version: 1,
+			chatId,
+			messageId: passage.sourceMessageId,
+			text: passage.text,
+			...(passage.selector ?? { start: 0, end: passage.text.length, prefix: "", suffix: "" }),
+			...(passage.sourceType === "paper" ? { sourceType: "paper" as const } : {}),
+			...(passage.paragraphIndex ? { paragraphIndex: passage.paragraphIndex } : {}),
+			...(passage.page ? { page: passage.page } : {}),
+		}) : undefined;
 		const previous = uncertain.current;
 		const requestId = previous?.segmentId === current.segmentId && previous.text === text && previous.quote === quote
 			? previous.requestId : `ask_${crypto.randomUUID().replaceAll("-", "")}`;
@@ -186,7 +203,14 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 			const response = await fetch(`/api/chats/${chatId}/side-chats`, {
 				method: "POST", headers: { "Content-Type": "application/json" }, signal: controller.signal,
 				body: JSON.stringify({ ...(existing ? { threadId: current.threadId } : { anchor: {
-					messageId: current.segmentId, partId: `${current.segmentId}-t0`, blockIndex: 0, blockText: "This teaching segment and its question.",
+					messageId: current.segmentId,
+					partId: `${current.segmentId}-t0`,
+					blockIndex: 0,
+					blockText: passage?.sourceType === "paper" ? passage.text : "This teaching segment and its question.",
+					...(passage?.sourceType === "paper" ? { sourceType: "paper" as const } : {}),
+					...(passage?.paragraphId ? { paragraphId: passage.paragraphId } : {}),
+					...(passage?.paragraphIndex ? { paragraphIndex: passage.paragraphIndex } : {}),
+					...(passage?.page ? { page: passage.page } : {}),
 				} }), text, quotes: passage ? [passage.text] : [], ...(quote ? { quoteCitations: [quote] } : {}), requestId, ...(retry ? { retry: true, threadId: current.threadId } : {}), ...(working ? { working } : {}) }),
 			});
 			if (!response.ok) { await consume(response, current.threadId, token); return false; }

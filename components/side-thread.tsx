@@ -23,9 +23,18 @@ export function createSideQuestionActions({ open }: { open: (args: SideThreadOpe
 		disabledLabel: (capture) => capture.selector.text.length > SIDE_QUOTE_MAX_CHARS ? "Shorten selection" : null,
 		onSelect: (capture) => {
 			const { text, start, end, prefix, suffix } = capture.selector;
-			open({ anchor: { kind: "range", range: capture.range.cloneRange() }, passage: {
-				text, sourceMessageId: capture.messageId, selector: { start, end, prefix, suffix },
-			} });
+			open({
+				anchor: { kind: "range", range: capture.range.cloneRange() },
+				passage: {
+					text,
+					sourceMessageId: capture.messageId,
+					selector: { start, end, prefix, suffix },
+					...(capture.sourceType === "paper" ? { sourceType: "paper" as const } : {}),
+					...(capture.paragraphId ? { paragraphId: capture.paragraphId } : {}),
+					...(capture.paragraphIndex ? { paragraphIndex: capture.paragraphIndex } : {}),
+					...(capture.page ? { page: capture.page } : {}),
+				},
+			});
 			return true;
 		},
 	}];
@@ -283,6 +292,25 @@ export function SideThreadPopover({ state, chatId, composer, ...handlers }: { st
 			onPointerDown={(event) => startResize(event, edge)} />)}
 	</div>;
 }
-export function SideThreadPanel({ children }: { children: ReactNode }) {
-	return <aside aria-label="Side question" data-testid="side-thread-panel" className="flex w-[22rem] shrink-0 flex-col border-l border-border bg-background p-3">{children}</aside>;
+export function SideThreadPanel({
+	children,
+	variant = "column",
+}: {
+	children: ReactNode;
+	variant?: "column" | "overlay";
+}) {
+	return (
+		<aside
+			aria-label="Side question"
+			data-testid="side-thread-panel"
+			data-dock-variant={variant}
+			className={
+				variant === "overlay"
+					? "absolute inset-y-0 right-0 z-30 flex w-[min(24rem,100%)] max-w-full flex-col border-l border-border bg-background/95 p-3 shadow-xl backdrop-blur-sm"
+					: "flex w-[22rem] shrink-0 flex-col border-l border-border bg-background p-3"
+			}
+		>
+			{children}
+		</aside>
+	);
 }

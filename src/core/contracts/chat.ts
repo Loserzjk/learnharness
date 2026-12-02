@@ -166,7 +166,7 @@ export interface ExtractionRunUsage {
  *  block (Streamdown's markdown block split) of one teacher prose part.
  *  Settled teacher prose never changes, so (partId, blockIndex) is stable. */
 export interface SideChatAnchor {
-	/** The native assistant message carrying the prose. */
+	/** The native assistant message carrying the prose (or `paper_<id>` for paper anchors). */
 	messageId: string;
 	/** projectView's text-part identity (`<messageId>-t<n>`). */
 	partId: string;
@@ -175,6 +175,11 @@ export interface SideChatAnchor {
 	/** The block's markdown source when the thread was opened — the
 	 *  default quote, and the anchor's text if the record is ever re-split. */
 	blockText: string;
+	/** Provenance kind when anchored to a paper paragraph/page (including unread paragraphs). */
+	sourceType?: "transcript" | "paper";
+	paragraphId?: string;
+	paragraphIndex?: number;
+	page?: number;
 }
 
 /** One message in a side thread. Plain text, never native pi history: the

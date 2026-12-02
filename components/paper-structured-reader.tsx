@@ -103,7 +103,7 @@ function ParagraphBlock({
 				isPulsing && "bg-primary/10 ring-1 ring-primary/35",
 			)}
 		>
-			<div className="mb-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground/70 select-none">
+			<div data-paper-paragraph-meta="true" className="mb-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground/70 select-none">
 				<span>
 					¶{paragraph.index} · p. {paragraph.page}
 				</span>
