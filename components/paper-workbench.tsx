@@ -12,7 +12,7 @@ import {
 	type PaperStageFigure,
 } from "@/components/paper-workbench-context";
 import { PaperFigureStage } from "@/components/paper-figure-stage";
-import { StructuredBilingualReader } from "@/components/paper-structured-reader";
+import { StructuredBilingualReader, type TranslationErrorEntry } from "@/components/paper-structured-reader";
 import { cn } from "@/lib/utils";
 
 const SPLIT_STORAGE_KEY = "lh-paper-workbench-split";
@@ -101,6 +101,10 @@ export function PaperWorkbench({ chatId, paperState, messages, children }: Paper
 
 	const [activeParagraphRange, setActiveParagraphRange] = useState<{ start: number; end: number } | null>(null);
 	const [pulsingRange, setPulsingRange] = useState<{ start: number; end: number } | null>(null);
+	const [onDemandTranslations, setOnDemandTranslations] = useState<Record<string, string>>({});
+	const [translatingIds, setTranslatingIds] = useState<ReadonlySet<string>>(() => new Set());
+	const [translationErrors, setTranslationErrors] = useState<Record<string, TranslationErrorEntry>>({});
+	const inFlightIdsRef = useRef<Set<string>>(new Set());
 
 	const [stageQueue, setStageQueue] = useState<PaperStageFigure[]>([]);
 	const [activeFigureId, setActiveFigureId] = useState<string | null>(null);
@@ -113,6 +117,13 @@ export function PaperWorkbench({ chatId, paperState, messages, children }: Paper
 	);
 
 	const artifactKey = paperState.artifacts?.markdownPath ?? "";
+
+	useEffect(() => {
+		setOnDemandTranslations({});
+		setTranslatingIds(new Set());
+		setTranslationErrors({});
+		inFlightIdsRef.current.clear();
+	}, [chatId]);
 
 	useEffect(() => {
 		let cancelled = false;
@@ -206,9 +217,76 @@ export function PaperWorkbench({ chatId, paperState, messages, children }: Paper
 	const mergedTranslations = useMemo(
 		() => ({
 			...(doc?.translations ?? {}),
+			...onDemandTranslations,
 			...liveExcerpt.translations,
 		}),
-		[doc?.translations, liveExcerpt.translations],
+		[doc?.translations, onDemandTranslations, liveExcerpt.translations],
+	);
+
+	const requestTranslation = useCallback(
+		async (targetKey: string, paragraphIds: string[]) => {
+			if (paragraphIds.length === 0) return;
+			if (paragraphIds.some((id) => inFlightIdsRef.current.has(id))) return;
+
+			for (const id of paragraphIds) inFlightIdsRef.current.add(id);
+			setTranslatingIds(new Set(inFlightIdsRef.current));
+			setTranslationErrors((prev) => {
+				if (!(targetKey in prev)) return prev;
+				const next = { ...prev };
+				delete next[targetKey];
+				return next;
+			});
+
+			try {
+				const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}/paper/translate`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(
+						paragraphIds.length === 1
+							? { paragraphId: paragraphIds[0] }
+							: { paragraphIds },
+					),
+				});
+				const payload = (await res.json().catch(() => null)) as {
+					translations?: Record<string, string>;
+					error?: string;
+				} | null;
+
+				if (!res.ok || !payload?.translations) {
+					const message = payload?.error || `翻译失败 (${res.status})`;
+					if (mountedRef.current) {
+						setTranslationErrors((prev) => ({
+							...prev,
+							[targetKey]: { message, retryIds: paragraphIds },
+						}));
+					}
+					return;
+				}
+
+				if (mountedRef.current) {
+					setOnDemandTranslations((prev) => ({
+						...prev,
+						...payload.translations,
+					}));
+				}
+			} catch (err) {
+				if (mountedRef.current) {
+					setTranslationErrors((prev) => ({
+						...prev,
+						[targetKey]: {
+							message: err instanceof Error ? err.message : "翻译请求失败",
+							retryIds: paragraphIds,
+						},
+					}));
+				}
+			} finally {
+				for (const id of paragraphIds) inFlightIdsRef.current.delete(id);
+				if (mountedRef.current) {
+					setTranslatingIds(new Set(inFlightIdsRef.current));
+				}
+			}
+		},
+		[chatId],
 	);
 
 	const effectiveBilingual = useMemo(() => {
@@ -379,6 +457,11 @@ export function PaperWorkbench({ chatId, paperState, messages, children }: Paper
 			hasStageFigures={hasStageFigures}
 			onReopenStage={() => setStageCollapsed(false)}
 			onPinCatalogFigure={handlePinCatalogFigure}
+			translatingIds={translatingIds}
+			translationErrors={translationErrors}
+			onTranslateParagraph={(paragraphId) => void requestTranslation(paragraphId, [paragraphId])}
+			onTranslateSection={(sectionId, paragraphIds) => void requestTranslation(sectionId, paragraphIds)}
+			onRetryTranslation={(targetKey, paragraphIds) => void requestTranslation(targetKey, paragraphIds)}
 		/>
 	);
 

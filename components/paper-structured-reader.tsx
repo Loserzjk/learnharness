@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type RefObject } from "react";
+import { useMemo, useState, type RefObject } from "react";
 import { ImagesIcon, PanelLeftCloseIcon, PanelTopOpenIcon, XIcon } from "lucide-react";
 import { ToolContentResponse } from "@/components/ai-elements/message";
 import { cn } from "@/lib/utils";
@@ -13,6 +13,11 @@ import type {
 export type BilingualDisplayMode = "bilingual" | "original" | "translation";
 
 const HEADING_RE = /^(#{1,6})\s+(.+?)\s*$/;
+
+export interface TranslationErrorEntry {
+	message: string;
+	retryIds: string[];
+}
 
 interface StructuredBilingualReaderProps {
 	document: PaperDocumentPayload | null;
@@ -29,6 +34,11 @@ interface StructuredBilingualReaderProps {
 	hasStageFigures?: boolean;
 	onReopenStage?: () => void;
 	onPinCatalogFigure?: (fig: PaperDocumentFigure) => void;
+	translatingIds?: ReadonlySet<string>;
+	translationErrors?: Record<string, TranslationErrorEntry>;
+	onTranslateParagraph?: (paragraphId: string) => void;
+	onTranslateSection?: (sectionId: string, paragraphIds: string[]) => void;
+	onRetryTranslation?: (targetKey: string, paragraphIds: string[]) => void;
 }
 
 function isInRange(index: number, range: { start: number; end: number } | null): boolean {
@@ -43,6 +53,14 @@ function ParagraphBlock({
 	displayMode,
 	isActive,
 	isPulsing,
+	isTranslating,
+	sectionUntranslatedIds,
+	isSectionTranslating,
+	translationError,
+	errorKey,
+	onTranslateParagraph,
+	onTranslateSection,
+	onRetryTranslation,
 }: {
 	paragraph: PaperWorkbenchParagraph;
 	translation?: string;
@@ -50,6 +68,14 @@ function ParagraphBlock({
 	displayMode: BilingualDisplayMode;
 	isActive: boolean;
 	isPulsing: boolean;
+	isTranslating: boolean;
+	sectionUntranslatedIds: string[];
+	isSectionTranslating: boolean;
+	translationError?: TranslationErrorEntry;
+	errorKey: string;
+	onTranslateParagraph?: (paragraphId: string) => void;
+	onTranslateSection?: (sectionId: string, paragraphIds: string[]) => void;
+	onRetryTranslation?: (targetKey: string, paragraphIds: string[]) => void;
 }) {
 	const headingMatch = HEADING_RE.exec(paragraph.text.trim());
 	const isHeading = Boolean(headingMatch);
@@ -57,6 +83,9 @@ function ParagraphBlock({
 
 	const showOriginal = !bilingual || displayMode !== "translation" || !translation || isHeading;
 	const showTranslation = bilingual && displayMode !== "original" && Boolean(translation);
+	const canTranslateParagraph = bilingual && !isHeading && !translation && Boolean(onTranslateParagraph);
+	const canTranslateSection =
+		bilingual && isHeading && Boolean(paragraph.sectionId) && sectionUntranslatedIds.length > 0 && Boolean(onTranslateSection);
 
 	return (
 		<article
@@ -77,6 +106,42 @@ function ParagraphBlock({
 				<span>
 					¶{paragraph.index} · p. {paragraph.page}
 				</span>
+
+				<div className="flex items-center gap-1.5">
+					{canTranslateParagraph && (
+						<button
+							type="button"
+							data-testid={`paper-translate-paragraph-${paragraph.id}`}
+							disabled={isTranslating}
+							onClick={() => onTranslateParagraph?.(paragraph.id)}
+							className={cn(
+								"rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors",
+								isTranslating
+									? "cursor-wait text-muted-foreground/70"
+									: "text-muted-foreground hover:bg-muted hover:text-foreground",
+							)}
+						>
+							{isTranslating ? "翻译中…" : "译此段"}
+						</button>
+					)}
+
+					{canTranslateSection && paragraph.sectionId && (
+						<button
+							type="button"
+							data-testid={`paper-translate-section-${paragraph.sectionId}`}
+							disabled={isSectionTranslating}
+							onClick={() => onTranslateSection?.(paragraph.sectionId!, sectionUntranslatedIds)}
+							className={cn(
+								"rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors",
+								isSectionTranslating
+									? "cursor-wait text-muted-foreground/70"
+									: "text-muted-foreground hover:bg-muted hover:text-foreground",
+							)}
+						>
+							{isSectionTranslating ? "翻译中…" : "译本节"}
+						</button>
+					)}
+				</div>
 			</div>
 
 			{showOriginal && (
@@ -110,6 +175,25 @@ function ParagraphBlock({
 					<ToolContentResponse>{translation}</ToolContentResponse>
 				</div>
 			)}
+
+			{translationError && (
+				<div
+					data-testid={`paper-translate-error-${errorKey}`}
+					className="mt-2 flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-2.5 py-1.5 text-xs text-destructive"
+				>
+					<span className="min-w-0 truncate">{translationError.message}</span>
+					{onRetryTranslation && (
+						<button
+							type="button"
+							data-testid={`paper-translate-retry-${errorKey}`}
+							onClick={() => onRetryTranslation(errorKey, translationError.retryIds)}
+							className="shrink-0 rounded border border-border bg-background px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-muted"
+						>
+							重试
+						</button>
+					)}
+				</div>
+			)}
 		</article>
 	);
 }
@@ -129,12 +213,31 @@ export function StructuredBilingualReader({
 	hasStageFigures,
 	onReopenStage,
 	onPinCatalogFigure,
+	translatingIds,
+	translationErrors,
+	onTranslateParagraph,
+	onTranslateSection,
+	onRetryTranslation,
 }: StructuredBilingualReaderProps) {
 	const [displayMode, setDisplayMode] = useState<BilingualDisplayMode>("bilingual");
 	const [catalogOpen, setCatalogOpen] = useState(false);
 
 	const figureGroups = document?.figures ?? [];
 	const totalFigures = figureGroups.reduce((sum, g) => sum + g.items.length, 0);
+
+	const untranslatedBySection = useMemo(() => {
+		const map = new Map<string, string[]>();
+		if (!document) return map;
+		for (const p of document.paragraphs) {
+			if (!p.sectionId) continue;
+			if (HEADING_RE.test(p.text.trim())) continue;
+			if (translations[p.id]) continue;
+			const list = map.get(p.sectionId) ?? [];
+			list.push(p.id);
+			map.set(p.sectionId, list);
+		}
+		return map;
+	}, [document, translations]);
 
 	return (
 		<div className="relative flex min-h-0 flex-1 flex-col bg-background">
@@ -319,17 +422,36 @@ export function StructuredBilingualReader({
 
 				{document && (
 					<div className="mx-auto max-w-[68ch] space-y-1">
-						{document.paragraphs.map((paragraph) => (
-							<ParagraphBlock
-								key={paragraph.id}
-								paragraph={paragraph}
-								translation={translations[paragraph.id]}
-								bilingual={bilingual}
-								displayMode={displayMode}
-								isActive={isInRange(paragraph.index, activeRange)}
-								isPulsing={isInRange(paragraph.index, pulsingRange)}
-							/>
-						))}
+						{document.paragraphs.map((paragraph) => {
+							const isHeading = HEADING_RE.test(paragraph.text.trim());
+							const sectionUntranslatedIds =
+								isHeading && paragraph.sectionId ? untranslatedBySection.get(paragraph.sectionId) ?? [] : [];
+							const isTranslating = Boolean(translatingIds?.has(paragraph.id));
+							const isSectionTranslating =
+								sectionUntranslatedIds.length > 0 &&
+								sectionUntranslatedIds.some((id) => Boolean(translatingIds?.has(id)));
+							const errorKey = isHeading && paragraph.sectionId ? paragraph.sectionId : paragraph.id;
+
+							return (
+								<ParagraphBlock
+									key={paragraph.id}
+									paragraph={paragraph}
+									translation={translations[paragraph.id]}
+									bilingual={bilingual}
+									displayMode={displayMode}
+									isActive={isInRange(paragraph.index, activeRange)}
+									isPulsing={isInRange(paragraph.index, pulsingRange)}
+									isTranslating={isTranslating}
+									sectionUntranslatedIds={sectionUntranslatedIds}
+									isSectionTranslating={isSectionTranslating}
+									translationError={translationErrors?.[errorKey]}
+									errorKey={errorKey}
+									onTranslateParagraph={onTranslateParagraph}
+									onTranslateSection={onTranslateSection}
+									onRetryTranslation={onRetryTranslation}
+								/>
+							);
+						})}
 					</div>
 				)}
 			</div>
