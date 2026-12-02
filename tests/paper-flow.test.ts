@@ -12,6 +12,7 @@ import * as path from "node:path";
 import { after, describe, it } from "node:test";
 import {
 	createFauxCore,
+	createProvider,
 	fauxAssistantMessage,
 	fauxText,
 	fauxToolCall,
@@ -28,8 +29,10 @@ process.env.OPENROUTER_API_KEY ??= "test-key-presence-gate";
 const { PATHS } = await import("../config.ts");
 const { chatStore } = await import("../src/store/chats.ts");
 const { createPaperAgent } = await import("../src/agent/teacher-agent.ts");
+const { piModels } = await import("../src/agent/models.ts");
 const { listMineruCacheEntries } = await import("../src/agent/subagents/mineru.ts");
 const { handleChatRequest } = await import("../src/server/chat-handler.ts");
+const { createPluginHost } = await import("../src/server/plugin-host.ts");
 const { runningTurn } = await import("../src/server/turn-runs.ts");
 const { POST: postChats } = await import("../app/api/chats/route.ts");
 
@@ -293,5 +296,110 @@ describe("paper agent & MinerU read-only tools (Ticket 01)", () => {
 		assert.ok(capturedSystemPrompt.includes("Paper Deep-Reading Agent"));
 		const saved = chatStore.getChat(created.id)!;
 		assert.ok(saved.messages.some((m) => m.role === "assistant" && m.content.some((c) => c.type === "text" && c.text.includes("全篇鸟瞰"))));
+	});
+
+	it("handleChatRequest runs production createPaperAgent with active plugin host (no buildAgent override)", async () => {
+		const seeded = seedFakeMineruCache("d".repeat(64), "standard");
+		const createRes = await postChats(
+			new Request("http://test/api/chats", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ title: "", kind: "paper", paper: { cacheKey: seeded.cacheKey } }),
+			}),
+		);
+		assert.equal(createRes.status, 200);
+		const created = (await createRes.json()) as { id: string; title: string };
+
+		const providerId = "paper-flow-faux";
+		const capturedContexts: TranscriptContext[] = [];
+		const faux = createFauxCore({});
+		const fauxModel = { ...faux.getModel(), provider: providerId, id: "paper-test-model" };
+		faux.setResponses([
+			fauxAssistantMessage([fauxText("生产链路论文精读已正常启动。")]),
+		]);
+		piModels().setProvider(
+			createProvider({
+				id: providerId,
+				models: [fauxModel],
+				auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: {} }) } },
+				api: {
+					stream: (m, ctx, opts) => {
+						capturedContexts.push(ctx);
+						return faux.streamSimple(m, ctx, opts);
+					},
+					streamSimple: (m, ctx, opts) => {
+						capturedContexts.push(ctx);
+						return faux.streamSimple(m, ctx, opts);
+					},
+				},
+			}),
+		);
+
+		const pluginDir = path.join(TMP_DATA, "paper-flow-plugins");
+		const addonDist = path.join(pluginDir, "paper-addon", "dist");
+		fs.mkdirSync(addonDist, { recursive: true });
+		fs.writeFileSync(
+			path.join(addonDist, "manifest.json"),
+			JSON.stringify({ apiVersion: 1, id: "paper-addon", name: "paper-addon", version: "1.0.0", minAppVersion: "0.3.0", backend: "backend.cjs", main: "main.js" }),
+		);
+		fs.writeFileSync(
+			path.join(addonDist, "backend.cjs"),
+			[
+				"exports.activate = ctx => {",
+				"  ctx.registerInstructions({ agents: ['paper'], text: 'Paper plugin instruction' });",
+				"  ctx.registerTools({ agents: ['paper'], create: () => [{ name: 'paper_plugin_helper', label: 'paper_plugin_helper', description: 'Helper', parameters: { type: 'object', properties: {} }, execute: async () => ({ content: [{ type: 'text', text: 'ok' }], details: null }) }] });",
+				"};",
+			].join("\n"),
+		);
+		fs.writeFileSync(path.join(addonDist, "main.js"), "export function activate() {}");
+		const host = createPluginHost({
+			directory: pluginDir,
+			appVersion: "0.7.0",
+			createServices: () => ({
+				learning: {} as never,
+				inference: {} as never,
+				agents: { dispose: async () => {} } as never,
+				workers: { dispose: async () => {} } as never,
+				createBackgroundTool: () => {
+					throw new Error("unused");
+				},
+			}),
+		});
+		const globals = globalThis as typeof globalThis & { __lhPlugins?: unknown };
+		const previousPlugins = globals.__lhPlugins;
+		const ready = (async () => {
+			await host.initialize();
+			await host.setEnabled("paper-addon", true);
+		})();
+		globals.__lhPlugins = { host, ready };
+
+		try {
+			chatStore.saveSettings(created.id, { model: { provider: providerId, id: fauxModel.id } });
+			const req = new Request("http://test/api/chat", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ chatId: created.id, input: { type: "text", text: "请对这篇主论文进行全篇鸟瞰并开始精读。" } }),
+			});
+			const ack = await handleChatRequest(req);
+			assert.equal(ack.status, 200, await ack.clone().text());
+			const handle = runningTurn(created.id);
+			const sse = handle ? await new Response(handle.subscribe()).text() : "";
+
+			assert.equal(capturedContexts.length, 1, `expected model call, sse=${sse}`);
+			const system = capturedContexts[0]!.messages.find((m) => m.role === "system");
+			assert.ok(system && system.role === "system");
+			const systemText = typeof system.content === "string" ? system.content : system.content.map((c) => c.text).join("\n");
+			assert.ok(systemText.includes("Paper Deep-Reading Agent"));
+			assert.ok(systemText.includes("Paper plugin instruction"));
+			assert.ok(system.toolsAdded?.some((t) => t.name === "paper_outline"));
+			assert.ok(system.toolsAdded?.some((t) => t.name === "paper_plugin_helper"));
+			const saved = chatStore.getChat(created.id)!;
+			assert.ok(saved.messages.some((m) => m.role === "assistant" && m.content.some((c) => c.type === "text" && c.text.includes("生产链路论文精读已正常启动"))));
+		} finally {
+			if (previousPlugins === undefined) delete globals.__lhPlugins;
+			else globals.__lhPlugins = previousPlugins;
+			await host.dispose();
+			piModels().deleteProvider(providerId);
+		}
 	});
 });
