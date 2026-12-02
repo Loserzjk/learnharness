@@ -93,6 +93,45 @@ describe("FilePathChip", () => {
 		assert.equal(idleDoc.body.firstElementChild!.getAttribute("data-preparse-status"), null);
 		assert.equal(idleDoc.querySelectorAll("svg").length, 1);
 	});
+
+	it("surfaces structured progress in hover title and status attributes when running or queued", () => {
+		const path = "/tmp/course notes/paper.pdf";
+		const doc = documentFor(
+			<FilePathChip
+				path={path}
+				preparseStatus="running"
+				preparseProgress={{
+					stage: "parsing",
+					label: "Parsing pages",
+					percent: 50,
+					completed: 10,
+					total: 20,
+					unit: "pages",
+				}}
+			/>,
+		);
+		const chip = doc.body.firstElementChild!;
+		assert.equal(chip.textContent, "paper.pdf");
+		assert.equal(chip.getAttribute("data-preparse-status"), "running");
+		assert.equal(chip.getAttribute("data-preparse-stage"), "parsing");
+		assert.equal(chip.getAttribute("data-preparse-percent"), "50");
+		assert.equal(chip.getAttribute("title"), `${path} — MinerU pre-parsing: 10/20 pages (50%)`);
+
+		const stageOnlyDoc = documentFor(
+			<FilePathChip
+				path={path}
+				preparseStatus="running"
+				preparseProgress={{
+					stage: "connecting",
+					label: "Connecting to MinerU service…",
+				}}
+			/>,
+		);
+		const stageChip = stageOnlyDoc.body.firstElementChild!;
+		assert.equal(stageChip.getAttribute("data-preparse-stage"), "connecting");
+		assert.equal(stageChip.getAttribute("data-preparse-percent"), null);
+		assert.equal(stageChip.getAttribute("title"), `${path} — MinerU pre-parsing: Connecting to MinerU service…`);
+	});
 });
 
 describe("PathText", () => {

@@ -19,6 +19,7 @@ import {
 	AlertCircleIcon,
 	CheckCircle2Icon,
 	ClockIcon,
+	CopyIcon,
 	FileScanIcon,
 	FolderOpenIcon,
 	Loader2Icon,
@@ -33,6 +34,7 @@ import {
 	MINERU_TIERS,
 	directoryReferencePath,
 	filePathLabel,
+	formatMineruProgressLabel,
 	isMineruSupportedPath,
 	quoteFilePath,
 	type MineruCacheEntrySummary,
@@ -43,6 +45,7 @@ import {
 } from "@/src/core";
 import { useActivity } from "@/components/activity-dock";
 import { HostDialog } from "@/components/host-dialog";
+import { copyTextToClipboard, requestOpenMineruFolder } from "@/components/mineru-open-folder";
 import { useInteractionLayers, type CloseOutcome } from "@/components/interaction-layers";
 import { MenuShell } from "@/components/menu-shell";
 import { useNotifyHub } from "@/components/server-events";
@@ -504,17 +507,7 @@ function formatDurationMs(ms: number): string {
 function jobStatusLabel(job: MineruPreparseJobSnapshot): string {
 	if (job.status === "queued") return "Queued";
 	if (job.status === "running") {
-		if (job.progress) {
-			const pctSuffix =
-				job.progress.percent !== undefined && !job.progress.label.includes("%")
-					? ` (${job.progress.percent}%)`
-					: "";
-			const detailSuffix =
-				job.progress.detail && !job.progress.label.includes(job.progress.detail)
-					? ` · ${job.progress.detail}`
-					: "";
-			return `${job.progress.label}${pctSuffix}${detailSuffix}`;
-		}
+		if (job.progress) return formatMineruProgressLabel(job.progress);
 		return job.activity || "Parsing…";
 	}
 	if (job.status === "completed") {
@@ -610,6 +603,34 @@ export function MineruPreparseDialogBody({
 		const summary = summarizeEnqueue(res);
 		setNotice(summary.notice ?? null);
 		setError(summary.error ?? null);
+	};
+
+	const handleOpenFolder = async (cacheKey: string, fallbackDirPath?: string) => {
+		setError(null);
+		const result = await requestOpenMineruFolder({ cacheKey }, fallbackDirPath);
+		if (result.ok) {
+			setNotice(`Opened folder: ${result.dirPath}`);
+			return;
+		}
+		if (result.copied && result.dirPath) {
+			setNotice(`${result.error} Copied path to clipboard: ${result.dirPath}`);
+			return;
+		}
+		setError(result.error);
+	};
+
+	const handleCopyPath = async (dirPath: string | undefined) => {
+		setError(null);
+		if (!dirPath) {
+			setError("No archive folder path available to copy.");
+			return;
+		}
+		const ok = await copyTextToClipboard(dirPath);
+		if (ok) {
+			setNotice(`Copied path to clipboard: ${dirPath}`);
+		} else {
+			setError("Failed to copy path to clipboard.");
+		}
 	};
 
 	const handleSubmitPaths = async () => {
@@ -1177,6 +1198,32 @@ export function MineruPreparseDialogBody({
 													Stop
 												</Button>
 											)}
+											{job.status === "completed" && job.cacheKey && (
+												<>
+													<Button
+														type="button"
+														size="xs"
+														variant="outline"
+														data-testid="mineru-job-open-folder"
+														title={job.archiveDir ?? "Open archive folder"}
+														onClick={() => void handleOpenFolder(job.cacheKey!, job.archiveDir)}
+													>
+														<FolderOpenIcon className="mr-1 size-3" />
+														Open folder
+													</Button>
+													<Button
+														type="button"
+														size="xs"
+														variant="ghost"
+														data-testid="mineru-job-copy-path"
+														title={job.archiveDir ?? job.sourcePath}
+														onClick={() => void handleCopyPath(job.archiveDir ?? job.sourcePath)}
+													>
+														<CopyIcon className="mr-1 size-3" />
+														Copy path
+													</Button>
+												</>
+											)}
 											{(job.status === "failed" || job.status === "aborted") && !job.upload && (
 												<Button
 													type="button"
@@ -1264,6 +1311,28 @@ export function MineruPreparseDialogBody({
 												</div>
 											</div>
 											<div className="flex shrink-0 items-center gap-1">
+												<Button
+													type="button"
+													size="xs"
+													variant="outline"
+													data-testid="mineru-cache-open-folder"
+													title={entry.archiveDir ?? "Open archive folder"}
+													onClick={() => void handleOpenFolder(entry.cacheKey, entry.archiveDir)}
+												>
+													<FolderOpenIcon className="mr-1 size-3" />
+													Open folder
+												</Button>
+												<Button
+													type="button"
+													size="xs"
+													variant="ghost"
+													data-testid="mineru-cache-copy-path"
+													title={entry.archiveDir ?? entry.dirName ?? entry.cacheKey}
+													onClick={() => void handleCopyPath(entry.archiveDir ?? entry.dirName ?? entry.cacheKey)}
+												>
+													<CopyIcon className="mr-1 size-3" />
+													Copy path
+												</Button>
 												<Button
 													type="button"
 													size="xs"

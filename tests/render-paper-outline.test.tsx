@@ -19,7 +19,12 @@ import { renderWithInteractionLayers as renderToStaticMarkup } from "./interacti
 import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
 import type { PaperOutline } from "../src/core/contracts/chat.ts";
 import type { DerivedPaperOutlineStatuses } from "../src/core/paper-outline.ts";
-import { PaperOutlineChip, PaperOutlineDrawer } from "../components/paper-outline-drawer.tsx";
+import {
+	PaperOpenFolderButton,
+	PaperOutlineChip,
+	PaperOutlineDrawer,
+	paperLocalDirPath,
+} from "../components/paper-outline-drawer.tsx";
 
 const SAMPLE_OUTLINE: PaperOutline = {
 	version: 1,
@@ -185,6 +190,124 @@ describe("PaperOutlineChip & PaperOutlineDrawer (Ticket 04)", () => {
 				root.unmount();
 			});
 		} finally {
+			dom.cleanup();
+		}
+	});
+
+	it("renders top-bar PaperOpenFolderButton and PaperOutlineDrawer archive folder bar with open, copy, and fallbackCopy", async () => {
+		const dirPath = "/data/mineru-cache/Attention Is All You Need";
+		assert.equal(
+			paperLocalDirPath({
+				source: { kind: "mineru-cache", cacheKey: `${"a".repeat(64)}_standard` },
+				status: "ready",
+				artifacts: { markdownPath: `${dirPath}/Attention Is All You Need.md` },
+			}),
+			dirPath,
+		);
+		assert.equal(
+			paperLocalDirPath({
+				source: { kind: "pdf", sourcePath: "/tmp/raw.pdf" },
+				status: "parsing",
+			}),
+			undefined,
+		);
+
+		const dom = installDom();
+		const prevFetch = globalThis.fetch;
+		const prevClipboard = Object.getOwnPropertyDescriptor(globalThis.navigator ?? {}, "clipboard");
+		const copied: string[] = [];
+		const requests: Array<{ url: string; body: unknown }> = [];
+		let returnFallback = false;
+
+		Object.defineProperty(globalThis.navigator, "clipboard", {
+			configurable: true,
+			value: {
+				writeText: async (text: string) => {
+					copied.push(text);
+				},
+			},
+		});
+		globalThis.fetch = (async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			requests.push({ url, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+			if (returnFallback) {
+				return new Response(
+					JSON.stringify({ ok: false, fallbackCopy: true, dirPath, error: "Remote client" }),
+					{ status: 403, headers: { "content-type": "application/json" } },
+				);
+			}
+			return new Response(JSON.stringify({ ok: true, dirPath }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}) as typeof fetch;
+
+		try {
+			const root = createRoot(dom.rootEl);
+
+			await act(async () => {
+				root.render(
+					<InteractionLayersProvider>
+						<div>
+							<PaperOpenFolderButton chatId="chat_paper_1" dirPath={dirPath} />
+							<PaperOutlineDrawer
+								outline={SAMPLE_OUTLINE}
+								statuses={SAMPLE_STATUSES}
+								chatId="chat_paper_1"
+								paperDirPath={dirPath}
+								busy={false}
+								hasPendingCheck={false}
+								onJump={() => {}}
+								onStageJump={() => {}}
+								onClose={() => {}}
+							/>
+						</div>
+					</InteractionLayersProvider>,
+				);
+			});
+
+			const topBtn = dom.rootEl.querySelector<HTMLButtonElement>('[data-testid="paper-topbar-open-folder"]');
+			assert.ok(topBtn);
+			assert.match(topBtn.getAttribute("title") ?? "", /Attention Is All You Need/);
+			assert.equal(topBtn.getAttribute("aria-label"), "打开解析文件夹");
+
+			await act(async () => {
+				topBtn.click();
+				await Promise.resolve();
+			});
+			assert.equal(requests[0]?.url, "/api/mineru/open-folder");
+			assert.deepEqual(requests[0]?.body, { chatId: "chat_paper_1" });
+
+			const drawerPath = dom.rootEl.querySelector('[data-testid="paper-outline-dir-path"]');
+			assert.ok(drawerPath);
+			assert.match(drawerPath.textContent ?? "", /Attention Is All You Need/);
+
+			const drawerCopyBtn = dom.rootEl.querySelector<HTMLButtonElement>('[data-testid="paper-outline-copy-path"]');
+			assert.ok(drawerCopyBtn);
+			await act(async () => {
+				drawerCopyBtn.click();
+				await Promise.resolve();
+			});
+			assert.equal(copied[0], dirPath);
+
+			returnFallback = true;
+			const drawerOpenBtn = dom.rootEl.querySelector<HTMLButtonElement>('[data-testid="paper-outline-open-folder"]');
+			assert.ok(drawerOpenBtn);
+			await act(async () => {
+				drawerOpenBtn.click();
+				await Promise.resolve();
+			});
+			assert.deepEqual(requests[1]?.body, { chatId: "chat_paper_1" });
+			assert.equal(copied[1], dirPath);
+			const statusText = dom.rootEl.querySelector('[data-testid="paper-outline-folder-status"]')?.textContent ?? "";
+			assert.match(statusText, /已复制路径/);
+
+			await act(async () => {
+				root.unmount();
+			});
+		} finally {
+			globalThis.fetch = prevFetch;
+			if (prevClipboard) Object.defineProperty(globalThis.navigator, "clipboard", prevClipboard);
 			dom.cleanup();
 		}
 	});

@@ -38,6 +38,7 @@ const preparseRoute = await import("../app/api/mineru/preparse/route.ts");
 const statusRoute = await import("../app/api/mineru/status/route.ts");
 const cacheRoute = await import("../app/api/mineru/cache/[key]/route.ts");
 const abortRoute = await import("../app/api/activity/abort/route.ts");
+const activityRoute = await import("../app/api/activity/route.ts");
 
 const prevOverride = mineruRunnerOverride.current;
 
@@ -574,5 +575,86 @@ describe("MinerU pre-parse HTTP routes & activity integration", () => {
 		} finally {
 			off();
 		}
+	});
+
+	it("passes structured progress and latest stage summary through POST /api/mineru/status and GET /api/activity", async () => {
+		settingsStore.writeSettings({
+			version: 1,
+			agent: { mineru: { enabled: true, tier: "standard", preparseConcurrency: 1 } },
+		});
+
+		const docPath = path.join(home, "allowed", "route-progress.pdf");
+		await fs.writeFile(docPath, "%PDF-1.4 route-progress");
+
+		let releaseRun: (() => void) | undefined;
+		let capturedOnProgress: ((p: import("../src/core/mineru.ts").MineruProgress) => void) | undefined;
+		mineruRunnerOverride.current = async (req, ctx) => {
+			capturedOnProgress = ctx.onProgress;
+			await new Promise<void>((resolve) => {
+				releaseRun = resolve;
+			});
+			await fs.mkdir(path.join(req.stagingDir, "images"), { recursive: true });
+			await fs.writeFile(path.join(req.stagingDir, "markdown.md"), "--- Page 1 ---\n\nOK\n", "utf8");
+			await fs.writeFile(
+				path.join(req.stagingDir, "pages.json"),
+				JSON.stringify({
+					pageCount: 1,
+					pages: [{ page: 1, markdown: "OK\n", textLength: 2, imageCount: 0, mathDensity: 0, images: [] }],
+				}),
+				"utf8",
+			);
+			return { ok: true, backend: "doclib", tier: req.tier, pageCount: 1, imageFiles: [] };
+		};
+
+		const postRes = await preparseRoute.POST(
+			new Request("http://localhost/api/mineru/preparse", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ paths: [docPath], source: "manual" }),
+			}),
+		);
+		assert.equal(postRes.status, 200);
+		const postJson = (await postRes.json()) as { enqueued: { id: string }[] };
+		const jobId = postJson.enqueued[0]!.id;
+		await waitUntil(() => capturedOnProgress !== undefined);
+
+		const progress = {
+			stage: "parsing" as const,
+			label: "Parsing 10/20 pages (50%)",
+			percent: 50,
+			completed: 10,
+			total: 20,
+			unit: "pages" as const,
+			detail: "Layout",
+		};
+		capturedOnProgress!(progress);
+
+		const statusRes = await statusRoute.POST(
+			new Request("http://localhost/api/mineru/status", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ paths: [docPath] }),
+			}),
+		);
+		assert.equal(statusRes.status, 200);
+		const statusJson = (await statusRes.json()) as {
+			statuses: { status: string; activity?: string; progress?: import("../src/core/mineru.ts").MineruProgress }[];
+		};
+		assert.equal(statusJson.statuses[0]!.status, "running");
+		assert.deepEqual(statusJson.statuses[0]!.progress, progress);
+		assert.match(statusJson.statuses[0]!.activity ?? "", /Parsing 10\/20 pages \(50%\)/);
+
+		const activityRes = await activityRoute.GET();
+		assert.equal(activityRes.status, 200);
+		const activityJson = (await activityRes.json()) as {
+			preparses: { id: string; activity: string; progress?: import("../src/core/mineru.ts").MineruProgress }[];
+		};
+		const activePreparse = activityJson.preparses.find((p) => p.id === jobId);
+		assert.ok(activePreparse, "expected active preparse item in GET /api/activity");
+		assert.deepEqual(activePreparse.progress, progress);
+		assert.match(activePreparse.activity, /Parsing 10\/20 pages \(50%\)/);
+
+		releaseRun!();
+		await waitUntil(() => getMineruPreparseManager().activeActivities().length === 0);
 	});
 });

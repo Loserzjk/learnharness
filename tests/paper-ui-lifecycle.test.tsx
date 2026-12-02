@@ -204,4 +204,83 @@ describe("Ticket 02 — Slice 4: Paper UI progress, cancel, retry/replace & Mine
 		);
 		assert.doesNotMatch(lockedHtml, /data-testid="paper-replace-open"/);
 	});
+
+	it("PaperStatusBanner consumes structured progress and renders live 1s elapsed timer during parsing", () => {
+		const startedAt = new Date(Date.now() - 12_000).toISOString();
+		const structuredHtml = renderToStaticMarkup(
+			<PaperStatusBanner
+				paper={{
+					source: { kind: "pdf", sourcePath: "/tmp/paper.pdf", label: "paper.pdf" },
+					status: "parsing",
+					jobId: "job-struct-1",
+				}}
+				job={{
+					id: "job-struct-1",
+					sourcePath: "/tmp/paper.pdf",
+					displayName: "paper.pdf",
+					tier: "standard",
+					source: "manual",
+					upload: false,
+					status: "running",
+					createdAt: startedAt,
+					startedAt,
+					// Deliberately omit percentage from activity to verify structured progress takes priority
+					activity: "mineru (standard): preprocessing",
+					progress: {
+						stage: "parsing",
+						label: "Parsing 10/20 pages",
+						percent: 50,
+						completed: 10,
+						total: 20,
+						unit: "pages",
+						detail: "Layout",
+					},
+				}}
+				readingStarted={false}
+				busy={false}
+				onCancel={() => {}}
+				onRetry={() => {}}
+				onReplace={() => {}}
+			/>,
+		);
+		assert.match(structuredHtml, /Parsing 10\/20 pages \(50%\) · Layout/);
+		assert.match(structuredHtml, /aria-valuenow="50"/);
+		assert.match(structuredHtml, /width:50%/);
+		assert.match(structuredHtml, /data-testid="paper-parse-elapsed"/);
+		assert.match(structuredHtml, /\b1[23]s\b/);
+
+		const connectingHtml = renderToStaticMarkup(
+			<PaperStatusBanner
+				paper={{
+					source: { kind: "pdf", sourcePath: "/tmp/paper.pdf", label: "paper.pdf" },
+					status: "parsing",
+					jobId: "job-struct-2",
+				}}
+				job={{
+					id: "job-struct-2",
+					sourcePath: "/tmp/paper.pdf",
+					displayName: "paper.pdf",
+					tier: "standard",
+					source: "manual",
+					upload: false,
+					status: "running",
+					createdAt: startedAt,
+					startedAt,
+					activity: "mineru (standard): connecting",
+					progress: {
+						stage: "connecting",
+						label: "Connecting to MinerU service…",
+					},
+				}}
+				readingStarted={false}
+				busy={false}
+				onCancel={() => {}}
+				onRetry={() => {}}
+				onReplace={() => {}}
+			/>,
+		);
+		assert.match(connectingHtml, /Connecting to MinerU service…/);
+		assert.doesNotMatch(connectingHtml, /aria-valuenow=/);
+		assert.match(connectingHtml, /animate-pulse/);
+	});
 });

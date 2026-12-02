@@ -24,6 +24,7 @@ export {
 	type MineruPrepareResult,
 } from "../agent/subagents/mineru.ts";
 export * from "./mineru-preparse.ts";
+export { folderOpenerOverride, handleOpenMineruFolder, type FolderOpener } from "./mineru-open-folder.ts";
 export * from "./commit-positions.ts";
 export * from "./jobs.ts";
 export { prepareSubmissionImages, prepareSubmissionImageChannels } from "./submission-images.ts";

@@ -37,6 +37,18 @@ export function formatMineruProgressActivity(tier: MineruTier, progress: MineruP
 	return `mineru (${tier}): ${progress.label}${detailSuffix}`;
 }
 
+export function formatMineruProgressLabel(progress: MineruProgress): string {
+	const pctSuffix =
+		progress.percent !== undefined && !progress.label.includes("%")
+			? ` (${progress.percent}%)`
+			: "";
+	const detailSuffix =
+		progress.detail && !progress.label.includes(progress.detail)
+			? ` · ${progress.detail}`
+			: "";
+	return `${progress.label}${pctSuffix}${detailSuffix}`;
+}
+
 export interface MineruPreparseJobSnapshot {
 	id: string;
 	sourcePath: string;
@@ -55,6 +67,7 @@ export interface MineruPreparseJobSnapshot {
 	error?: string;
 	activity?: string;
 	archiveTitle?: string;
+	archiveDir?: string;
 	progress?: MineruProgress;
 }
 
@@ -72,6 +85,7 @@ export interface MineruCacheEntrySummary {
 	updatedAt: string;
 	title?: string;
 	dirName?: string;
+	archiveDir?: string;
 	markdownFile?: string;
 	originalFile?: string;
 	hasOriginal?: boolean;
@@ -101,6 +115,8 @@ export interface MineruPathStatusEntry {
 	tier?: MineruTier;
 	pageCount?: number;
 	error?: string;
+	activity?: string;
+	progress?: MineruProgress;
 }
 
 export const MINERU_CACHE_KEY_RE = /^[0-9a-f]{64}_(?:flash|basic|standard|advanced)$/i;

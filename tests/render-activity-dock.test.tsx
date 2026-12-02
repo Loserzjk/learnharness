@@ -387,4 +387,65 @@ describe("activity section render", () => {
 			for (const [key, descriptor] of saved) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
 		}
 	});
+
+	it("renders preparse structured stage, page/percentage progress, and updates smoothly without remounting", async () => {
+		const progress1 = {
+			stage: "parsing" as const,
+			label: "Parsing 10/20 pages",
+			percent: 50,
+			completed: 10,
+			total: 20,
+			unit: "pages" as const,
+			detail: "Layout",
+		};
+		const feed1: ActivityFeed = {
+			jobs: [],
+			extractions: [],
+			preparses: [{
+				id: "preparse_prog_1",
+				title: "paper.pdf",
+				sourcePath: "/course/paper.pdf",
+				tier: "standard",
+				status: "running",
+				source: "manual",
+				activity: "mineru (standard): preprocessing",
+				progress: progress1,
+				startedAt: NOW - 8_000,
+			}],
+		};
+		const blob = toBlobs(feed1)[0]!;
+		assert.deepEqual(blob.preparseProgress, progress1);
+
+		const dom = parseHTML("<html><body><div id='root'></div></body></html>");
+		const globals = { window: dom.window, self: dom.window, document: dom.document, HTMLElement: dom.window.HTMLElement,
+			Element: dom.window.Element, Node: dom.window.Node, MutationObserver: dom.window.MutationObserver, IS_REACT_ACT_ENVIRONMENT: true };
+		const saved = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+		Object.assign(globalThis, globals);
+		const root = createRoot(dom.document.querySelector("#root")!);
+		try {
+			await act(async () => { root.render(<ActivitySection feed={feed1} />); });
+			const rowEl = dom.document.querySelector("[data-testid='activity-blob-preparse']")!;
+			assert.match(rowEl.textContent ?? "", /Parsing 10\/20 pages \(50%\) · Layout/);
+			const bar = dom.document.querySelector("[data-testid='activity-preparse-progress']")!;
+			assert.equal(bar.getAttribute("role"), "progressbar");
+			assert.equal(bar.getAttribute("aria-valuenow"), "50");
+			assert.ok(dom.document.querySelector("[data-testid='activity-blob-elapsed']"));
+
+			const feed2: ActivityFeed = {
+				jobs: [],
+				extractions: [],
+				preparses: [{
+					...feed1.preparses![0]!,
+					progress: { ...progress1, label: "Parsing 15/20 pages", percent: 75, completed: 15 },
+				}],
+			};
+			await act(async () => { root.render(<ActivitySection feed={feed2} />); });
+			assert.equal(dom.document.querySelector("[data-testid='activity-blob-preparse']"), rowEl, "row element is reused without flicker");
+			assert.equal(bar.getAttribute("aria-valuenow"), "75");
+			assert.match(rowEl.textContent ?? "", /Parsing 15\/20 pages \(75%\) · Layout/);
+		} finally {
+			await act(async () => root.unmount());
+			for (const [key, descriptor] of saved) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
+		}
+	});
 });
