@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AUTH_FILE, PATHS } from "../../../config.ts";
+import { isSafeArchiveFilename } from "../../core/mineru.ts";
 import { comparisonPath, guardSourcePath, isWithin, realSourcePath as realOrMissing, resolvePolicy, type ResolvedFileAccessPolicy } from "./file-access.ts";
 
 /**
@@ -177,18 +178,6 @@ function checkedSourcePath(absolute: string, denied: (absolute: string) => boole
 }
 
 const MINERU_CACHE_KEY_RE = /^[0-9a-f]{64}_(?:flash|basic|standard|advanced)$/i;
-
-function isSafeArchiveFilename(name: unknown): name is string {
-	return (
-		typeof name === "string" &&
-		name.length > 0 &&
-		name !== "." &&
-		name !== ".." &&
-		!name.includes("/") &&
-		!name.includes("\\") &&
-		!name.includes("\0")
-	);
-}
 
 /**
  * Controlled MinerU cache bypass for `fileAccess.restricted === true`:

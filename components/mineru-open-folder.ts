@@ -43,3 +43,35 @@ export async function requestOpenMineruFolder(
 		return { ok: false, copied, ...(fallbackDirPath ? { dirPath: fallbackDirPath } : {}), error };
 	}
 }
+
+export type OpenFolderFeedback =
+	| { kind: "opened"; message: string }
+	| { kind: "copied"; message: string }
+	| { kind: "error"; message: string };
+
+export function formatOpenFolderFeedback(
+	result: OpenFolderClientResult,
+	options?: {
+		fallbackDirPath?: string;
+		locale?: "en" | "zh";
+	},
+): OpenFolderFeedback {
+	const locale = options?.locale ?? "en";
+	if (result.ok) {
+		return {
+			kind: "opened",
+			message: locale === "zh" ? "已打开解析文件夹" : `Opened folder: ${result.dirPath}`,
+		};
+	}
+	const dirPath = result.dirPath ?? options?.fallbackDirPath;
+	if (result.copied && dirPath) {
+		return {
+			kind: "copied",
+			message:
+				locale === "zh"
+					? `无法直接打开，已复制路径：${dirPath}`
+					: `${result.error} Copied path to clipboard: ${dirPath}`,
+		};
+	}
+	return { kind: "error", message: result.error };
+}

@@ -13,6 +13,7 @@ import {
 	formatMineruProgressActivity,
 	isMineruSupportedPath,
 	isMineruTier,
+	isSafeArchiveFilename,
 	isValidMineruCacheKey,
 	type MineruArchiveOrigin,
 	type MineruCacheEntrySummary,
@@ -452,18 +453,6 @@ async function verifyAssetFiles(baseDir: string, relPaths: readonly string[]): P
 	return true;
 }
 
-function isSafeSingleFilename(name: unknown): name is string {
-	return (
-		typeof name === "string" &&
-		name.length > 0 &&
-		name !== "." &&
-		name !== ".." &&
-		!name.includes("/") &&
-		!name.includes("\\") &&
-		!name.includes("\0")
-	);
-}
-
 const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i;
 const ARCHIVE_BASE_NAME_MAX_CHARS = 100;
 
@@ -611,7 +600,7 @@ async function readArchiveIndex(cacheRoot: string): Promise<Record<string, strin
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
 		const out: Record<string, string> = {};
 		for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-			if (isValidMineruCacheKey(k) && isSafeSingleFilename(v) && !v.startsWith(".")) {
+			if (isValidMineruCacheKey(k) && isSafeArchiveFilename(v) && !v.startsWith(".")) {
 				out[k] = v;
 			}
 		}
@@ -736,7 +725,7 @@ export async function readValidMineruCache(
 		) {
 			return null;
 		}
-		const markdownFile = isSafeSingleFilename(meta.markdownFile) ? meta.markdownFile : "markdown.md";
+		const markdownFile = isSafeArchiveFilename(meta.markdownFile) ? meta.markdownFile : "markdown.md";
 		const markdown = await fs.readFile(path.join(cacheDir, markdownFile), "utf8");
 		const pagesParsed = JSON.parse(await fs.readFile(path.join(cacheDir, "pages.json"), "utf8")) as {
 			pageCount?: number;
@@ -768,7 +757,7 @@ export async function readValidMineruCache(
 			/* no images dir */
 		}
 		let originalFile: string | undefined;
-		if (isSafeSingleFilename(meta.originalFile)) {
+		if (isSafeArchiveFilename(meta.originalFile)) {
 			try {
 				const st = await fs.stat(path.join(cacheDir, meta.originalFile));
 				if (st.isFile() && st.size > 0) originalFile = meta.originalFile;

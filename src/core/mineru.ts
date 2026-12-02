@@ -270,6 +270,18 @@ export function effectiveMineruTierForPath(
 	return isMineruFlashOnlyPath(filePath) ? "flash" : configuredTier;
 }
 
+export function isSafeArchiveFilename(name: unknown): name is string {
+	return (
+		typeof name === "string" &&
+		name.length > 0 &&
+		name !== "." &&
+		name !== ".." &&
+		!name.includes("/") &&
+		!name.includes("\\") &&
+		!name.includes("\0")
+	);
+}
+
 function sanitizeOptionalPath(value: unknown): string | undefined {
 	if (typeof value !== "string" || value.includes("\0")) return undefined;
 	const trimmed = value.trim();

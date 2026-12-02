@@ -221,6 +221,9 @@ describe("activity dock pure layer", () => {
 	});
 
 	it("formatElapsed ticks compactly", () => {
+		assert.equal(formatElapsed(-5_000), "0s");
+		assert.equal(formatElapsed(Number.NaN), "0s");
+		assert.equal(formatElapsed(Number.POSITIVE_INFINITY), "0s");
 		assert.equal(formatElapsed(45_000), "45s");
 		assert.equal(formatElapsed(184_000), "3m 04s");
 		assert.equal(formatElapsed(4_320_000), "1h 12m");

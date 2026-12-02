@@ -43,9 +43,13 @@ import {
 	type MineruPreparseSnapshot,
 	type MineruTier,
 } from "@/src/core";
-import { useActivity } from "@/components/activity-dock";
+import { formatElapsed, useActivity } from "@/components/activity-dock";
 import { HostDialog } from "@/components/host-dialog";
-import { copyTextToClipboard, requestOpenMineruFolder } from "@/components/mineru-open-folder";
+import {
+	copyTextToClipboard,
+	formatOpenFolderFeedback,
+	requestOpenMineruFolder,
+} from "@/components/mineru-open-folder";
 import { useInteractionLayers, type CloseOutcome } from "@/components/interaction-layers";
 import { MenuShell } from "@/components/menu-shell";
 import { useNotifyHub } from "@/components/server-events";
@@ -490,20 +494,6 @@ function summarizeEnqueue(res: EnqueuePreparseResponse): { notice?: string; erro
 	return { notice, ...(error ? { error } : {}) };
 }
 
-function formatDurationMs(ms: number): string {
-	if (!Number.isFinite(ms) || ms < 0) return "0s";
-	const totalSec = Math.floor(ms / 1000);
-	if (totalSec < 60) return `${totalSec}s`;
-	if (totalSec < 3600) {
-		const m = Math.floor(totalSec / 60);
-		const s = totalSec % 60;
-		return `${m}m ${String(s).padStart(2, "0")}s`;
-	}
-	const h = Math.floor(totalSec / 3600);
-	const m = Math.floor((totalSec % 3600) / 60);
-	return `${h}h ${String(m).padStart(2, "0")}m`;
-}
-
 function jobStatusLabel(job: MineruPreparseJobSnapshot): string {
 	if (job.status === "queued") return "Queued";
 	if (job.status === "running") {
@@ -608,15 +598,12 @@ export function MineruPreparseDialogBody({
 	const handleOpenFolder = async (cacheKey: string, fallbackDirPath?: string) => {
 		setError(null);
 		const result = await requestOpenMineruFolder({ cacheKey }, fallbackDirPath);
-		if (result.ok) {
-			setNotice(`Opened folder: ${result.dirPath}`);
-			return;
+		const feedback = formatOpenFolderFeedback(result, { fallbackDirPath, locale: "en" });
+		if (feedback.kind === "error") {
+			setError(feedback.message);
+		} else {
+			setNotice(feedback.message);
 		}
-		if (result.copied && result.dirPath) {
-			setNotice(`${result.error} Copied path to clipboard: ${result.dirPath}`);
-			return;
-		}
-		setError(result.error);
 	};
 
 	const handleCopyPath = async (dirPath: string | undefined) => {
@@ -1101,14 +1088,14 @@ export function MineruPreparseDialogBody({
 								const finishedMs = job.finishedAt ? Date.parse(job.finishedAt) : Number.NaN;
 								const runningElapsed =
 									job.status === "running" && Number.isFinite(startedMs)
-										? formatDurationMs(nowMs - startedMs)
+										? formatElapsed(nowMs - startedMs)
 										: null;
 								const totalDuration =
 									job.status !== "running" &&
 									job.status !== "queued" &&
 									Number.isFinite(startedMs) &&
 									Number.isFinite(finishedMs)
-										? formatDurationMs(finishedMs - startedMs)
+										? formatElapsed(finishedMs - startedMs)
 										: null;
 								const pct = job.progress?.percent;
 								return (

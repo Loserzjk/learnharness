@@ -302,6 +302,25 @@ describe("PaperOutlineChip & PaperOutlineDrawer (Ticket 04)", () => {
 			const statusText = dom.rootEl.querySelector('[data-testid="paper-outline-folder-status"]')?.textContent ?? "";
 			assert.match(statusText, /已复制路径/);
 
+			// Top-bar PaperOpenFolderButton also shows visible inline status on fallbackCopy without hovering
+			assert.equal(dom.rootEl.querySelector('[data-testid="paper-topbar-folder-status"]'), null);
+			await act(async () => {
+				topBtn.click();
+				await Promise.resolve();
+			});
+			const topStatusEl = dom.rootEl.querySelector('[data-testid="paper-topbar-folder-status"]');
+			assert.ok(topStatusEl);
+			assert.equal(topStatusEl.getAttribute("role"), "status");
+			assert.match(topStatusEl.textContent ?? "", /已复制路径/);
+
+			// Succeeding on a subsequent click clears the inline status pill
+			returnFallback = false;
+			await act(async () => {
+				topBtn.click();
+				await Promise.resolve();
+			});
+			assert.equal(dom.rootEl.querySelector('[data-testid="paper-topbar-folder-status"]'), null);
+
 			await act(async () => {
 				root.unmount();
 			});

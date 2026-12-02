@@ -327,7 +327,8 @@ export function toBlobs(feed: ActivityFeed): ActivityBlob[] {
 
 /** Elapsed as a compact ticking string: 45s / 3m 04s / 1h 12m. */
 export function formatElapsed(ms: number): string {
-	const s = Math.max(0, Math.floor(ms / 1000));
+	if (!Number.isFinite(ms) || ms < 0) return "0s";
+	const s = Math.floor(ms / 1000);
 	if (s < 60) return `${s}s`;
 	const m = Math.floor(s / 60);
 	if (m < 60) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
