@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
 	ChevronUpIcon,
+	FileTextIcon,
 	LockIcon,
 	Maximize2Icon,
 	Minimize2Icon,
@@ -95,6 +96,8 @@ interface PaperFigureStageProps {
 	queuedNotice: string | null;
 	onDismissNotice: () => void;
 	heightPercent: number;
+	hasPdf?: boolean;
+	onViewPdfPage?: (page: number) => void;
 }
 
 export function PaperFigureStage({
@@ -109,6 +112,8 @@ export function PaperFigureStage({
 	queuedNotice,
 	onDismissNotice,
 	heightPercent,
+	hasPdf,
+	onViewPdfPage,
 }: PaperFigureStageProps) {
 	const viewportRef = useRef<HTMLDivElement | null>(null);
 	const activeFigure = useMemo(
@@ -274,6 +279,20 @@ export function PaperFigureStage({
 					</button>
 
 					<span className="mx-0.5 h-3.5 w-px bg-border/60" />
+
+					{hasPdf && activeFigure.page && onViewPdfPage && (
+						<button
+							type="button"
+							data-testid="paper-figure-view-pdf-page"
+							data-page={activeFigure.page}
+							onClick={() => onViewPdfPage(activeFigure.page!)}
+							title={`查看原版 PDF 第 ${activeFigure.page} 页`}
+							className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/10"
+						>
+							<FileTextIcon className="size-3" />
+							<span>查看原版 PDF 第 {activeFigure.page} 页</span>
+						</button>
+					)}
 
 					<button
 						type="button"

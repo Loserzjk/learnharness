@@ -48,7 +48,7 @@ function seedArchiveWithImages() {
 			language: "en",
 			pageCount: 1,
 			sourcePaths: [],
-			imageFiles: ["fig1.png", "fig2.jpg"],
+			imageFiles: ["images/fig1.png", "images/fig2.jpg"],
 			markdownFile: "markdown.md",
 		}),
 		"utf8",
@@ -133,5 +133,98 @@ describe("GET /api/chats/[id]/paper/asset", () => {
 			const res = await getPaperAsset(new Request(badUrl), { params: Promise.resolve({ id: chat.id }) });
 			assert.ok(res.status === 400 || res.status === 403 || res.status === 404, `Expected rejection for ${badUrl}, got ${res.status}`);
 		}
+	});
+
+	it("serves archived original PDF first, falls back to authorized pdfPath, enforces security, and returns 404 when unbound", async () => {
+		const archive = seedArchiveWithImages();
+		const archivedPdfBytes = Buffer.from("%PDF-1.4\n%archived-original\n", "utf8");
+		const fallbackPdfBytes = Buffer.from("%PDF-1.4\n%fallback-source\n", "utf8");
+		const archivedPdfPath = path.join(archive.dir, "original.pdf");
+		const fallbackPdfPath = path.join(tempDataDir, "source-paper.pdf");
+		fs.writeFileSync(archivedPdfPath, archivedPdfBytes);
+		fs.writeFileSync(fallbackPdfPath, fallbackPdfBytes);
+
+		// Update meta.json to declare originalFile
+		const metaPath = path.join(archive.dir, "meta.json");
+		const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+		meta.originalFile = "original.pdf";
+		meta.sourcePaths = [fallbackPdfPath];
+		fs.writeFileSync(metaPath, JSON.stringify(meta), "utf8");
+
+		// 1) Archived original PDF takes priority even if artifacts.pdfPath points to fallbackPdfPath
+		const chatWithArchived = await chatStore.createChat("Archived PDF Paper", "paper", {
+			source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "Archived PDF Paper" },
+			status: "ready",
+			artifacts: {
+				markdownPath: archive.markdownPath,
+				pagesJsonPath: archive.pagesJsonPath,
+				imagesDir: archive.imagesDir,
+				pdfPath: fallbackPdfPath,
+				cacheKey: archive.cacheKey,
+				pageCount: 1,
+			},
+		});
+		const archivedRes = await getPaperAsset(
+			new Request(`http://localhost/api/chats/${chatWithArchived.id}/paper/asset?kind=pdf&path=${encodeURIComponent(fallbackPdfPath)}`),
+			{ params: Promise.resolve({ id: chatWithArchived.id }) },
+		);
+		assert.equal(archivedRes.status, 200);
+		assert.equal(archivedRes.headers.get("content-type"), "application/pdf");
+		assert.deepEqual(Buffer.from(await archivedRes.arrayBuffer()), archivedPdfBytes);
+
+		// 2) Fallback to authorized pdfPath when archive lacks originalFile (older hash archive)
+		const legacyArchive = seedArchiveWithImages();
+		const legacyChat = await chatStore.createChat("Legacy PDF Paper", "paper", {
+			source: { kind: "mineru-cache", cacheKey: legacyArchive.cacheKey, label: "Legacy PDF Paper" },
+			status: "ready",
+			artifacts: {
+				markdownPath: legacyArchive.markdownPath,
+				pagesJsonPath: legacyArchive.pagesJsonPath,
+				imagesDir: legacyArchive.imagesDir,
+				pdfPath: fallbackPdfPath,
+				cacheKey: legacyArchive.cacheKey,
+				pageCount: 1,
+			},
+		});
+		const fallbackRes = await getPaperAsset(
+			new Request(`http://localhost/api/chats/${legacyChat.id}/paper/asset?kind=pdf`),
+			{ params: Promise.resolve({ id: legacyChat.id }) },
+		);
+		assert.equal(fallbackRes.status, 200);
+		assert.equal(fallbackRes.headers.get("content-type"), "application/pdf");
+		assert.deepEqual(Buffer.from(await fallbackRes.arrayBuffer()), fallbackPdfBytes);
+
+		// 3) Security boundary: reject sensitive/non-PDF pdfPath
+		const secretFile = path.join(tempDataDir, ".env.secret");
+		fs.writeFileSync(secretFile, "SECRET=123", "utf8");
+		const blockedChat = await chatStore.createChat("Blocked PDF Paper", "paper", {
+			source: { kind: "mineru-md", sourcePath: archive.markdownPath, label: "Blocked" },
+			status: "ready",
+			artifacts: {
+				markdownPath: archive.markdownPath,
+				pdfPath: secretFile,
+				pageCount: 1,
+			},
+		});
+		const blockedRes = await getPaperAsset(
+			new Request(`http://localhost/api/chats/${blockedChat.id}/paper/asset?kind=pdf`),
+			{ params: Promise.resolve({ id: blockedChat.id }) },
+		);
+		assert.equal(blockedRes.status, 403);
+
+		// 4) Clear 404 when session has no PDF bound (e.g., external Markdown only)
+		const mdOnlyChat = await chatStore.createChat("Markdown Only Paper", "paper", {
+			source: { kind: "mineru-md", sourcePath: archive.markdownPath, label: "MD Only" },
+			status: "ready",
+			artifacts: {
+				markdownPath: archive.markdownPath,
+				pageCount: 1,
+			},
+		});
+		const noPdfRes = await getPaperAsset(
+			new Request(`http://localhost/api/chats/${mdOnlyChat.id}/paper/asset?kind=pdf`),
+			{ params: Promise.resolve({ id: mdOnlyChat.id }) },
+		);
+		assert.equal(noPdfRes.status, 404);
 	});
 });

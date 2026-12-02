@@ -1,8 +1,10 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { resolveMineruArchiveArtifacts } from "@/src/agent/subagents/mineru.ts";
 import { isWithin, realSourcePath } from "@/src/agent/tools/file-access.ts";
 import { resolveSourcePath } from "@/src/agent/tools/fs-shared.ts";
 import { relocatePaperArtifactsIfStale } from "@/src/agent/tools/paper-document.ts";
+import { isMineruPdfPath, isValidMineruCacheKey } from "@/src/core/mineru.ts";
 import { chatStore } from "@/src/store/chats.ts";
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
@@ -59,8 +61,65 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
 
 	const url = new URL(req.url);
 	const kind = url.searchParams.get("kind");
-	if (kind !== "image") {
+	if (kind !== "image" && kind !== "pdf") {
 		return Response.json({ error: "Unsupported or missing asset kind" }, { status: 400 });
+	}
+
+	if (kind === "pdf") {
+		try {
+			const artifacts = await relocatePaperArtifactsIfStale(chat.paper.artifacts);
+			let resolvedPdf: string | null = null;
+
+			// 1. Prefer the archived original PDF inside the session's MinerU archive.
+			if (artifacts.cacheKey && isValidMineruCacheKey(artifacts.cacheKey)) {
+				const archive = await resolveMineruArchiveArtifacts(artifacts.cacheKey);
+				if (archive?.originalPath && isMineruPdfPath(archive.originalPath)) {
+					const realArchiveRoot = realSourcePath(archive.cacheDir);
+					const realArchivedPdf = realSourcePath(archive.originalPath);
+					if (isWithin(realArchivedPdf, realArchiveRoot, process.platform === "win32")) {
+						const candidate = resolveSourcePath(realArchivedPdf);
+						try {
+							const stat = await fs.stat(candidate);
+							if (stat.isFile()) resolvedPdf = candidate;
+						} catch {
+							/* fall back to artifacts.pdfPath if archived original is unreadable */
+						}
+					}
+				}
+			}
+
+			// 2. Fallback to authorized pdfPath (e.g. older cache dirs without archived original or external dir).
+			if (!resolvedPdf && artifacts.pdfPath) {
+				const candidate = resolveSourcePath(artifacts.pdfPath);
+				if (!isMineruPdfPath(candidate)) {
+					return Response.json({ error: "Invalid or unauthorized PDF path" }, { status: 403 });
+				}
+				resolvedPdf = candidate;
+			}
+
+			if (!resolvedPdf) {
+				return Response.json({ error: "PDF asset not found for this paper session" }, { status: 404 });
+			}
+
+			const bytes = await fs.readFile(resolvedPdf);
+			return new Response(bytes, {
+				status: 200,
+				headers: {
+					"Content-Type": "application/pdf",
+					"Content-Disposition": "inline",
+					"Cache-Control": "private, max-age=3600",
+				},
+			});
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			if (/access denied|blocked|not allowed|restricted/i.test(message)) {
+				return Response.json({ error: message }, { status: 403 });
+			}
+			if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+				return Response.json({ error: "PDF asset not found" }, { status: 404 });
+			}
+			return Response.json({ error: message }, { status: 500 });
+		}
 	}
 
 	const rawPath = url.searchParams.get("path");

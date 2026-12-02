@@ -1,0 +1,546 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+	ChevronLeftIcon,
+	ChevronRightIcon,
+	MaximizeIcon,
+	ZoomInIcon,
+	ZoomOutIcon,
+} from "lucide-react";
+import { cn } from "@/lib/utils";
+
+export interface PdfPageSize {
+	width: number;
+	height: number;
+}
+
+export interface PdfPageRenderOptions {
+	canvas: HTMLCanvasElement;
+	textLayer: HTMLDivElement;
+	scale: number;
+}
+
+export interface PdfDocumentHandle {
+	pageCount: number;
+	getPageSize: (pageNumber: number) => Promise<PdfPageSize> | PdfPageSize;
+	renderPage: (
+		pageNumber: number,
+		options: PdfPageRenderOptions,
+	) => Promise<(() => void) | void> | (() => void) | void;
+	destroy?: () => Promise<void> | void;
+}
+
+export type PdfDocumentLoader = (url: string) => Promise<PdfDocumentHandle> | PdfDocumentHandle;
+
+export interface PdfJumpRequest {
+	page: number;
+	nonce: number;
+}
+
+const MIN_SCALE = 0.5;
+const MAX_SCALE = 3.0;
+const SCALE_STEP = 0.2;
+const DEFAULT_PAGE_WIDTH = 612;
+const DEFAULT_PAGE_HEIGHT = 792;
+
+function clampScale(value: number): number {
+	return Math.round(Math.min(MAX_SCALE, Math.max(MIN_SCALE, value)) * 100) / 100;
+}
+
+function clampPage(page: number, total: number): number {
+	if (total <= 0) return 1;
+	return Math.min(total, Math.max(1, Math.trunc(page)));
+}
+
+function scheduleScroll(fn: () => void): () => void {
+	if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+		const id = window.requestAnimationFrame(fn);
+		return () => window.cancelAnimationFrame(id);
+	}
+	const id = setTimeout(fn, 0);
+	return () => clearTimeout(id);
+}
+
+/**
+ * Default browser-side `pdfjs-dist` loader.
+ * Kept behind `PdfDocumentLoader` so automated tests can inject a synchronous fake renderer.
+ */
+export async function loadPdfDocumentWithPdfjs(url: string): Promise<PdfDocumentHandle> {
+	const pdfjs = await import("pdfjs-dist");
+	if (typeof window !== "undefined" && !pdfjs.GlobalWorkerOptions.workerSrc) {
+		pdfjs.GlobalWorkerOptions.workerSrc = new URL(
+			"pdfjs-dist/build/pdf.worker.min.mjs",
+			import.meta.url,
+		).toString();
+	}
+
+	const loadingTask = pdfjs.getDocument({ url });
+	const pdfDoc = await loadingTask.promise;
+	const pageCache = new Map<number, import("pdfjs-dist").PDFPageProxy>();
+
+	const getPage = async (pageNumber: number) => {
+		const cached = pageCache.get(pageNumber);
+		if (cached) return cached;
+		const page = await pdfDoc.getPage(pageNumber);
+		pageCache.set(pageNumber, page);
+		return page;
+	};
+
+	return {
+		pageCount: pdfDoc.numPages,
+		async getPageSize(pageNumber: number) {
+			const page = await getPage(pageNumber);
+			const vp = page.getViewport({ scale: 1 });
+			return { width: vp.width, height: vp.height };
+		},
+		async renderPage(pageNumber, { canvas, textLayer, scale }) {
+			const page = await getPage(pageNumber);
+			const viewport = page.getViewport({ scale });
+			const outputScale = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+
+			canvas.width = Math.floor(viewport.width * outputScale);
+			canvas.height = Math.floor(viewport.height * outputScale);
+			canvas.style.width = `${Math.floor(viewport.width)}px`;
+			canvas.style.height = `${Math.floor(viewport.height)}px`;
+
+			const ctx = canvas.getContext("2d");
+			if (!ctx) return;
+
+			const renderTask = page.render({
+				canvasContext: ctx,
+				canvas,
+				transform: outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : undefined,
+				viewport,
+			});
+
+			textLayer.replaceChildren();
+			textLayer.style.width = `${Math.floor(viewport.width)}px`;
+			textLayer.style.height = `${Math.floor(viewport.height)}px`;
+
+			const textContent = await page.getTextContent();
+			const tl = new pdfjs.TextLayer({
+				textContentSource: textContent,
+				container: textLayer,
+				viewport,
+			});
+
+			let cancelled = false;
+			await Promise.all([renderTask.promise, tl.render()]).catch(() => {
+				if (!cancelled) {
+					// Ignore transient cancellation errors on rapid zoom or unmount
+				}
+			});
+
+			return () => {
+				cancelled = true;
+				try {
+					renderTask.cancel();
+				} catch {
+					/* ignore */
+				}
+				try {
+					tl.cancel();
+				} catch {
+					/* ignore */
+				}
+			};
+		},
+		async destroy() {
+			await loadingTask.destroy();
+		},
+	};
+}
+
+function PdfPageItem({
+	handle,
+	pageNumber,
+	scale,
+	isLocated,
+}: {
+	handle: PdfDocumentHandle;
+	pageNumber: number;
+	scale: number;
+	isLocated: boolean;
+}) {
+	const canvasRef = useRef<HTMLCanvasElement | null>(null);
+	const textLayerRef = useRef<HTMLDivElement | null>(null);
+	const [size, setSize] = useState<PdfPageSize>({
+		width: DEFAULT_PAGE_WIDTH,
+		height: DEFAULT_PAGE_HEIGHT,
+	});
+
+	useEffect(() => {
+		let cancelled = false;
+		const resolveSize = async () => {
+			try {
+				const measured = await handle.getPageSize(pageNumber);
+				if (!cancelled && measured.width > 0 && measured.height > 0) {
+					setSize(measured);
+				}
+			} catch {
+				/* keep fallback page dimensions */
+			}
+		};
+		void resolveSize();
+		return () => {
+			cancelled = true;
+		};
+	}, [handle, pageNumber]);
+
+	useEffect(() => {
+		const canvas = canvasRef.current;
+		const textLayer = textLayerRef.current;
+		if (!canvas || !textLayer) return;
+
+		let cleanup: (() => void) | undefined;
+		let cancelled = false;
+
+		const run = async () => {
+			const maybeCleanup = await handle.renderPage(pageNumber, { canvas, textLayer, scale });
+			if (cancelled) {
+				if (typeof maybeCleanup === "function") maybeCleanup();
+				return;
+			}
+			if (typeof maybeCleanup === "function") {
+				cleanup = maybeCleanup;
+			}
+		};
+		void run();
+
+		return () => {
+			cancelled = true;
+			cleanup?.();
+		};
+	}, [handle, pageNumber, scale]);
+
+	const scaledWidth = Math.round(size.width * scale);
+	const scaledHeight = Math.round(size.height * scale);
+
+	return (
+		<section
+			data-testid="paper-pdf-page"
+			data-page-number={pageNumber}
+			data-page-located={isLocated ? "true" : undefined}
+			aria-label={`第 ${pageNumber} 页`}
+			className={cn(
+				"mx-auto flex w-fit flex-col items-center rounded-lg border bg-card/40 p-2.5 shadow-xs transition-all duration-300",
+				isLocated ? "border-primary/60 bg-primary/[0.04] ring-2 ring-primary/30" : "border-border/60",
+			)}
+		>
+			<header
+				data-testid="paper-pdf-page-header"
+				data-page-number={pageNumber}
+				data-located={isLocated ? "true" : undefined}
+				className={cn(
+					"mb-2 flex w-full items-center justify-between rounded px-2 py-1 text-xs transition-colors",
+					isLocated ? "bg-primary/12 font-medium text-primary" : "text-muted-foreground",
+				)}
+			>
+				<span>第 {pageNumber} 页</span>
+				{isLocated && (
+					<span
+						data-testid="paper-pdf-located-badge"
+						className="rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary"
+					>
+						已定位
+					</span>
+				)}
+			</header>
+
+			<div
+				className="relative overflow-hidden rounded-xs bg-white shadow-xs"
+				style={{ width: `${scaledWidth}px`, height: `${scaledHeight}px` }}
+			>
+				<canvas ref={canvasRef} data-testid="paper-pdf-canvas" className="block" />
+				<div
+					ref={textLayerRef}
+					data-testid="paper-pdf-text-layer"
+					data-page-number={pageNumber}
+					className="lh-source-passage absolute inset-0 select-text overflow-hidden text-transparent selection:bg-primary/25"
+				/>
+			</div>
+		</section>
+	);
+}
+
+interface PaperPdfReaderProps {
+	pdfUrl: string;
+	jumpRequest?: PdfJumpRequest | null;
+	pdfLoader?: PdfDocumentLoader;
+}
+
+export function PaperPdfReader({
+	pdfUrl,
+	jumpRequest,
+	pdfLoader = loadPdfDocumentWithPdfjs,
+}: PaperPdfReaderProps) {
+	const scrollerRef = useRef<HTMLDivElement | null>(null);
+	const [handle, setHandle] = useState<PdfDocumentHandle | null>(null);
+	const [loading, setLoading] = useState(true);
+	const [error, setError] = useState<string | null>(null);
+	const [reloadNonce, setReloadNonce] = useState(0);
+
+	const [scale, setScale] = useState(1);
+	const [fitWidthMode, setFitWidthMode] = useState(true);
+	const [currentPage, setCurrentPage] = useState(1);
+	const [pageInput, setPageInput] = useState("1");
+	const [locatedPage, setLocatedPage] = useState<number | null>(null);
+
+	useEffect(() => {
+		let cancelled = false;
+		let activeHandle: PdfDocumentHandle | null = null;
+		setLoading(true);
+		setError(null);
+		setHandle(null);
+
+		const load = async () => {
+			try {
+				const loaded = await pdfLoader(pdfUrl);
+				if (cancelled) {
+					await loaded.destroy?.();
+					return;
+				}
+				activeHandle = loaded;
+				setHandle(loaded);
+				setLoading(false);
+				setCurrentPage((prev) => clampPage(prev, loaded.pageCount));
+			} catch (err) {
+				if (cancelled) return;
+				setError(err instanceof Error ? err.message : "加载原版 PDF 失败");
+				setLoading(false);
+			}
+		};
+		void load();
+
+		return () => {
+			cancelled = true;
+			if (activeHandle?.destroy) {
+				void activeHandle.destroy();
+			}
+		};
+	}, [pdfLoader, pdfUrl, reloadNonce]);
+
+	const computeFitWidthScale = useCallback(async () => {
+		if (!handle) return;
+		const clientWidth = scrollerRef.current?.clientWidth;
+		if (typeof clientWidth !== "number" || !Number.isFinite(clientWidth)) return;
+		const availableWidth = clientWidth - 48;
+		if (availableWidth <= 0) return;
+		try {
+			const pageSize = await handle.getPageSize(1);
+			if (pageSize.width > 0) {
+				setScale(clampScale(availableWidth / pageSize.width));
+			}
+		} catch {
+			/* ignore fit-width measurement failure */
+		}
+	}, [handle]);
+
+	useEffect(() => {
+		if (!fitWidthMode || !handle) return;
+		void computeFitWidthScale();
+	}, [computeFitWidthScale, fitWidthMode, handle]);
+
+	const scrollToPage = useCallback(
+		(targetPage: number, highlight: boolean) => {
+			const total = handle?.pageCount ?? 1;
+			const clamped = clampPage(targetPage, total);
+			setCurrentPage(clamped);
+			setPageInput(String(clamped));
+			if (highlight) {
+				setLocatedPage(clamped);
+			}
+
+			return scheduleScroll(() => {
+				const container = scrollerRef.current;
+				if (!container) return;
+				const el = container.querySelector(
+					`[data-testid="paper-pdf-page"][data-page-number="${clamped}"]`,
+				) as HTMLElement | null;
+				if (el && typeof el.scrollIntoView === "function") {
+					el.scrollIntoView({ behavior: "smooth", block: "start" });
+				}
+			});
+		},
+		[handle?.pageCount],
+	);
+
+	useEffect(() => {
+		if (!jumpRequest || !handle) return;
+		return scrollToPage(jumpRequest.page, true);
+	}, [handle, jumpRequest, scrollToPage]);
+
+	const handleCommitPageInput = (rawValue = pageInput) => {
+		const parsed = Number.parseInt(rawValue.trim(), 10);
+		if (!Number.isFinite(parsed)) {
+			setPageInput(String(currentPage));
+			return;
+		}
+		scrollToPage(parsed, true);
+	};
+
+	const totalPages = handle?.pageCount ?? 0;
+	const zoomPct = Math.round(scale * 100);
+
+	return (
+		<div className="flex min-h-0 flex-1 flex-col bg-muted/15">
+			<div
+				data-testid="paper-pdf-controls"
+				className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/50 bg-background/90 px-4 py-1.5 text-xs"
+			>
+				<div className="flex items-center gap-1.5">
+					<button
+						type="button"
+						data-testid="paper-pdf-prev-page"
+						disabled={!handle || currentPage <= 1}
+						onClick={() => scrollToPage(currentPage - 1, true)}
+						title="上一页"
+						aria-label="上一页"
+						className="inline-flex size-6 items-center justify-center rounded border border-border/60 bg-background text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
+					>
+						<ChevronLeftIcon className="size-3.5" />
+					</button>
+
+					<form
+						onSubmit={(e) => {
+							e.preventDefault();
+							handleCommitPageInput();
+						}}
+						className="flex items-center gap-1"
+					>
+						<input
+							type="text"
+							inputMode="numeric"
+							data-testid="paper-pdf-page-input"
+							aria-label="页码"
+							value={pageInput}
+							onChange={(e) => setPageInput(e.target.value)}
+							onKeyDown={(e) => {
+								if (e.key === "Enter") {
+									e.preventDefault();
+									handleCommitPageInput(e.currentTarget.value);
+								}
+							}}
+							onBlur={(e) => handleCommitPageInput(e.currentTarget.value)}
+							disabled={!handle}
+							className="h-6 w-11 rounded border border-border/70 bg-background px-1.5 text-center text-xs tabular-nums text-foreground outline-none focus:border-primary"
+						/>
+						<span data-testid="paper-pdf-page-total" className="text-[11px] tabular-nums text-muted-foreground">
+							/ {totalPages || "—"}
+						</span>
+					</form>
+
+					<button
+						type="button"
+						data-testid="paper-pdf-next-page"
+						disabled={!handle || currentPage >= totalPages}
+						onClick={() => scrollToPage(currentPage + 1, true)}
+						title="下一页"
+						aria-label="下一页"
+						className="inline-flex size-6 items-center justify-center rounded border border-border/60 bg-background text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
+					>
+						<ChevronRightIcon className="size-3.5" />
+					</button>
+				</div>
+
+				<div className="flex items-center gap-1">
+					<button
+						type="button"
+						data-testid="paper-pdf-zoom-out"
+						disabled={!handle || scale <= MIN_SCALE}
+						onClick={() => {
+							setFitWidthMode(false);
+							setScale((s) => clampScale(s - SCALE_STEP));
+						}}
+						title="缩小"
+						aria-label="缩小 PDF"
+						className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
+					>
+						<ZoomOutIcon className="size-3.5" />
+					</button>
+
+					<span
+						data-testid="paper-pdf-zoom-label"
+						className="min-w-[4ch] text-center text-[11px] tabular-nums text-muted-foreground"
+					>
+						{zoomPct}%
+					</span>
+
+					<button
+						type="button"
+						data-testid="paper-pdf-zoom-in"
+						disabled={!handle || scale >= MAX_SCALE}
+						onClick={() => {
+							setFitWidthMode(false);
+							setScale((s) => clampScale(s + SCALE_STEP));
+						}}
+						title="放大"
+						aria-label="放大 PDF"
+						className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
+					>
+						<ZoomInIcon className="size-3.5" />
+					</button>
+
+					<button
+						type="button"
+						data-testid="paper-pdf-fit-width"
+						aria-pressed={fitWidthMode}
+						disabled={!handle}
+						onClick={() => {
+							setFitWidthMode(true);
+							void computeFitWidthScale();
+						}}
+						title="适合宽度"
+						className={cn(
+							"inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition-colors",
+							fitWidthMode
+								? "bg-primary/10 text-primary"
+								: "text-muted-foreground hover:bg-muted hover:text-foreground",
+						)}
+					>
+						<MaximizeIcon className="size-3" />
+						<span>适合宽度</span>
+					</button>
+				</div>
+			</div>
+
+			<div
+				ref={scrollerRef}
+				data-testid="paper-pdf-reader"
+				className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4"
+			>
+				{loading && (
+					<div className="py-12 text-center text-sm text-muted-foreground">正在加载原版 PDF…</div>
+				)}
+
+				{error && !loading && (
+					<div
+						data-testid="paper-pdf-error"
+						className="mx-auto max-w-md rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive"
+					>
+						<p>{error}</p>
+						<button
+							type="button"
+							onClick={() => setReloadNonce((n) => n + 1)}
+							className="mt-2 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted"
+						>
+							重试
+						</button>
+					</div>
+				)}
+
+				{handle &&
+					Array.from({ length: handle.pageCount }, (_, i) => i + 1).map((pageNumber) => (
+						<PdfPageItem
+							key={pageNumber}
+							handle={handle}
+							pageNumber={pageNumber}
+							scale={scale}
+							isLocated={locatedPage === pageNumber}
+						/>
+					))}
+			</div>
+		</div>
+	);
+}
