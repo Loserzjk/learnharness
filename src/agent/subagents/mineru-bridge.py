@@ -835,15 +835,20 @@ def main() -> int:
             )
             + "\n"
         )
+        _REAL_STDOUT.flush()
         return 0
     except BridgeFailure as exc:
         payload: dict[str, Any] = {"ok": False, "code": exc.code, "error": str(exc)}
         if exc.page_count is not None:
             payload["pageCount"] = exc.page_count
         _REAL_STDOUT.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        _REAL_STDOUT.flush()
         return 0
-    except Exception as exc:
-        _REAL_STDOUT.write(json.dumps({"ok": False, "code": "failed", "error": str(exc)}, ensure_ascii=False) + "\n")
+    except BaseException as exc:
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        _REAL_STDOUT.write(json.dumps({"ok": False, "code": "failed", "error": str(exc) or type(exc).__name__}, ensure_ascii=False) + "\n")
+        _REAL_STDOUT.flush()
         return 0
 
 

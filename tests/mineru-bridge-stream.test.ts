@@ -546,4 +546,42 @@ describe("mineru-bridge.py local MinerUParser stage logs & abort cleanup", () =>
 		await assert.rejects(promise, (err: Error) => err.name === "AbortError");
 		assert.equal(seen.length, 1);
 	});
+
+	it("keeps the rolling tail of stderr and strips ANSI codes when bridge exits without JSON", async () => {
+		const stubPath = path.join(root, "noisy-crash-stub.py");
+		await fs.writeFile(
+			stubPath,
+			[
+				"import sys",
+				"_ = sys.stdin.read()",
+				'for i in range(400):',
+				'    sys.stderr.write(f"\\x1b[32m2026-12-02 09:25:00\\x1b[0m | INFO | early noisy line {i}\\n")',
+				'sys.stderr.write("\\x1b[31mRuntimeError: fatal GPU OOM at tail\\x1b[0m\\n")',
+				"sys.stderr.flush()",
+				"sys.exit(1)",
+			].join("\n"),
+			"utf8",
+		);
+
+		const res = await spawnMineruBridge(
+			{
+				sourcePath: path.join(root, "dummy.pdf"),
+				stagingDir: path.join(root, "staging-crash"),
+				tier: "standard",
+				preferServer: false,
+				autoStartServer: false,
+			},
+			{
+				pythonPath: resolvePythonBin(),
+				scriptPath: stubPath,
+			},
+		);
+
+		assert.equal(res.ok, false);
+		if (!res.ok) {
+			assert.match(res.error, /RuntimeError: fatal GPU OOM at tail/);
+			assert.doesNotMatch(res.error, /\x1b\[/);
+			assert.doesNotMatch(res.error, /early noisy line 0\b/);
+		}
+	});
 });

@@ -369,7 +369,7 @@ export const spawnMineruBridge: MineruBridgeExecutor = async (req, { pythonPath,
 			}
 		});
 		child.stderr.on("data", (chunk: string) => {
-			if (stderr.length < 16_384) stderr += chunk;
+			stderr = (stderr + chunk).slice(-16_384);
 		});
 		child.once("error", (err) => {
 			if (settled) return;
@@ -389,7 +389,8 @@ export const spawnMineruBridge: MineruBridgeExecutor = async (req, { pythonPath,
 				resolve(finalResponse);
 				return;
 			}
-			const tail = stderr.trim().split(/\r?\n/).slice(-3).join(" ").trim();
+			const cleanStderr = stderr.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+			const tail = cleanStderr.trim().split(/\r?\n/).slice(-3).join(" ").trim();
 			resolve({
 				ok: false,
 				code: "failed",
