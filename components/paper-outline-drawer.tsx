@@ -5,6 +5,8 @@ import {
 	CheckCircle2Icon,
 	CircleDotIcon,
 	CircleIcon,
+	CopyIcon,
+	FolderOpenIcon,
 	ListTreeIcon,
 	XIcon,
 } from "lucide-react";
@@ -14,9 +16,72 @@ import {
 	type DerivedPaperOutlineStatuses,
 	type PaperOutline,
 	type PaperOutlineSection,
+	type PaperSessionState,
 } from "@/src/core";
 import { Hint } from "@/components/ui/hint";
+import { copyTextToClipboard, requestOpenMineruFolder } from "./mineru-open-folder";
 import { InteractionLayerOwner, useInteractionLayer } from "./interaction-layers";
+
+function parentDirPath(filePath: string): string | undefined {
+	const trimmed = filePath.trim().replace(/[/\\]+$/, "");
+	const sep = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+	if (sep <= 0) return undefined;
+	return trimmed.slice(0, sep);
+}
+
+export function paperLocalDirPath(paper: PaperSessionState | undefined): string | undefined {
+	if (!paper || paper.status !== "ready") return undefined;
+	if (paper.artifacts?.markdownPath) {
+		return parentDirPath(paper.artifacts.markdownPath);
+	}
+	if (paper.source.kind === "mineru-dir" && paper.source.sourcePath) {
+		return paper.source.sourcePath.trim().replace(/[/\\]+$/, "") || undefined;
+	}
+	if (paper.source.kind === "mineru-md" && paper.source.sourcePath) {
+		return parentDirPath(paper.source.sourcePath);
+	}
+	return undefined;
+}
+
+export function PaperOpenFolderButton({
+	chatId,
+	dirPath,
+}: {
+	chatId: string;
+	dirPath: string;
+}) {
+	const [statusHint, setStatusHint] = useState<string | null>(null);
+
+	const handleClick = async () => {
+		const res = await requestOpenMineruFolder({ chatId }, dirPath);
+		if (res.ok) {
+			setStatusHint(null);
+			return;
+		}
+		if (res.copied) {
+			setStatusHint(`无法直接打开，已复制路径：${res.dirPath ?? dirPath}`);
+		} else {
+			setStatusHint(res.error);
+		}
+	};
+
+	const label = statusHint ?? `打开解析文件夹：${dirPath}`;
+
+	return (
+		<Hint label={label} side="bottom">
+			<button
+				type="button"
+				data-testid="paper-topbar-open-folder"
+				aria-label="打开解析文件夹"
+				title={label}
+				onClick={() => void handleClick()}
+				className="lh-no-drag flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+			>
+				<FolderOpenIcon className="size-3.5" aria-hidden="true" />
+			</button>
+		</Hint>
+	);
+}
 
 function formatPageRange(section: Pick<PaperOutlineSection, "pageStart" | "pageEnd">): string | null {
 	if (section.pageStart === undefined) return null;
@@ -94,6 +159,8 @@ export function PaperOutlineChip({
 export function PaperOutlineDrawer({
 	outline,
 	statuses,
+	chatId,
+	paperDirPath,
 	busy,
 	hasPendingCheck,
 	onJump,
@@ -102,6 +169,8 @@ export function PaperOutlineDrawer({
 }: {
 	outline: PaperOutline;
 	statuses: DerivedPaperOutlineStatuses;
+	chatId?: string;
+	paperDirPath?: string;
 	busy: boolean;
 	hasPendingCheck: boolean;
 	onJump: (sectionId: string) => void;
@@ -109,6 +178,7 @@ export function PaperOutlineDrawer({
 	onClose: () => void;
 }) {
 	const [stagedSection, setStagedSection] = useState<PaperOutlineSection | null>(null);
+	const [folderStatus, setFolderStatus] = useState<string | null>(null);
 	const rootRef = useRef<HTMLDivElement>(null);
 	const blocked = busy || hasPendingCheck;
 	const { covered, total } = progressSummary(outline, statuses);
@@ -160,6 +230,66 @@ export function PaperOutlineDrawer({
 							<XIcon className="size-4" />
 						</button>
 					</div>
+
+					{paperDirPath && (
+						<div
+							data-testid="paper-outline-folder-bar"
+							className="flex flex-col gap-1.5 border-b border-border/80 bg-muted/30 px-4 py-2.5 text-xs"
+						>
+							<div
+								data-testid="paper-outline-dir-path"
+								title={paperDirPath}
+								className="truncate font-mono text-[11px] text-muted-foreground"
+							>
+								{paperDirPath}
+							</div>
+							<div className="flex items-center gap-2">
+								<button
+									type="button"
+									data-testid="paper-outline-open-folder"
+									onClick={() => {
+										if (!chatId) {
+											void copyTextToClipboard(paperDirPath).then((ok) =>
+												setFolderStatus(ok ? "已复制路径到剪贴板" : "复制路径失败"),
+											);
+											return;
+										}
+										void requestOpenMineruFolder({ chatId }, paperDirPath).then((res) => {
+											if (res.ok) {
+												setFolderStatus("已打开解析文件夹");
+											} else if (res.copied) {
+												setFolderStatus(`无法直接打开，已复制路径：${res.dirPath ?? paperDirPath}`);
+											} else {
+												setFolderStatus(res.error);
+											}
+										});
+									}}
+									className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"
+								>
+									<FolderOpenIcon className="size-3" aria-hidden="true" />
+									打开解析文件夹
+								</button>
+								<button
+									type="button"
+									data-testid="paper-outline-copy-path"
+									onClick={() =>
+										void copyTextToClipboard(paperDirPath).then((ok) =>
+											setFolderStatus(ok ? "已复制路径到剪贴板" : "复制路径失败"),
+										)
+									}
+									className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+								>
+									<CopyIcon className="size-3" aria-hidden="true" />
+									复制路径
+								</button>
+							</div>
+							{folderStatus && (
+								<div data-testid="paper-outline-folder-status" className="truncate text-[11px] text-muted-foreground">
+									{folderStatus}
+								</div>
+							)}
+						</div>
+					)}
 
 					{guardReason && (
 						<div

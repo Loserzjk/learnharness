@@ -67,6 +67,7 @@ export interface MineruPreparseJobSnapshot {
 	error?: string;
 	activity?: string;
 	archiveTitle?: string;
+	archiveDir?: string;
 	progress?: MineruProgress;
 }
 
@@ -82,6 +83,7 @@ export interface MineruCacheEntrySummary {
 	updatedAt: string;
 	title?: string;
 	dirName?: string;
+	archiveDir?: string;
 	markdownFile?: string;
 	submittedName?: string;
 }

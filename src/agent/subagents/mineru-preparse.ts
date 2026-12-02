@@ -109,6 +109,7 @@ interface InternalPreparseJob {
 	error?: string;
 	activity?: string;
 	archiveTitle?: string;
+	archiveDir?: string;
 	submittedName?: string;
 	progress?: MineruProgress;
 	progressTimer?: ReturnType<typeof setTimeout>;
@@ -154,6 +155,7 @@ function toSnapshot(job: InternalPreparseJob): MineruPreparseJobSnapshot {
 		...(job.error !== undefined ? { error: job.error } : {}),
 		...(job.activity !== undefined ? { activity: job.activity } : {}),
 		...(job.archiveTitle !== undefined ? { archiveTitle: job.archiveTitle } : {}),
+		...(job.archiveDir !== undefined ? { archiveDir: job.archiveDir } : {}),
 		...(job.progress !== undefined ? { progress: job.progress } : {}),
 	};
 }
@@ -317,6 +319,7 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				job.pageCount = result.meta.pageCount;
 				job.backend = result.meta.backend;
 				if (result.meta.title) job.archiveTitle = result.meta.title;
+				job.archiveDir = result.cacheDir;
 				job.error = undefined;
 			} else if (result.reason === "aborted") {
 				job.status = "aborted";
