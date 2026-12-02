@@ -62,6 +62,19 @@ export interface PaperStageFigure {
 	height?: number;
 }
 
+export interface PaperParagraphPreview {
+	firstSentence: string;
+	page: number;
+}
+
+export interface PaperParagraphTurnAnchor {
+	messageId: string;
+	sourceMessageId?: string;
+	paragraphStart: number;
+	paragraphEnd: number;
+	sectionTitle?: string;
+}
+
 export interface PaperWorkbenchContextValue {
 	isPaperWorkbench: true;
 	activeParagraphRange: { start: number; end: number } | null;
@@ -69,6 +82,9 @@ export interface PaperWorkbenchContextValue {
 	locateParagraphRange: (start: number, end: number) => void;
 	activeFigureId: string | null;
 	pinFigure: (figure: PaperStageFigure) => void;
+	shownFigureKeys: readonly string[];
+	getParagraphPreview: (index: number) => PaperParagraphPreview | null;
+	findFigureByKey: (key: string) => PaperStageFigure | null;
 }
 
 export const PaperWorkbenchContext = createContext<PaperWorkbenchContextValue | null>(null);
@@ -83,19 +99,25 @@ export function extractTranslationsFromUiMessages(messages: ReadonlyArray<LhView
 	anyBilingual: boolean;
 	allNonBilingual: boolean;
 	hasExcerpt: boolean;
+	latestExcerptTurnKey: string | null;
+	latestExcerptRange: { start: number; end: number } | null;
 } {
 	const translations: Record<string, string> = {};
 	let hasExcerpt = false;
 	let anyBilingual = false;
 	let allNonBilingual = true;
+	let latestExcerptTurnKey: string | null = null;
+	let latestExcerptRange: { start: number; end: number } | null = null;
 
 	for (const msg of messages) {
-		for (const part of msg.parts ?? []) {
-			const p = part as { type?: string; state?: string; output?: unknown };
+		for (const [partIdx, part] of (msg.parts ?? []).entries()) {
+			const p = part as { type?: string; state?: string; output?: unknown; toolCallId?: string };
 			if (p.type !== "tool-paper_bilingual_excerpt" || p.state !== "output-available") continue;
 			const parsed = parseBilingualExcerptDetails(p.output);
 			if (!parsed) continue;
 			hasExcerpt = true;
+			latestExcerptRange = { start: parsed.paragraphStart, end: parsed.paragraphEnd };
+			latestExcerptTurnKey = `${msg.id}:${p.toolCallId ?? partIdx}:${parsed.paragraphStart}-${parsed.paragraphEnd}`;
 			if (parsed.bilingual) {
 				anyBilingual = true;
 				allNonBilingual = false;
@@ -113,7 +135,40 @@ export function extractTranslationsFromUiMessages(messages: ReadonlyArray<LhView
 		hasExcerpt,
 		anyBilingual,
 		allNonBilingual: hasExcerpt && allNonBilingual,
+		latestExcerptTurnKey,
+		latestExcerptRange,
 	};
+}
+
+/** Build reverse map `paragraphId -> turnAnchor` from `tool-paper_bilingual_excerpt` parts. */
+export function extractParagraphTurnMapFromUiMessages(
+	messages: ReadonlyArray<LhViewMessage>,
+): Record<string, PaperParagraphTurnAnchor> {
+	const map: Record<string, PaperParagraphTurnAnchor> = {};
+	for (const msg of messages) {
+		for (const part of msg.parts ?? []) {
+			const p = part as {
+				type?: string;
+				state?: string;
+				output?: unknown;
+				sourceMessageId?: string;
+			};
+			if (p.type !== "tool-paper_bilingual_excerpt" || p.state !== "output-available") continue;
+			const parsed = parseBilingualExcerptDetails(p.output);
+			if (!parsed) continue;
+			const anchor: PaperParagraphTurnAnchor = {
+				messageId: msg.id,
+				sourceMessageId: typeof p.sourceMessageId === "string" ? p.sourceMessageId : undefined,
+				paragraphStart: parsed.paragraphStart,
+				paragraphEnd: parsed.paragraphEnd,
+				sectionTitle: parsed.sectionTitle,
+			};
+			for (const item of parsed.items) {
+				map[item.id] = anchor;
+			}
+		}
+	}
+	return map;
 }
 
 function isValidShowImageOutput(raw: unknown): raw is ShowImageDetails {

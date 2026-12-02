@@ -44,6 +44,7 @@ import { blurAfterPointerClick } from "@/components/focus-hygiene";
 import { chartSize, useSessionMermaid } from "@/components/session-overlay";
 import { Hint } from "@/components/ui/hint";
 import { BUILTIN_MERMAID_LANGUAGE, PluginCodeBlock } from "@/components/plugin-renderers";
+import { PaperInlineAnchorChip } from "@/components/paper-inline-anchor-chip";
 
 /** Local rendering profile for host-mounted, display-only Markdown. Ordinary
  * transcript rendering (including SSR/static Streamdown) stays interactive. */
@@ -428,6 +429,10 @@ export function MathDisplay(props: ComponentProps<"span"> & ExtraProps) {
 	const displayOnly = useContext(MarkdownDisplayOnlyContext);
 	const { children, className, node, ...rest } = props;
 	const ref = useRef<HTMLSpanElement>(null);
+	const paperAnchor = (rest as Record<string, unknown>)["data-paper-anchor"];
+	if (paperAnchor === "paragraph" || paperAnchor === "figure") {
+		return <PaperInlineAnchorChip {...props} />;
+	}
 	if (!className?.includes("katex-display")) {
 		return (
 			<span className={className} {...rest}>

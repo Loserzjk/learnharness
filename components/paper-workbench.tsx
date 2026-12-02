@@ -1,17 +1,21 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { PanelLeftOpenIcon } from "lucide-react";
+import { ArrowLeftIcon, LocateFixedIcon, PanelLeftOpenIcon } from "lucide-react";
 import type { LhViewMessage, PaperSessionState } from "@/src/core";
+import { messageAnchorId } from "@/src/core";
 import {
 	PaperWorkbenchContext,
+	extractParagraphTurnMapFromUiMessages,
 	extractShowImageTurnsFromUiMessages,
 	extractTranslationsFromUiMessages,
 	type PaperDocumentFigure,
 	type PaperDocumentPayload,
+	type PaperParagraphTurnAnchor,
 	type PaperStageFigure,
 } from "@/components/paper-workbench-context";
 import { PaperFigureStage } from "@/components/paper-figure-stage";
+import { extractFigureCanonicalKeys } from "@/components/paper-inline-anchors";
 import { PaperPdfReader, type PdfDocumentLoader, type PdfJumpRequest } from "@/components/paper-pdf-reader";
 import { PaperReaderToolbar, type PaperReaderViewMode } from "@/components/paper-reader-toolbar";
 import {
@@ -79,16 +83,29 @@ interface PaperWorkbenchProps {
 	messages: ReadonlyArray<LhViewMessage>;
 	children: ReactNode;
 	pdfLoader?: PdfDocumentLoader;
+	rightScrollElement?: HTMLElement | null;
 }
 
-export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoader }: PaperWorkbenchProps) {
+export function PaperWorkbench({
+	chatId,
+	paperState,
+	messages,
+	children,
+	pdfLoader,
+	rightScrollElement,
+}: PaperWorkbenchProps) {
 	const rootRef = useRef<HTMLDivElement | null>(null);
 	const leftPaneRef = useRef<HTMLDivElement | null>(null);
 	const leftScrollRef = useRef<HTMLDivElement | null>(null);
+	const rightPaneRef = useRef<HTMLDivElement | null>(null);
+	const savedRightScrollTopRef = useRef<number | null>(null);
 	const mountedRef = useRef(true);
 	const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const programmaticTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const isProgrammaticScrollRef = useRef(false);
 	const cancelScrollRef = useRef<(() => void) | null>(null);
 	const lastTurnKeyRef = useRef<string | null>(null);
+	const lastExcerptTurnKeyRef = useRef<string | null>(null);
 
 	const [doc, setDoc] = useState<PaperDocumentPayload | null>(null);
 	const [loading, setLoading] = useState(true);
@@ -105,8 +122,11 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 		typeof window !== "undefined" ? window.innerWidth > 0 && window.innerWidth < NARROW_BREAKPOINT : false,
 	);
 	const [narrowTab, setNarrowTab] = useState<"paper" | "chat">("chat");
+	const [showNarrowReturn, setShowNarrowReturn] = useState(false);
 
 	const [activeParagraphRange, setActiveParagraphRange] = useState<{ start: number; end: number } | null>(null);
+	const [currentReadingRange, setCurrentReadingRange] = useState<{ start: number; end: number } | null>(null);
+	const [followState, setFollowState] = useState<"following" | "detached">("following");
 	const [pulsingRange, setPulsingRange] = useState<{ start: number; end: number } | null>(null);
 	const [onDemandTranslations, setOnDemandTranslations] = useState<Record<string, string>>({});
 	const [translatingIds, setTranslatingIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -136,6 +156,10 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 		inFlightIdsRef.current.clear();
 		setReaderViewMode("structured");
 		setPdfJumpRequest(null);
+		setFollowState("following");
+		setCurrentReadingRange(null);
+		setShowNarrowReturn(false);
+		lastExcerptTurnKeyRef.current = null;
 	}, [chatId]);
 
 	useEffect(() => {
@@ -202,6 +226,10 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 				clearTimeout(pulseTimerRef.current);
 				pulseTimerRef.current = null;
 			}
+			if (programmaticTimerRef.current) {
+				clearTimeout(programmaticTimerRef.current);
+				programmaticTimerRef.current = null;
+			}
 			cancelScrollRef.current?.();
 			cancelScrollRef.current = null;
 		};
@@ -209,6 +237,7 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 
 	const liveExcerpt = useMemo(() => extractTranslationsFromUiMessages(messages), [messages]);
 	const showImageTurns = useMemo(() => extractShowImageTurnsFromUiMessages(messages), [messages]);
+	const paragraphTurnMap = useMemo(() => extractParagraphTurnMapFromUiMessages(messages), [messages]);
 
 	useEffect(() => {
 		const { latestTurnKey, latestTurnFigures } = showImageTurns;
@@ -387,6 +416,62 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 		[resolveFigurePage, stageQueue],
 	);
 
+	const jumpToNarrowPaperFromChat = useCallback(() => {
+		if (!isNarrow) return;
+		if (narrowTab === "chat") {
+			const scroller = rightScrollElement ?? rightPaneRef.current;
+			savedRightScrollTopRef.current = scroller ? scroller.scrollTop : null;
+			setShowNarrowReturn(true);
+		}
+		setNarrowTab("paper");
+	}, [isNarrow, narrowTab, rightScrollElement]);
+
+	const locateExplanationTurn = useCallback(
+		(anchor: PaperParagraphTurnAnchor) => {
+			if (isNarrow) {
+				setNarrowTab("chat");
+				setShowNarrowReturn(false);
+			}
+			scheduleScroll(() => {
+				const container = rightScrollElement ?? rightPaneRef.current;
+				if (!container) return;
+				const selectors = [
+					anchor.sourceMessageId ? `#${messageAnchorId(anchor.sourceMessageId)}` : null,
+					anchor.sourceMessageId ? `[data-source-message-id="${anchor.sourceMessageId}"]` : null,
+					`[data-message-id="${anchor.messageId}"]`,
+					`[data-testid="paper-excerpt-locator"][data-paragraph-start="${anchor.paragraphStart}"][data-paragraph-end="${anchor.paragraphEnd}"]`,
+				].filter((s): s is string => Boolean(s));
+
+				let target: HTMLElement | null = null;
+				for (const sel of selectors) {
+					target = container.querySelector(sel) as HTMLElement | null;
+					if (target) break;
+				}
+				if (!target) return;
+				if (typeof target.scrollIntoView === "function") {
+					target.scrollIntoView({ behavior: "smooth", block: "center" });
+				}
+				target.classList.add("lh-source-highlight");
+				setTimeout(() => {
+					target?.classList.remove("lh-source-highlight");
+				}, 1600);
+			});
+		},
+		[isNarrow, rightScrollElement],
+	);
+
+	const handleNarrowReturnToChat = useCallback(() => {
+		setNarrowTab("chat");
+		setShowNarrowReturn(false);
+		const savedTop = savedRightScrollTopRef.current;
+		if (savedTop !== null) {
+			scheduleScroll(() => {
+				const scroller = rightScrollElement ?? rightPaneRef.current;
+				if (scroller) scroller.scrollTop = savedTop;
+			});
+		}
+	}, [rightScrollElement]);
+
 	const jumpToPdfPage = useCallback(
 		(page: number) => {
 			if (!doc?.hasPdf) return;
@@ -396,17 +481,59 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 			if (leftCollapsed) {
 				handleToggleCollapse(false);
 			}
-			if (isNarrow) {
-				setNarrowTab("paper");
-			}
+			jumpToNarrowPaperFromChat();
 			pdfJumpNonceRef.current += 1;
 			setPdfJumpRequest({ page: clamped, nonce: pdfJumpNonceRef.current });
 		},
-		[doc?.hasPdf, doc?.pageCount, handleToggleCollapse, isNarrow, leftCollapsed],
+		[doc?.hasPdf, doc?.pageCount, handleToggleCollapse, jumpToNarrowPaperFromChat, leftCollapsed],
 	);
+
+	const scrollLeftToParagraph = useCallback((start: number) => {
+		cancelScrollRef.current?.();
+		cancelScrollRef.current = scheduleScroll(() => {
+			const scroller = leftScrollRef.current;
+			if (!scroller) return;
+			const target = scroller.querySelector(`[data-paper-paragraph-id="p${start}"]`) as HTMLElement | null;
+			if (target && typeof target.scrollIntoView === "function") {
+				isProgrammaticScrollRef.current = true;
+				target.scrollIntoView({ behavior: "smooth", block: "center" });
+				const hasLayout =
+					typeof target.getBoundingClientRect === "function" && target.getBoundingClientRect().height > 0;
+				if (programmaticTimerRef.current) clearTimeout(programmaticTimerRef.current);
+				if (hasLayout) {
+					programmaticTimerRef.current = setTimeout(() => {
+						isProgrammaticScrollRef.current = false;
+					}, 260);
+				} else {
+					isProgrammaticScrollRef.current = false;
+				}
+			}
+		});
+	}, []);
+
+	useEffect(() => {
+		const { latestExcerptTurnKey, latestExcerptRange } = liveExcerpt;
+		if (!latestExcerptTurnKey || !latestExcerptRange) return;
+		setCurrentReadingRange(latestExcerptRange);
+		if (lastExcerptTurnKeyRef.current === null) {
+			lastExcerptTurnKeyRef.current = latestExcerptTurnKey;
+			setActiveParagraphRange((prev) => prev ?? latestExcerptRange);
+			return;
+		}
+		if (lastExcerptTurnKeyRef.current === latestExcerptTurnKey) return;
+		lastExcerptTurnKeyRef.current = latestExcerptTurnKey;
+
+		if (followState === "following") {
+			setActiveParagraphRange(latestExcerptRange);
+			if (doc && readerViewMode === "structured") {
+				scrollLeftToParagraph(latestExcerptRange.start);
+			}
+		}
+	}, [doc, followState, liveExcerpt.latestExcerptRange, liveExcerpt.latestExcerptTurnKey, readerViewMode, scrollLeftToParagraph]);
 
 	const locateParagraphRange = useCallback(
 		(start: number, end: number) => {
+			setFollowState("following");
 			setActiveParagraphRange({ start, end });
 			setPulsingRange({ start, end });
 			if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
@@ -417,9 +544,7 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 			if (leftCollapsed) {
 				handleToggleCollapse(false);
 			}
-			if (isNarrow) {
-				setNarrowTab("paper");
-			}
+			jumpToNarrowPaperFromChat();
 
 			if (readerViewMode === "pdf" && doc?.hasPdf) {
 				const para = doc.paragraphs.find((p) => p.index === start);
@@ -429,17 +554,9 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 				return;
 			}
 
-			cancelScrollRef.current?.();
-			cancelScrollRef.current = scheduleScroll(() => {
-				const scroller = leftScrollRef.current;
-				if (!scroller) return;
-				const target = scroller.querySelector(`[data-paper-paragraph-id="p${start}"]`) as HTMLElement | null;
-				if (target && typeof target.scrollIntoView === "function") {
-					target.scrollIntoView({ behavior: "smooth", block: "center" });
-				}
-			});
+			scrollLeftToParagraph(start);
 		},
-		[doc?.hasPdf, doc?.paragraphs, handleToggleCollapse, isNarrow, leftCollapsed, readerViewMode],
+		[doc?.hasPdf, doc?.paragraphs, handleToggleCollapse, jumpToNarrowPaperFromChat, leftCollapsed, readerViewMode, scrollLeftToParagraph],
 	);
 
 	const handleStageResizePointerDown = useCallback(
@@ -484,11 +601,9 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 			if (leftCollapsed) {
 				handleToggleCollapse(false);
 			}
-			if (isNarrow) {
-				setNarrowTab("paper");
-			}
+			jumpToNarrowPaperFromChat();
 		},
-		[handleToggleCollapse, isNarrow, leftCollapsed],
+		[handleToggleCollapse, jumpToNarrowPaperFromChat, leftCollapsed],
 	);
 
 	const handlePinCatalogFigure = useCallback(
@@ -505,6 +620,63 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 		[pinFigure],
 	);
 
+	const shownFigureIndex = useMemo(() => {
+		const map = new Map<string, PaperStageFigure>();
+		for (const fig of showImageTurns.allFigures) {
+			const page = resolveFigurePage(fig);
+			const enriched = page && page !== fig.page ? { ...fig, page } : fig;
+			for (const key of extractFigureCanonicalKeys(enriched)) {
+				if (!map.has(key)) map.set(key, enriched);
+			}
+		}
+		return map;
+	}, [resolveFigurePage, showImageTurns.allFigures]);
+
+	const shownFigureKeys = useMemo(() => Array.from(shownFigureIndex.keys()), [shownFigureIndex]);
+
+	const docFigureIndex = useMemo(() => {
+		const map = new Map<string, PaperStageFigure>();
+		for (const group of doc?.figures ?? []) {
+			for (const item of group.items) {
+				const stageFig: PaperStageFigure = {
+					id: `catalog:${item.id}`,
+					path: item.path,
+					caption: item.caption,
+					label: item.label,
+					page: item.page,
+					assetUrl: item.assetUrl,
+				};
+				for (const key of extractFigureCanonicalKeys(stageFig)) {
+					if (!map.has(key)) map.set(key, stageFig);
+				}
+			}
+		}
+		return map;
+	}, [doc?.figures]);
+
+	const findFigureByKey = useCallback(
+		(key: string): PaperStageFigure | null => {
+			return shownFigureIndex.get(key) ?? docFigureIndex.get(key) ?? null;
+		},
+		[docFigureIndex, shownFigureIndex],
+	);
+
+	const getParagraphPreview = useCallback(
+		(index: number) => {
+			const para = doc?.paragraphs.find((p) => p.index === index);
+			if (!para) return null;
+			const plain = para.text
+				.replace(/^#{1,6}\s+/, "")
+				.replace(/\s+/g, " ")
+				.trim();
+			const sentenceMatch = /^(.+?[。！？.!?])(?:\s|$)/.exec(plain);
+			const rawSentence = sentenceMatch ? sentenceMatch[1]! : plain;
+			const firstSentence = rawSentence.length > 90 ? `${rawSentence.slice(0, 87)}…` : rawSentence;
+			return { firstSentence, page: para.page };
+		},
+		[doc?.paragraphs],
+	);
+
 	const ctxValue = useMemo(
 		() => ({
 			isPaperWorkbench: true as const,
@@ -513,13 +685,67 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 			locateParagraphRange,
 			activeFigureId: stageCollapsed ? null : activeFigureId,
 			pinFigure,
+			shownFigureKeys,
+			getParagraphPreview,
+			findFigureByKey,
 		}),
-		[activeFigureId, activeParagraphRange, locateParagraphRange, pinFigure, pulsingRange, stageCollapsed],
+		[
+			activeFigureId,
+			activeParagraphRange,
+			findFigureByKey,
+			getParagraphPreview,
+			locateParagraphRange,
+			pinFigure,
+			pulsingRange,
+			shownFigureKeys,
+			stageCollapsed,
+		],
 	);
+
+	const followTargetRange = currentReadingRange ?? activeParagraphRange;
+	const effectiveViewMode: PaperReaderViewMode = doc?.hasPdf && readerViewMode === "pdf" ? "pdf" : "structured";
+
+	useEffect(() => {
+		if (effectiveViewMode !== "structured" || !doc) return;
+		const scroller = leftScrollRef.current;
+		if (!scroller) return;
+
+		const clearProgrammatic = () => {
+			isProgrammaticScrollRef.current = false;
+			if (programmaticTimerRef.current) {
+				clearTimeout(programmaticTimerRef.current);
+				programmaticTimerRef.current = null;
+			}
+		};
+
+		const onScroll = () => {
+			if (isProgrammaticScrollRef.current) return;
+			const targetRange = currentReadingRange ?? activeParagraphRange;
+			if (!targetRange) return;
+			const targetEl = scroller.querySelector(`[data-paper-paragraph-id="p${targetRange.start}"]`) as HTMLElement | null;
+			if (targetEl && typeof targetEl.getBoundingClientRect === "function" && typeof scroller.getBoundingClientRect === "function") {
+				const sRect = scroller.getBoundingClientRect();
+				const tRect = targetEl.getBoundingClientRect();
+				if (sRect.height > 0 && tRect.height > 0) {
+					const inView = tRect.bottom >= sRect.top + 8 && tRect.top <= sRect.bottom - 8;
+					if (inView) return;
+				}
+			}
+			setFollowState("detached");
+		};
+
+		scroller.addEventListener("wheel", clearProgrammatic, { passive: true });
+		scroller.addEventListener("touchmove", clearProgrammatic, { passive: true });
+		scroller.addEventListener("scroll", onScroll, { passive: true });
+		return () => {
+			scroller.removeEventListener("wheel", clearProgrammatic);
+			scroller.removeEventListener("touchmove", clearProgrammatic);
+			scroller.removeEventListener("scroll", onScroll);
+		};
+	}, [activeParagraphRange, currentReadingRange, doc, effectiveViewMode]);
 
 	const hasStageFigures = enrichedStageQueue.length > 0;
 	const showStage = hasStageFigures && !stageCollapsed;
-	const effectiveViewMode: PaperReaderViewMode = doc?.hasPdf && readerViewMode === "pdf" ? "pdf" : "structured";
 	const pdfAssetUrl = `/api/chats/${encodeURIComponent(chatId)}/paper/asset?kind=pdf`;
 
 	const readerNode = (
@@ -561,7 +787,20 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 					onTranslateParagraph={(paragraphId) => void requestTranslation(paragraphId, [paragraphId])}
 					onTranslateSection={(sectionId, paragraphIds) => void requestTranslation(sectionId, paragraphIds)}
 					onRetryTranslation={(targetKey, paragraphIds) => void requestTranslation(targetKey, paragraphIds)}
+					explainedTurns={paragraphTurnMap}
+					onLocateExplanation={locateExplanationTurn}
 				/>
+			)}
+			{followState === "detached" && followTargetRange && (
+				<button
+					type="button"
+					data-testid="paper-follow-return"
+					onClick={() => locateParagraphRange(followTargetRange.start, followTargetRange.end)}
+					className="absolute right-4 bottom-4 z-20 inline-flex items-center gap-1.5 rounded-full border border-border/80 bg-background/95 px-3 py-1.5 text-xs font-medium text-foreground shadow-md backdrop-blur-xs transition-colors hover:border-primary/45 hover:bg-muted"
+				>
+					<LocateFixedIcon className="size-3.5 text-primary" />
+					<span>回到当前精读位置</span>
+				</button>
 			)}
 		</div>
 	);
@@ -645,7 +884,10 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 									role="tab"
 									data-tab="chat"
 									aria-selected={narrowTab === "chat"}
-									onClick={() => setNarrowTab("chat")}
+									onClick={() => {
+										setNarrowTab("chat");
+										setShowNarrowReturn(false);
+									}}
 									className={cn(
 										"rounded-md px-4 py-1 font-medium transition-colors",
 										narrowTab === "chat"
@@ -661,12 +903,24 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 						<div
 							ref={leftPaneRef}
 							data-testid="paper-workbench-left"
-							className={cn("min-h-0 flex-1 flex-col", narrowTab === "paper" ? "flex" : "hidden")}
+							className={cn("relative min-h-0 flex-1 flex-col", narrowTab === "paper" ? "flex" : "hidden")}
 						>
 							{leftPaneNode}
+							{narrowTab === "paper" && showNarrowReturn && (
+								<button
+									type="button"
+									data-testid="paper-narrow-return"
+									onClick={handleNarrowReturnToChat}
+									className="absolute bottom-4 left-4 z-30 inline-flex items-center gap-1.5 rounded-full border border-primary/40 bg-background/95 px-3 py-1.5 text-xs font-medium text-primary shadow-md backdrop-blur-xs transition-colors hover:bg-primary/10"
+								>
+									<ArrowLeftIcon className="size-3.5" />
+									<span>返回精读</span>
+								</button>
+							)}
 						</div>
 
 						<div
+							ref={rightPaneRef}
 							data-testid="paper-workbench-right"
 							className={cn("relative min-h-0 min-w-0 flex-1 flex-col", narrowTab === "chat" ? "flex" : "hidden")}
 						>
@@ -701,6 +955,7 @@ export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoad
 						)}
 
 						<section
+							ref={rightPaneRef}
 							data-testid="paper-workbench-right"
 							aria-label="精读对话区"
 							className="relative flex min-h-0 min-w-0 flex-1 flex-col"

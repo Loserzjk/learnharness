@@ -5,6 +5,7 @@ import { ToolContentResponse } from "@/components/ai-elements/message";
 import { cn } from "@/lib/utils";
 import type {
 	PaperDocumentPayload,
+	PaperParagraphTurnAnchor,
 	PaperWorkbenchParagraph,
 } from "@/components/paper-workbench-context";
 
@@ -33,6 +34,8 @@ interface StructuredBilingualReaderProps {
 	onTranslateParagraph?: (paragraphId: string) => void;
 	onTranslateSection?: (sectionId: string, paragraphIds: string[]) => void;
 	onRetryTranslation?: (targetKey: string, paragraphIds: string[]) => void;
+	explainedTurns?: Record<string, PaperParagraphTurnAnchor>;
+	onLocateExplanation?: (anchor: PaperParagraphTurnAnchor) => void;
 }
 
 function isInRange(index: number, range: { start: number; end: number } | null): boolean {
@@ -55,6 +58,8 @@ function ParagraphBlock({
 	onTranslateParagraph,
 	onTranslateSection,
 	onRetryTranslation,
+	explainedTurn,
+	onLocateExplanation,
 }: {
 	paragraph: PaperWorkbenchParagraph;
 	translation?: string;
@@ -70,6 +75,8 @@ function ParagraphBlock({
 	onTranslateParagraph?: (paragraphId: string) => void;
 	onTranslateSection?: (sectionId: string, paragraphIds: string[]) => void;
 	onRetryTranslation?: (targetKey: string, paragraphIds: string[]) => void;
+	explainedTurn?: PaperParagraphTurnAnchor;
+	onLocateExplanation?: (anchor: PaperParagraphTurnAnchor) => void;
 }) {
 	const headingMatch = HEADING_RE.exec(paragraph.text.trim());
 	const isHeading = Boolean(headingMatch);
@@ -102,6 +109,17 @@ function ParagraphBlock({
 				</span>
 
 				<div className="flex items-center gap-1.5">
+					{!isHeading && explainedTurn && onLocateExplanation && (
+						<button
+							type="button"
+							data-testid={`paper-view-explanation-${paragraph.id}`}
+							onClick={() => onLocateExplanation(explainedTurn)}
+							className="rounded px-1.5 py-0.5 text-[11px] font-medium text-primary/80 transition-colors hover:bg-primary/10 hover:text-primary"
+							title="在精读对话区查看该段讲解"
+						>
+							查看讲解
+						</button>
+					)}
 					{canTranslateParagraph && (
 						<button
 							type="button"
@@ -208,6 +226,8 @@ export function StructuredBilingualReader({
 	onTranslateParagraph,
 	onTranslateSection,
 	onRetryTranslation,
+	explainedTurns,
+	onLocateExplanation,
 }: StructuredBilingualReaderProps) {
 	const untranslatedBySection = useMemo(() => {
 		const map = new Map<string, string[]>();
@@ -279,6 +299,8 @@ export function StructuredBilingualReader({
 									onTranslateParagraph={onTranslateParagraph}
 									onTranslateSection={onTranslateSection}
 									onRetryTranslation={onRetryTranslation}
+									explainedTurn={explainedTurns?.[paragraph.id]}
+									onLocateExplanation={onLocateExplanation}
 								/>
 							);
 						})}

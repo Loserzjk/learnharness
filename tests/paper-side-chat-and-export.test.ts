@@ -199,4 +199,38 @@ describe("paper side-chat context, Markdown export & prompts (Ticket 03)", () =>
 		assert.ok(prompt.includes("paper_bilingual_excerpt"), "paper prompt should mention paper_bilingual_excerpt");
 		assert.ok(prompt.includes("paper_render_page"), "paper prompt should mention paper_render_page");
 	});
+
+	it("composeInstructions('paper') specifies concise inline 定位锚点 ([¶N], [¶N–M], [Fig. X] / [图 X]) while keeping tool sources of truth", () => {
+		const prompt = composeInstructions("paper");
+		assert.ok(prompt.includes("[¶N]") && prompt.includes("[¶N–M]"), "paper prompt should specify paragraph inline anchor format");
+		assert.ok(prompt.includes("[Fig. X]") && prompt.includes("[图 X]"), "paper prompt should specify figure inline anchor format");
+		assert.ok(prompt.includes("paper_bilingual_excerpt") && prompt.includes("show_image"), "paper prompt should keep tool calls as source of truth");
+	});
+
+	it("sessionMarkdown keeps inline 定位锚点 as clean readable plain text without HTML pollution", () => {
+		const messages: LhMessage[] = [
+			{
+				id: "m-anchor-1",
+				role: "assistant",
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				usage: { input: 10, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 30, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				stopReason: "stop",
+				timestamp: 10,
+				content: [
+					{
+						type: "text",
+						text: "在 [¶12] 中作者提出核心假设，结合 [¶13–14] 的推导与 [Fig. 1d]（以及 Fig. 1d）的曲线可以看出明显增益。",
+					},
+				],
+			},
+		];
+		const md = sessionMarkdown(messages, { title: "Anchor Export", anchors: false });
+		assert.ok(md.includes("[¶12]"), "should preserve [¶12] as plain text");
+		assert.ok(md.includes("[¶13–14]"), "should preserve [¶13–14] as plain text");
+		assert.ok(md.includes("[Fig. 1d]"), "should preserve [Fig. 1d] as plain text");
+		assert.ok(md.includes("Fig. 1d"), "should preserve Fig. 1d as plain text");
+		assert.ok(!/<[a-z][^>]*>/i.test(md), "should not contain HTML tag pollution");
+	});
 });
