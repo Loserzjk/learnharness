@@ -26,18 +26,37 @@ export interface PaperIndexedSection {
 	images: string[];
 }
 
+export interface PaperDocumentFigure {
+	id: string;
+	page: number;
+	path: string;
+	caption: string;
+	label?: string;
+	paragraphId: string;
+}
+
+export interface PaperFigurePageGroup {
+	page: number;
+	items: PaperDocumentFigure[];
+}
+
 export interface PaperDocumentIndex {
 	title: string;
 	pageCount: number;
 	paragraphs: PaperParagraph[];
 	sections: PaperIndexedSection[];
+	figures: PaperFigurePageGroup[];
 	imagesDir?: string;
 	hasPdf: boolean;
 }
 
-export const MARKDOWN_IMAGE_REF_RE = /!\[[^\]]*\]\(([^)\s]+)\)|<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi;
+export const MARKDOWN_IMAGE_REF_RE = /!\[([^\]]*)\]\(([^)\s]+)\)|<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi;
 const HEADING_RE = /^(#{1,6})\s+(.+?)\s*$/;
 const PAGE_COMMENT_RE = /^<!--\s*(?:mineru-)?page\s*:?\s*(\d+)\s*-->$/i;
+const CAPTION_LINE_RE =
+	/^(?:\*{1,2}|_{1,2})?\s*(?:(?:Extended\s+Data|Supplementary)\s+)?(?:Fig(?:ure)?\.?\s*\d+[a-zA-Z]?|Table\s*\d+|图\s*\d+[a-zA-Z]?|表\s*\d+)\b/i;
+const CAPTION_LABEL_RE =
+	/^((?:(?:Extended\s+Data|Supplementary)\s+)?(?:Fig(?:ure)?\.?\s*\d+[a-zA-Z]?|Table\s*\d+|图\s*\d+[a-zA-Z]?|表\s*\d+))/i;
 const VIRTUAL_BLOCK_PARAGRAPHS = 10;
 
 function isRemoteOrDataUri(ref: string): boolean {
@@ -51,7 +70,7 @@ export function resolveMarkdownImageCandidates(
 ): string[] {
 	const candidates: string[] = [];
 	for (const match of markdown.matchAll(MARKDOWN_IMAGE_REF_RE)) {
-		const raw = (match[1] ?? match[2] ?? "").trim();
+		const raw = (match[2] ?? match[3] ?? "").trim();
 		if (!raw || isRemoteOrDataUri(raw)) continue;
 		const cleaned = raw.replace(/^\.[\\/]/, "");
 		if (opts.imagesDir && cleaned.startsWith("images/")) {
@@ -65,6 +84,117 @@ export function resolveMarkdownImageCandidates(
 		}
 	}
 	return candidates;
+}
+
+function cleanCaptionText(raw: string): string {
+	const stripped = raw
+		.replace(/!\[[^\]]*\]\([^)]+\)/g, "")
+		.replace(/<img\b[^>]*>/gi, "")
+		.replace(/\*\*([^*]+)\*\*/g, "$1")
+		.replace(/__([^_]+)__/g, "$1")
+		.replace(/\*([^*]+)\*/g, "$1")
+		.replace(/\s+/g, " ")
+		.trim();
+	return stripped.length > 280 ? `${stripped.slice(0, 277)}...` : stripped;
+}
+
+function isImageOnlyBlock(text: string): boolean {
+	const withoutImages = text
+		.replace(/!\[[^\]]*\]\([^)]+\)/g, "")
+		.replace(/<img\b[^>]*>/gi, "")
+		.trim();
+	return withoutImages.length === 0;
+}
+
+function findHeuristicCaption(paragraphs: PaperParagraph[], index: number, altText: string): string {
+	const current = paragraphs[index]!;
+	const inlineText = cleanCaptionText(current.text);
+	if (inlineText.length > 0 && CAPTION_LINE_RE.test(inlineText)) {
+		return inlineText;
+	}
+
+	// Scan forward across consecutive image-only blocks (handles multi-subfigure shared captions)
+	for (let j = index + 1; j < paragraphs.length && j <= index + 8; j++) {
+		const candidate = paragraphs[j]!;
+		if (HEADING_RE.test(candidate.text.trim())) break;
+		if (isImageOnlyBlock(candidate.text)) continue;
+		const cleaned = cleanCaptionText(candidate.text);
+		if (CAPTION_LINE_RE.test(cleaned)) return cleaned;
+		break;
+	}
+
+	// Scan backward across consecutive image-only blocks (caption-before-figure layout)
+	for (let j = index - 1; j >= 0 && j >= index - 8; j--) {
+		const candidate = paragraphs[j]!;
+		if (HEADING_RE.test(candidate.text.trim())) break;
+		if (isImageOnlyBlock(candidate.text)) continue;
+		const cleaned = cleanCaptionText(candidate.text);
+		if (CAPTION_LINE_RE.test(cleaned)) return cleaned;
+		break;
+	}
+
+	if (altText.trim().length > 0) return altText.trim();
+	if (inlineText.length > 0) return inlineText;
+	return "";
+}
+
+function buildFigureCatalog(
+	paragraphs: PaperParagraph[],
+	opts: { markdownDir: string; imagesDir?: string },
+): PaperFigurePageGroup[] {
+	const seenPaths = new Set<string>();
+	const byPage = new Map<number, PaperDocumentFigure[]>();
+	let counter = 0;
+
+	for (let i = 0; i < paragraphs.length; i++) {
+		const p = paragraphs[i]!;
+		for (const match of p.text.matchAll(MARKDOWN_IMAGE_REF_RE)) {
+			const alt = (match[1] ?? "").trim();
+			const raw = (match[2] ?? match[3] ?? "").trim();
+			if (!raw || isRemoteOrDataUri(raw)) continue;
+			const cleaned = raw.replace(/\\/g, "/").replace(/^\.\//, "");
+			if (!cleaned || cleaned.split("/").includes("..")) continue;
+
+			// Validate against resolveSourcePath guard
+			const candidate =
+				opts.imagesDir && cleaned.startsWith("images/")
+					? path.join(opts.imagesDir, cleaned.slice("images/".length))
+					: !path.isAbsolute(raw)
+						? path.resolve(opts.markdownDir, cleaned)
+						: raw;
+			try {
+				resolveSourcePath(candidate);
+			} catch {
+				continue;
+			}
+
+			const relPath =
+				opts.imagesDir && !cleaned.startsWith("images/") && !path.isAbsolute(cleaned)
+					? `images/${cleaned}`
+					: cleaned;
+			if (seenPaths.has(relPath)) continue;
+			seenPaths.add(relPath);
+
+			counter += 1;
+			const caption = findHeuristicCaption(paragraphs, i, alt) || path.basename(relPath);
+			const labelMatch = CAPTION_LABEL_RE.exec(caption);
+			const item: PaperDocumentFigure = {
+				id: `fig-${counter}`,
+				page: p.page,
+				path: relPath,
+				caption,
+				...(labelMatch?.[1] ? { label: labelMatch[1] } : {}),
+				paragraphId: p.id,
+			};
+			const list = byPage.get(p.page) ?? [];
+			list.push(item);
+			byPage.set(p.page, list);
+		}
+	}
+
+	return Array.from(byPage.entries())
+		.sort((a, b) => a[0] - b[0])
+		.map(([page, items]) => ({ page, items }));
 }
 
 function extractRefs(text: string, imagesDir?: string, markdownDir?: string): string[] {
@@ -277,11 +407,14 @@ export async function loadPaperDocument(rawArtifacts: PaperArtifacts): Promise<P
 		}
 	}
 
+	const figures = buildFigureCatalog(paragraphs, { markdownDir, imagesDir: artifacts.imagesDir });
+
 	return {
 		title: detectedTitle || path.basename(artifacts.markdownPath, path.extname(artifacts.markdownPath)),
 		pageCount: artifacts.pageCount ?? pageEntries.length,
 		paragraphs,
 		sections,
+		figures,
 		imagesDir: artifacts.imagesDir,
 		hasPdf: artifacts.pdfPath ? await isExistingFile(artifacts.pdfPath) : false,
 	};

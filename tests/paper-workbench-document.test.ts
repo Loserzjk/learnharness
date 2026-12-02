@@ -224,4 +224,85 @@ describe("GET /api/chats/[id]/paper/document", () => {
 		});
 		assert.equal(res.status, 403);
 	});
+
+	it("returns page-grouped figures catalog with heuristic captions and multi-subfigure shared captions", async () => {
+		const page1Md = [
+			"# Figure Catalog Paper",
+			"",
+			"![](images/fig1a.png)",
+			"",
+			"![](images/fig1b.png)",
+			"",
+			"**Fig. 1: Multi-panel synthesis.** a, TEM morphology. b, XRD pattern.",
+		].join("\n");
+		const page2Md = [
+			"Figure 2: Optical absorption spectrum.",
+			"",
+			"![](images/fig2.jpg)",
+			"",
+			"Some unrelated discussion paragraph.",
+		].join("\n");
+		const archive = seedMineruArchive({
+			title: "Figure Catalog Paper",
+			language: "en",
+			markdown: `${page1Md}\n\n${page2Md}`,
+			pages: [
+				{ page: 1, markdown: page1Md },
+				{ page: 2, markdown: page2Md },
+			],
+		});
+
+		const chat = await chatStore.createChat("Figure Catalog Paper", "paper", {
+			source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "Figure Catalog Paper" },
+			status: "ready",
+			artifacts: {
+				markdownPath: archive.markdownPath,
+				pagesJsonPath: archive.pagesJsonPath,
+				imagesDir: path.join(archive.dir, "images"),
+				cacheKey: archive.cacheKey,
+				pageCount: 2,
+				title: "Figure Catalog Paper",
+			},
+		});
+
+		const res = await getPaperDocument(new Request(`http://localhost/api/chats/${chat.id}/paper/document`), {
+			params: Promise.resolve({ id: chat.id }),
+		});
+		assert.equal(res.status, 200);
+		const body = (await res.json()) as {
+			figures: Array<{
+				page: number;
+				items: Array<{
+					id: string;
+					page: number;
+					path: string;
+					assetUrl: string;
+					caption: string;
+					paragraphId?: string;
+				}>;
+			}>;
+		};
+
+		assert.equal(body.figures.length, 2);
+		assert.equal(body.figures[0]?.page, 1);
+		assert.equal(body.figures[0]?.items.length, 2);
+		const [fig1a, fig1b] = body.figures[0]!.items;
+		assert.ok(fig1a!.id.length > 0);
+		assert.ok(fig1b!.id.length > 0);
+		assert.notEqual(fig1a!.id, fig1b!.id);
+		assert.equal(fig1a!.page, 1);
+		assert.equal(fig1a!.path, "images/fig1a.png");
+		assert.equal(
+			fig1a!.assetUrl,
+			`/api/chats/${encodeURIComponent(chat.id)}/paper/asset?kind=image&path=${encodeURIComponent("images/fig1a.png")}`,
+		);
+		assert.match(fig1a!.caption, /Fig\. 1: Multi-panel synthesis\./);
+		assert.match(fig1b!.caption, /Fig\. 1: Multi-panel synthesis\./);
+
+		assert.equal(body.figures[1]?.page, 2);
+		assert.equal(body.figures[1]?.items.length, 1);
+		const fig2 = body.figures[1]!.items[0]!;
+		assert.equal(fig2.path, "images/fig2.jpg");
+		assert.match(fig2.caption, /Figure 2: Optical absorption spectrum\./);
+	});
 });

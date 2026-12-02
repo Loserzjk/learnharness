@@ -1,7 +1,7 @@
 "use client";
 
 import { createContext, useContext } from "react";
-import { parseBilingualExcerptDetails, type LhViewMessage } from "@/src/core";
+import { parseBilingualExcerptDetails, type LhViewMessage, type ShowImageDetails } from "@/src/core";
 
 export interface PaperWorkbenchParagraph {
 	index: number;
@@ -24,6 +24,21 @@ export interface PaperWorkbenchSection {
 	images: string[];
 }
 
+export interface PaperDocumentFigure {
+	id: string;
+	page: number;
+	path: string;
+	assetUrl: string;
+	caption: string;
+	label?: string;
+	paragraphId?: string;
+}
+
+export interface PaperFigurePageGroup {
+	page: number;
+	items: PaperDocumentFigure[];
+}
+
 export interface PaperDocumentPayload {
 	title: string;
 	pageCount: number;
@@ -31,7 +46,20 @@ export interface PaperDocumentPayload {
 	bilingual: boolean;
 	sections: PaperWorkbenchSection[];
 	paragraphs: PaperWorkbenchParagraph[];
+	figures?: PaperFigurePageGroup[];
 	translations: Record<string, string>;
+}
+
+export interface PaperStageFigure {
+	id: string;
+	path: string;
+	caption: string;
+	label?: string;
+	page?: number;
+	snapshotId?: string;
+	assetUrl?: string;
+	width?: number;
+	height?: number;
 }
 
 export interface PaperWorkbenchContextValue {
@@ -39,6 +67,8 @@ export interface PaperWorkbenchContextValue {
 	activeParagraphRange: { start: number; end: number } | null;
 	pulsingRange: { start: number; end: number } | null;
 	locateParagraphRange: (start: number, end: number) => void;
+	activeFigureId: string | null;
+	pinFigure: (figure: PaperStageFigure) => void;
 }
 
 export const PaperWorkbenchContext = createContext<PaperWorkbenchContextValue | null>(null);
@@ -84,4 +114,61 @@ export function extractTranslationsFromUiMessages(messages: ReadonlyArray<LhView
 		anyBilingual,
 		allNonBilingual: hasExcerpt && allNonBilingual,
 	};
+}
+
+function isValidShowImageOutput(raw: unknown): raw is ShowImageDetails {
+	const v = raw as Partial<ShowImageDetails> | null | undefined;
+	return (
+		typeof v?.snapshotId === "string" &&
+		/^[a-f0-9]{64}$/.test(v.snapshotId) &&
+		(v.mimeType === "image/png" || v.mimeType === "image/jpeg") &&
+		typeof v.path === "string" &&
+		typeof v.width === "number" &&
+		typeof v.height === "number"
+	);
+}
+
+function fileBaseName(rawPath: string): string {
+	return rawPath.split(/[\\/]/).pop() || "image";
+}
+
+/** Extract ordered `show_image` figure batches from assistant messages. */
+export function extractShowImageTurnsFromUiMessages(messages: ReadonlyArray<LhViewMessage>): {
+	latestTurnKey: string | null;
+	latestTurnFigures: PaperStageFigure[];
+	allFigures: PaperStageFigure[];
+} {
+	let latestTurnKey: string | null = null;
+	let latestTurnFigures: PaperStageFigure[] = [];
+	const seen = new Set<string>();
+	const allFigures: PaperStageFigure[] = [];
+
+	for (const msg of messages) {
+		const turnFigures: PaperStageFigure[] = [];
+		for (const part of msg.parts ?? []) {
+			const p = part as { type?: string; state?: string; output?: unknown };
+			if (p.type !== "tool-show_image" || p.state !== "output-available") continue;
+			if (!isValidShowImageOutput(p.output)) continue;
+			const details = p.output;
+			const fig: PaperStageFigure = {
+				id: `snap:${details.snapshotId}`,
+				path: details.path,
+				caption: details.caption?.trim() || fileBaseName(details.path),
+				snapshotId: details.snapshotId,
+				width: details.width,
+				height: details.height,
+			};
+			turnFigures.push(fig);
+			if (!seen.has(fig.id)) {
+				seen.add(fig.id);
+				allFigures.push(fig);
+			}
+		}
+		if (turnFigures.length > 0) {
+			latestTurnFigures = turnFigures;
+			latestTurnKey = `${msg.id}:${turnFigures.map((f) => f.id).join(",")}`;
+		}
+	}
+
+	return { latestTurnKey, latestTurnFigures, allFigures };
 }

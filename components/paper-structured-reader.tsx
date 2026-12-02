@@ -1,10 +1,14 @@
 "use client";
 
 import { useState, type RefObject } from "react";
-import { PanelLeftCloseIcon } from "lucide-react";
+import { ImagesIcon, PanelLeftCloseIcon, PanelTopOpenIcon, XIcon } from "lucide-react";
 import { ToolContentResponse } from "@/components/ai-elements/message";
 import { cn } from "@/lib/utils";
-import type { PaperDocumentPayload, PaperWorkbenchParagraph } from "@/components/paper-workbench-context";
+import type {
+	PaperDocumentFigure,
+	PaperDocumentPayload,
+	PaperWorkbenchParagraph,
+} from "@/components/paper-workbench-context";
 
 export type BilingualDisplayMode = "bilingual" | "original" | "translation";
 
@@ -21,6 +25,10 @@ interface StructuredBilingualReaderProps {
 	pulsingRange: { start: number; end: number } | null;
 	scrollContainerRef: RefObject<HTMLDivElement | null>;
 	onCollapseLeft?: () => void;
+	stageCollapsed?: boolean;
+	hasStageFigures?: boolean;
+	onReopenStage?: () => void;
+	onPinCatalogFigure?: (fig: PaperDocumentFigure) => void;
 }
 
 function isInRange(index: number, range: { start: number; end: number } | null): boolean {
@@ -117,11 +125,19 @@ export function StructuredBilingualReader({
 	pulsingRange,
 	scrollContainerRef,
 	onCollapseLeft,
+	stageCollapsed,
+	hasStageFigures,
+	onReopenStage,
+	onPinCatalogFigure,
 }: StructuredBilingualReaderProps) {
 	const [displayMode, setDisplayMode] = useState<BilingualDisplayMode>("bilingual");
+	const [catalogOpen, setCatalogOpen] = useState(false);
+
+	const figureGroups = document?.figures ?? [];
+	const totalFigures = figureGroups.reduce((sum, g) => sum + g.items.length, 0);
 
 	return (
-		<div className="flex h-full min-h-0 flex-col bg-background">
+		<div className="relative flex min-h-0 flex-1 flex-col bg-background">
 			<header
 				data-testid="paper-reader-toolbar"
 				className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/95 px-4 py-2"
@@ -133,6 +149,37 @@ export function StructuredBilingualReader({
 				</div>
 
 				<div className="flex shrink-0 items-center gap-2">
+					{stageCollapsed && hasStageFigures && onReopenStage && (
+						<button
+							type="button"
+							data-testid="paper-figure-reopen-button"
+							onClick={onReopenStage}
+							title="展开图表对照台"
+							className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+						>
+							<PanelTopOpenIcon className="size-3" />
+							<span>图表对照台</span>
+						</button>
+					)}
+
+					{totalFigures > 0 && (
+						<button
+							type="button"
+							data-testid="paper-all-figures-button"
+							aria-expanded={catalogOpen}
+							onClick={() => setCatalogOpen((prev) => !prev)}
+							className={cn(
+								"inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors",
+								catalogOpen
+									? "border-primary/50 bg-primary/10 text-primary"
+									: "border-border/70 bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground",
+							)}
+						>
+							<ImagesIcon className="size-3" />
+							<span>全部图表 ({totalFigures})</span>
+						</button>
+					)}
+
 					{bilingual && (
 						<div
 							data-testid="paper-bilingual-mode-toggle"
@@ -184,6 +231,67 @@ export function StructuredBilingualReader({
 					)}
 				</div>
 			</header>
+
+			{catalogOpen && totalFigures > 0 && (
+				<div
+					data-testid="paper-all-figures-catalog"
+					aria-label="全部图表索引"
+					className="absolute top-11 right-3 left-3 z-30 max-h-[65%] overflow-y-auto rounded-lg border border-border bg-background/98 p-3 shadow-lg backdrop-blur-xs"
+				>
+					<div className="mb-2.5 flex items-center justify-between border-b border-border/50 pb-2">
+						<span className="text-xs font-semibold text-foreground">全部图表 ({totalFigures})</span>
+						<button
+							type="button"
+							aria-label="关闭全部图表索引"
+							onClick={() => setCatalogOpen(false)}
+							className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+						>
+							<XIcon className="size-3.5" />
+						</button>
+					</div>
+
+					<div className="space-y-3">
+						{figureGroups.map((group) => (
+							<div key={group.page} data-testid="paper-catalog-page-group" data-page={group.page}>
+								<div className="mb-1.5 text-[11px] font-medium text-muted-foreground">
+									第 {group.page} 页
+								</div>
+								<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+									{group.items.map((fig) => (
+										<button
+											key={fig.id}
+											type="button"
+											data-testid="paper-catalog-figure-item"
+											data-figure-id={fig.id}
+											onClick={() => {
+												onPinCatalogFigure?.(fig);
+												setCatalogOpen(false);
+											}}
+											className="flex items-start gap-2.5 rounded-md border border-border/60 bg-muted/20 p-2 text-left transition-colors hover:border-primary/50 hover:bg-muted/50"
+										>
+											{/* eslint-disable-next-line @next/next/no-img-element */}
+											<img
+												src={fig.assetUrl}
+												alt={fig.label || fig.caption}
+												className="h-12 w-14 shrink-0 rounded border border-border/40 bg-background object-cover"
+												draggable={false}
+											/>
+											<div className="min-w-0 flex-1">
+												<div className="text-xs font-medium text-foreground">
+													{fig.label || `p.${fig.page}`}
+												</div>
+												<p className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-muted-foreground">
+													{fig.caption}
+												</p>
+											</div>
+										</button>
+									))}
+								</div>
+							</div>
+						))}
+					</div>
+				</div>
+			)}
 
 			<div
 				ref={scrollContainerRef}
