@@ -25,6 +25,14 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
 			...excerptStats.translations,
 		};
 
+		const figures = doc.figures.map((group) => ({
+			page: group.page,
+			items: group.items.map((item) => ({
+				...item,
+				assetUrl: `/api/chats/${encodeURIComponent(id)}/paper/asset?kind=image&path=${encodeURIComponent(item.path)}`,
+			})),
+		}));
+
 		return Response.json({
 			title: doc.title,
 			pageCount: doc.pageCount,
@@ -32,6 +40,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
 			bilingual,
 			sections: doc.sections,
 			paragraphs: doc.paragraphs,
+			figures,
 			translations,
 		});
 	} catch (err) {
