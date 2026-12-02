@@ -7,7 +7,7 @@
  *   interrupt and stages jump into composer with a clear notice
  */
 
-import React from "react";
+import React, { useRef } from "react";
 (globalThis as Record<string, unknown>).React = React;
 
 import assert from "node:assert/strict";
@@ -17,6 +17,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderWithInteractionLayers as renderToStaticMarkup } from "./interaction-layer-render.tsx";
 import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { SurfaceRegion, usePageSurfaceBoundary } from "../components/plugin-surfaces.tsx";
 import type { PaperOutline } from "../src/core/contracts/chat.ts";
 import type { DerivedPaperOutlineStatuses } from "../src/core/paper-outline.ts";
 import {
@@ -327,6 +328,84 @@ describe("PaperOutlineChip & PaperOutlineDrawer (Ticket 04)", () => {
 		} finally {
 			globalThis.fetch = prevFetch;
 			if (prevClipboard) Object.defineProperty(globalThis.navigator, "clipboard", prevClipboard);
+			dom.cleanup();
+		}
+	});
+
+	it("opts back into pointer-events and participates in the interaction layer z-stack inside SurfaceRegion", async () => {
+		const dom = installDom();
+		const g = globalThis as Record<string, unknown>;
+		const prevElement = g.Element;
+		const prevEvent = g.Event;
+		g.Element = dom.rootEl.ownerDocument.defaultView!.Element;
+		g.Event = dom.rootEl.ownerDocument.defaultView!.Event;
+
+		try {
+			const jumped: string[] = [];
+			let closes = 0;
+
+			function Harness() {
+				const bodyRef = useRef<HTMLDivElement>(null);
+				const target = usePageSurfaceBoundary({ active: true, viewKey: "paper-test", bodyRef });
+				return (
+					<div ref={bodyRef} className="relative flex min-h-0 flex-1">
+						<div data-testid="paper-transcript">Transcript</div>
+						<SurfaceRegion target={target}>
+							<PaperOutlineDrawer
+								outline={SAMPLE_OUTLINE}
+								statuses={SAMPLE_STATUSES}
+								busy={false}
+								hasPendingCheck={false}
+								onJump={(id) => jumped.push(id)}
+								onStageJump={() => {}}
+								onClose={() => {
+									closes += 1;
+								}}
+							/>
+						</SurfaceRegion>
+					</div>
+				);
+			}
+
+			const root = createRoot(dom.rootEl);
+			await act(async () => {
+				root.render(
+					<InteractionLayersProvider>
+						<Harness />
+					</InteractionLayersProvider>,
+				);
+			});
+
+			const region = dom.rootEl.querySelector<HTMLElement>("[data-session-surface-region]");
+			const drawer = dom.rootEl.querySelector<HTMLElement>('[data-testid="paper-outline-drawer"]');
+			const closeBtn = dom.rootEl.querySelector<HTMLButtonElement>('[data-testid="paper-outline-close"]');
+			const sectionBtn = dom.rootEl.querySelector<HTMLButtonElement>('[data-testid="paper-outline-section-method"]');
+			assert.ok(region && drawer && closeBtn && sectionBtn);
+
+			assert.ok(region.classList.contains("pointer-events-none"), "SurfaceRegion remains pointer-events-none");
+			const closePointerOwner = closeBtn.closest<HTMLElement>(".pointer-events-auto");
+			const sectionPointerOwner = sectionBtn.closest<HTMLElement>(".pointer-events-auto");
+			assert.ok(closePointerOwner && region.contains(closePointerOwner), "close button opts into pointer-events-auto inside SurfaceRegion");
+			assert.ok(sectionPointerOwner && region.contains(sectionPointerOwner), "section button opts into pointer-events-auto inside SurfaceRegion");
+			assert.ok(!drawer.closest("[inert]"), "drawer is not marked inert");
+			assert.ok(Number(drawer.style.zIndex) > 100, `drawer participates in ordered layer stack (got zIndex=${drawer.style.zIndex || "<unset>"})`);
+
+			await act(async () => {
+				sectionBtn.click();
+			});
+			assert.deepEqual(jumped, ["method"]);
+
+			await act(async () => {
+				closeBtn.click();
+			});
+			assert.equal(closes, 1);
+
+			await act(async () => {
+				root.unmount();
+			});
+		} finally {
+			g.Element = prevElement;
+			g.Event = prevEvent;
 			dom.cleanup();
 		}
 	});

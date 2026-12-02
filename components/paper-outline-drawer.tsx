@@ -239,7 +239,8 @@ export function PaperOutlineDrawer({
 				data-testid="paper-outline-drawer"
 				role="dialog"
 				aria-label="带读路线"
-				className="absolute inset-0 z-30 flex justify-end bg-background/60 backdrop-blur-[1px]"
+				className="pointer-events-auto absolute inset-0 z-40 flex justify-end bg-background/60 backdrop-blur-[1px]"
+				style={{ zIndex: 100 + layer.order }}
 				onClick={(e) => {
 					if (e.target === e.currentTarget) onClose();
 				}}
