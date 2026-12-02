@@ -75,3 +75,48 @@ export function formatBilingualExcerptMarkdown(details: BilingualExcerptDetails)
 	}
 	return lines.join("\n\n");
 }
+
+/** Collect paragraph translations from persisted `paper_bilingual_excerpt` tool results in message history. */
+export function collectPaperTranslationsFromMessages(
+	messages: ReadonlyArray<{ role?: string; toolName?: string; details?: unknown }>,
+): { translations: Record<string, string>; hasExcerpt: boolean; anyBilingual: boolean; allNonBilingual: boolean } {
+	const translations: Record<string, string> = {};
+	let hasExcerpt = false;
+	let anyBilingual = false;
+	let allNonBilingual = true;
+
+	for (const msg of messages) {
+		if (msg.role !== "toolResult" || msg.toolName !== "paper_bilingual_excerpt") continue;
+		const parsed = parseBilingualExcerptDetails(msg.details);
+		if (!parsed) continue;
+		hasExcerpt = true;
+		if (parsed.bilingual) {
+			anyBilingual = true;
+			allNonBilingual = false;
+		}
+		for (const item of parsed.items) {
+			if (typeof item.translation === "string" && item.translation.trim().length > 0) {
+				translations[item.id] = item.translation;
+			}
+		}
+	}
+
+	return {
+		translations,
+		hasExcerpt,
+		anyBilingual,
+		allNonBilingual: hasExcerpt && allNonBilingual,
+	};
+}
+
+/** Determine whether a paper session is cross-language (bilingual) vs same-language. */
+export function inferPaperBilingual(opts: {
+	language?: string | null;
+	excerptStats: { hasExcerpt: boolean; anyBilingual: boolean; allNonBilingual: boolean };
+}): boolean {
+	if (opts.excerptStats.anyBilingual) return true;
+	if (opts.excerptStats.allNonBilingual) return false;
+	const lang = opts.language?.trim().toLowerCase();
+	if (lang && (/^zh\b/.test(lang) || lang === "chinese")) return false;
+	return true;
+}

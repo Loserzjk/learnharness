@@ -52,6 +52,7 @@ import { JobsContext } from "@/components/jobs-context";
 import { StatsBar } from "@/components/stats-bar";
 import { useServerEvent, useServerResync } from "@/components/server-events";
 import { PaperStatusBanner } from "@/components/paper-status-banner";
+import { PaperWorkbench } from "@/components/paper-workbench";
 import type { SelectedPaper } from "@/components/paper-picker";
 import {
 	isProviderKeyRefusal,
@@ -1886,7 +1887,9 @@ export function Chat({
 
 				<SessionFind scopeRef={sessionFindScopeRef} scrollContextRef={scrollContextRef} />
 				<div ref={sessionFindScopeRef} className="relative flex min-h-0 flex-1">
-				<Conversation className="h-full min-w-0 flex-1" initial="instant" contextRef={scrollContextRef}>
+				{(() => {
+					const conversationNode = (
+						<Conversation className="h-full min-w-0 flex-1" initial="instant" contextRef={scrollContextRef}>
 					<SessionMessageNavigation />
 					<TranscriptElementReporter onElement={setTranscriptElement} />
 					<ConversationContent className="min-h-full gap-0 p-0">
@@ -2342,6 +2345,15 @@ export function Chat({
 					}}
 				/>
 				</Conversation>
+					);
+					return kind === "paper" && paperState?.status === "ready" ? (
+						<PaperWorkbench chatId={chatId} paperState={paperState} messages={messages}>
+							{conversationNode}
+						</PaperWorkbench>
+					) : (
+						conversationNode
+					);
+				})()}
 				{sideThread.state?.mode === "panel" && (
 					<SideThreadPanel>
 						<SideThreadBody
