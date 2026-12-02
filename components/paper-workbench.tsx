@@ -12,7 +12,13 @@ import {
 	type PaperStageFigure,
 } from "@/components/paper-workbench-context";
 import { PaperFigureStage } from "@/components/paper-figure-stage";
-import { StructuredBilingualReader, type TranslationErrorEntry } from "@/components/paper-structured-reader";
+import { PaperPdfReader, type PdfDocumentLoader, type PdfJumpRequest } from "@/components/paper-pdf-reader";
+import { PaperReaderToolbar, type PaperReaderViewMode } from "@/components/paper-reader-toolbar";
+import {
+	StructuredBilingualReader,
+	type BilingualDisplayMode,
+	type TranslationErrorEntry,
+} from "@/components/paper-structured-reader";
 import { cn } from "@/lib/utils";
 
 const SPLIT_STORAGE_KEY = "lh-paper-workbench-split";
@@ -72,9 +78,10 @@ interface PaperWorkbenchProps {
 	paperState: PaperSessionState;
 	messages: ReadonlyArray<LhViewMessage>;
 	children: ReactNode;
+	pdfLoader?: PdfDocumentLoader;
 }
 
-export function PaperWorkbench({ chatId, paperState, messages, children }: PaperWorkbenchProps) {
+export function PaperWorkbench({ chatId, paperState, messages, children, pdfLoader }: PaperWorkbenchProps) {
 	const rootRef = useRef<HTMLDivElement | null>(null);
 	const leftPaneRef = useRef<HTMLDivElement | null>(null);
 	const leftScrollRef = useRef<HTMLDivElement | null>(null);
@@ -115,6 +122,10 @@ export function PaperWorkbench({ chatId, paperState, messages, children }: Paper
 	const [stageHeightPercent, setStageHeightPercent] = useState<number>(() =>
 		typeof window !== "undefined" ? readStoredStageHeight() : DEFAULT_STAGE_HEIGHT_PERCENT,
 	);
+	const [readerViewMode, setReaderViewMode] = useState<PaperReaderViewMode>("structured");
+	const [bilingualDisplayMode, setBilingualDisplayMode] = useState<BilingualDisplayMode>("bilingual");
+	const [pdfJumpRequest, setPdfJumpRequest] = useState<PdfJumpRequest | null>(null);
+	const pdfJumpNonceRef = useRef(0);
 
 	const artifactKey = paperState.artifacts?.markdownPath ?? "";
 
@@ -123,7 +134,15 @@ export function PaperWorkbench({ chatId, paperState, messages, children }: Paper
 		setTranslatingIds(new Set());
 		setTranslationErrors({});
 		inFlightIdsRef.current.clear();
+		setReaderViewMode("structured");
+		setPdfJumpRequest(null);
 	}, [chatId]);
+
+	useEffect(() => {
+		if (doc && !doc.hasPdf && readerViewMode === "pdf") {
+			setReaderViewMode("structured");
+		}
+	}, [doc, readerViewMode]);
 
 	useEffect(() => {
 		let cancelled = false;
@@ -334,6 +353,58 @@ export function PaperWorkbench({ chatId, paperState, messages, children }: Paper
 		[splitPercent],
 	);
 
+	const figurePageLookup = useMemo(() => {
+		const byPath = new Map<string, number>();
+		const byBase = new Map<string, number>();
+		for (const group of doc?.figures ?? []) {
+			for (const item of group.items) {
+				const norm = item.path.replace(/\\/g, "/");
+				byPath.set(norm, item.page);
+				const base = norm.split("/").pop();
+				if (base && !byBase.has(base)) byBase.set(base, item.page);
+			}
+		}
+		return { byPath, byBase };
+	}, [doc?.figures]);
+
+	const resolveFigurePage = useCallback(
+		(fig: PaperStageFigure): number | undefined => {
+			if (typeof fig.page === "number" && fig.page > 0) return fig.page;
+			const norm = fig.path.replace(/\\/g, "/");
+			if (figurePageLookup.byPath.has(norm)) return figurePageLookup.byPath.get(norm);
+			const base = norm.split("/").pop();
+			return base ? figurePageLookup.byBase.get(base) : undefined;
+		},
+		[figurePageLookup],
+	);
+
+	const enrichedStageQueue = useMemo(
+		() =>
+			stageQueue.map((fig) => {
+				const page = resolveFigurePage(fig);
+				return page && page !== fig.page ? { ...fig, page } : fig;
+			}),
+		[resolveFigurePage, stageQueue],
+	);
+
+	const jumpToPdfPage = useCallback(
+		(page: number) => {
+			if (!doc?.hasPdf) return;
+			const clamped = Math.max(1, Math.min(doc.pageCount || page, Math.trunc(page)));
+			setReaderViewMode("pdf");
+			setStageFullPane(false);
+			if (leftCollapsed) {
+				handleToggleCollapse(false);
+			}
+			if (isNarrow) {
+				setNarrowTab("paper");
+			}
+			pdfJumpNonceRef.current += 1;
+			setPdfJumpRequest({ page: clamped, nonce: pdfJumpNonceRef.current });
+		},
+		[doc?.hasPdf, doc?.pageCount, handleToggleCollapse, isNarrow, leftCollapsed],
+	);
+
 	const locateParagraphRange = useCallback(
 		(start: number, end: number) => {
 			setActiveParagraphRange({ start, end });
@@ -350,6 +421,14 @@ export function PaperWorkbench({ chatId, paperState, messages, children }: Paper
 				setNarrowTab("paper");
 			}
 
+			if (readerViewMode === "pdf" && doc?.hasPdf) {
+				const para = doc.paragraphs.find((p) => p.index === start);
+				const targetPage = para?.page ?? 1;
+				pdfJumpNonceRef.current += 1;
+				setPdfJumpRequest({ page: targetPage, nonce: pdfJumpNonceRef.current });
+				return;
+			}
+
 			cancelScrollRef.current?.();
 			cancelScrollRef.current = scheduleScroll(() => {
 				const scroller = leftScrollRef.current;
@@ -360,7 +439,7 @@ export function PaperWorkbench({ chatId, paperState, messages, children }: Paper
 				}
 			});
 		},
-		[handleToggleCollapse, isNarrow, leftCollapsed],
+		[doc?.hasPdf, doc?.paragraphs, handleToggleCollapse, isNarrow, leftCollapsed, readerViewMode],
 	);
 
 	const handleStageResizePointerDown = useCallback(
@@ -438,38 +517,60 @@ export function PaperWorkbench({ chatId, paperState, messages, children }: Paper
 		[activeFigureId, activeParagraphRange, locateParagraphRange, pinFigure, pulsingRange, stageCollapsed],
 	);
 
-	const hasStageFigures = stageQueue.length > 0;
+	const hasStageFigures = enrichedStageQueue.length > 0;
 	const showStage = hasStageFigures && !stageCollapsed;
+	const effectiveViewMode: PaperReaderViewMode = doc?.hasPdf && readerViewMode === "pdf" ? "pdf" : "structured";
+	const pdfAssetUrl = `/api/chats/${encodeURIComponent(chatId)}/paper/asset?kind=pdf`;
 
 	const readerNode = (
-		<StructuredBilingualReader
-			document={doc}
-			loading={loading}
-			error={error}
-			onRetry={() => setFetchNonce((n) => n + 1)}
-			translations={mergedTranslations}
-			bilingual={effectiveBilingual}
-			activeRange={activeParagraphRange}
-			pulsingRange={pulsingRange}
-			scrollContainerRef={leftScrollRef}
-			onCollapseLeft={isNarrow ? undefined : () => handleToggleCollapse(true)}
-			stageCollapsed={stageCollapsed}
-			hasStageFigures={hasStageFigures}
-			onReopenStage={() => setStageCollapsed(false)}
-			onPinCatalogFigure={handlePinCatalogFigure}
-			translatingIds={translatingIds}
-			translationErrors={translationErrors}
-			onTranslateParagraph={(paragraphId) => void requestTranslation(paragraphId, [paragraphId])}
-			onTranslateSection={(sectionId, paragraphIds) => void requestTranslation(sectionId, paragraphIds)}
-			onRetryTranslation={(targetKey, paragraphIds) => void requestTranslation(targetKey, paragraphIds)}
-		/>
+		<div className="relative flex min-h-0 flex-1 flex-col bg-background">
+			<PaperReaderToolbar
+				document={doc}
+				viewMode={effectiveViewMode}
+				onChangeViewMode={setReaderViewMode}
+				displayMode={bilingualDisplayMode}
+				onChangeDisplayMode={setBilingualDisplayMode}
+				bilingual={effectiveBilingual}
+				onCollapseLeft={isNarrow ? undefined : () => handleToggleCollapse(true)}
+				stageCollapsed={stageCollapsed}
+				hasStageFigures={hasStageFigures}
+				onReopenStage={() => setStageCollapsed(false)}
+				onPinCatalogFigure={handlePinCatalogFigure}
+				onViewPdfPage={jumpToPdfPage}
+			/>
+			{effectiveViewMode === "pdf" ? (
+				<PaperPdfReader
+					pdfUrl={pdfAssetUrl}
+					jumpRequest={pdfJumpRequest}
+					pdfLoader={pdfLoader}
+				/>
+			) : (
+				<StructuredBilingualReader
+					document={doc}
+					loading={loading}
+					error={error}
+					onRetry={() => setFetchNonce((n) => n + 1)}
+					translations={mergedTranslations}
+					bilingual={effectiveBilingual}
+					displayMode={bilingualDisplayMode}
+					activeRange={activeParagraphRange}
+					pulsingRange={pulsingRange}
+					scrollContainerRef={leftScrollRef}
+					translatingIds={translatingIds}
+					translationErrors={translationErrors}
+					onTranslateParagraph={(paragraphId) => void requestTranslation(paragraphId, [paragraphId])}
+					onTranslateSection={(sectionId, paragraphIds) => void requestTranslation(sectionId, paragraphIds)}
+					onRetryTranslation={(targetKey, paragraphIds) => void requestTranslation(targetKey, paragraphIds)}
+				/>
+			)}
+		</div>
 	);
 
 	const leftPaneNode = (
 		<>
 			{showStage && (
 				<PaperFigureStage
-					queue={stageQueue}
+					queue={enrichedStageQueue}
 					activeFigureId={activeFigureId}
 					onSelectFigure={(id) => {
 						setActiveFigureId(id);
@@ -486,6 +587,8 @@ export function PaperWorkbench({ chatId, paperState, messages, children }: Paper
 					queuedNotice={queuedNotice}
 					onDismissNotice={() => setQueuedNotice(null)}
 					heightPercent={stageHeightPercent}
+					hasPdf={Boolean(doc?.hasPdf)}
+					onViewPdfPage={jumpToPdfPage}
 				/>
 			)}
 			{showStage && !stageFullPane && (
