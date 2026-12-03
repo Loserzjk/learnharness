@@ -297,7 +297,9 @@ describe("long-paper (>50 pages) compaction snapshot & post-compaction MinerU lo
 		assert.ok(capturedCompactionPrompt.includes("[visited] 2 Variational Formulation (sec-2, pp. 3-10)"));
 		assert.ok(capturedCompactionPrompt.includes("[current] 3 Amortized Inference (sec-3, pp. 11-29)"));
 		assert.ok(capturedCompactionPrompt.includes("paper_read"));
-		assert.ok(activeCompactionOf(chatStore.getChat(created.id)!.messages), "compaction marker persisted");
+		const savedAfter = chatStore.getChat(created.id)!;
+		const savedAfterMessages = savedAfter.paper?.sectionMode === "threads" ? (savedAfter.paper.sections?.overview?.messages ?? []) : savedAfter.messages;
+		assert.ok(activeCompactionOf(savedAfterMessages), "compaction marker persisted");
 
 		// Turn 3 (Post-compaction): Look up earlier formula from page 3 via paper_search + paper_read
 		let sawCompactionSummary = false;

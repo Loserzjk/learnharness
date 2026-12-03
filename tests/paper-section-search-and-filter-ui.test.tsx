@@ -386,7 +386,7 @@ describe("Paper directory filter & cross-section search UI (Ticket 05)", () => {
 			assert.ok(outlineFilter, "Outline drawer should render filter input");
 
 			await act(async () => { setInputValue(outlineFilter, "encoder"); });
-			assert.ok(drawer.querySelector('[data-testid="paper-outline-section-method"]'), "Parent preserved in drawer");
+			assert.ok(drawer.querySelector('[data-section-group="method"]'), "Parent preserved in drawer");
 			assert.ok(drawer.querySelector('[data-testid="paper-outline-section-method-encoder"]'));
 			assert.ok(!drawer.querySelector('[data-testid="paper-outline-section-abstract"]'));
 

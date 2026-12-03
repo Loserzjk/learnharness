@@ -611,3 +611,226 @@ export function filterPaperOutlineSections(
 	return filterHierarchicalSections(sections, query);
 }
 
+const DEFAULT_FALLBACK_DIGEST_MAX_CHARS = 480;
+const DEFAULT_CROSS_SECTION_DIGESTS_MAX_CHARS = 4000;
+
+function formatSectionPageRange(pageStart?: number, pageEnd?: number): string | null {
+	if (pageStart === undefined && pageEnd === undefined) return null;
+	if (pageStart !== undefined && pageEnd !== undefined && pageStart !== pageEnd) {
+		return `pp. ${pageStart}-${pageEnd}`;
+	}
+	const p = pageStart ?? pageEnd;
+	return p !== undefined ? `p. ${p}` : null;
+}
+
+function sectionStatusZh(status: PaperSectionStatus): string {
+	switch (status) {
+		case "visited":
+			return "已读";
+		case "current":
+			return "进行中";
+		case "upcoming":
+			return "未读";
+	}
+}
+
+/** Deterministic local fallback digest when a learner switches away from a
+ *  section before `paper_advance_section(action="complete")` was called.
+ *  Extracts recent assistant prose (ignoring tool calls/results/thinking/markers). */
+export function extractPaperSectionFallbackDigest(
+	messages: readonly LhMessage[],
+	maxChars = DEFAULT_FALLBACK_DIGEST_MAX_CHARS,
+): string | null {
+	const proseChunks: string[] = [];
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const m = messages[i]!;
+		if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
+		const text = m.content
+			.filter((b): b is { type: "text"; text: string } => b.type === "text" && typeof b.text === "string")
+			.map((b) => b.text.trim())
+			.filter(Boolean)
+			.join("\n")
+			.replace(/\s+/g, " ")
+			.trim();
+		if (!text) continue;
+		proseChunks.unshift(text);
+		if (proseChunks.join(" ").length >= maxChars) break;
+	}
+	if (proseChunks.length === 0) return null;
+	const combined = proseChunks.join(" ").trim();
+	if (combined.length <= maxChars) return combined;
+	return `${combined.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
+function resolveSectionParentPath(outline: PaperOutline | undefined, sectionId: string): string | null {
+	if (!outline) return null;
+	const byId = new Map(outline.sections.map((s) => [s.id, s]));
+	const pathTitles: string[] = [];
+	let cursor = byId.get(sectionId);
+	const seen = new Set<string>();
+	while (cursor && !seen.has(cursor.id)) {
+		seen.add(cursor.id);
+		pathTitles.unshift(cursor.title);
+		cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+	}
+	return pathTitles.length > 0 ? pathTitles.join(" > ") : null;
+}
+
+/** Build the lightweight cross-section shared context pack injected into a
+ *  section-threaded `Paper` turn's system prompt. */
+export function buildPaperCrossSectionContextPack(
+	paper: PaperSessionState,
+	targetSectionId: string,
+	options?: { maxDigestsChars?: number },
+): string {
+	const maxDigestsChars = options?.maxDigestsChars ?? DEFAULT_CROSS_SECTION_DIGESTS_MAX_CHARS;
+	const outline = paper.outline;
+	const sections = paper.sections ?? {};
+	const lines: string[] = ["## 跨分节共享上下文（精读分节工作记忆）", ""];
+
+	// 1. Current section location
+	lines.push("### 当前精读分节定位");
+	if (targetSectionId === PAPER_OVERVIEW_SECTION_ID) {
+		lines.push("- 分节类型：全篇鸟瞰 (`overview`)");
+		lines.push("- 标题：全篇鸟瞰");
+	} else if (targetSectionId === PAPER_SYNTHESIS_SECTION_ID) {
+		lines.push("- 分节类型：收尾复盘 (`synthesis`)");
+		lines.push("- 标题：收尾复盘");
+	} else {
+		const sec = outline?.sections.find((s) => s.id === targetSectionId);
+		const thread = sections[targetSectionId];
+		const source = sec?.source ?? thread?.source ?? "body";
+		const title = sec?.title ?? thread?.title ?? targetSectionId;
+		const parentPath = resolveSectionParentPath(outline, targetSectionId);
+		const pageRange = formatSectionPageRange(sec?.pageStart ?? thread?.pageStart, sec?.pageEnd ?? thread?.pageEnd);
+		lines.push(`- 分节类型：${source === "appendix" ? "附录小节" : "正文小节"} (\`${targetSectionId}\`)`);
+		lines.push(`- 标题：${title}`);
+		if (parentPath && parentPath !== title) {
+			lines.push(`- 所属路径：${parentPath}`);
+		}
+		if (pageRange) {
+			lines.push(`- 页码范围：${pageRange}`);
+		}
+	}
+
+	// 2. Overview takeaways & learner focus (omitted in overview itself)
+	if (targetSectionId !== PAPER_OVERVIEW_SECTION_ID) {
+		const overviewThread = sections[PAPER_OVERVIEW_SECTION_ID];
+		const overviewDigest =
+			overviewThread?.digest?.text.trim() ||
+			(overviewThread?.messages.length ? extractPaperSectionFallbackDigest(overviewThread.messages) : null);
+		if (overviewDigest) {
+			lines.push("", "### 全篇鸟瞰核心结论与读者关注点", overviewDigest);
+		}
+	}
+
+	// 3. Full reading outline & per-section statuses
+	const entries = derivePaperDirectoryEntries(outline, paper).filter((e) => e.kind !== "archived");
+	if (entries.length > 0) {
+		lines.push("", "### 完整带读路线与进度");
+		for (const entry of entries) {
+			const indent = "  ".repeat(Math.max(0, entry.depth - 1));
+			const pageRange = formatSectionPageRange(entry.pageStart, entry.pageEnd);
+			const pageTag = pageRange ? ` (${pageRange})` : "";
+			const appendixTag = entry.source === "appendix" ? " [附录]" : "";
+			const currentTag = entry.id === targetSectionId ? " ← 当前所在分节" : "";
+			if (entry.kind === "group") {
+				lines.push(`${indent}- ${entry.title}${pageTag}${appendixTag} [父级分组]`);
+			} else {
+				lines.push(
+					`${indent}- ${entry.title} (\`${entry.id}\`)${pageTag}${appendixTag}：${sectionStatusZh(entry.status)}${currentTag}`,
+				);
+			}
+		}
+	}
+
+	// 4. Read / in-progress other section digests in outline order (with total length guardrail)
+	const digestEntries: Array<{ id: string; title: string; status: PaperSectionStatus; text: string; source: "complete" | "fallback" }> = [];
+	const leafSections = derivePaperLeafSections(outline);
+	for (const sec of leafSections) {
+		if (sec.id === targetSectionId) continue;
+		const thread = sections[sec.id];
+		if (!thread) continue;
+		const status = deriveSectionThreadStatus(sec.id, thread);
+		if (thread.digest?.text.trim()) {
+			digestEntries.push({
+				id: sec.id,
+				title: sec.title,
+				status,
+				text: thread.digest.text.trim(),
+				source: thread.digest.source,
+			});
+		} else if (thread.messages.length > 0) {
+			const fallback = extractPaperSectionFallbackDigest(thread.messages);
+			if (fallback) {
+				digestEntries.push({
+					id: sec.id,
+					title: sec.title,
+					status,
+					text: fallback,
+					source: "fallback",
+				});
+			}
+		}
+	}
+
+	if (digestEntries.length > 0) {
+		lines.push("", "### 已读/进行中分节简明学习纪要");
+		// Keep most recent entries if total exceeds maxDigestsChars
+		const kept: string[] = [];
+		let usedChars = 0;
+		let truncatedCount = 0;
+		for (let i = digestEntries.length - 1; i >= 0; i--) {
+			const item = digestEntries[i]!;
+			const sourceLabel = item.source === "complete" ? "完节纪要" : "自动摘录回退";
+			let line = `- **${item.title}** (\`${item.id}\`, ${sectionStatusZh(item.status)}, ${sourceLabel})：${item.text}`;
+			if (kept.length === 0 && line.length + 1 > maxDigestsChars) {
+				line = `${line.slice(0, Math.max(0, maxDigestsChars - 2))}…`;
+			}
+			if (kept.length > 0 && usedChars + line.length + 1 > maxDigestsChars) {
+				truncatedCount = i + 1;
+				break;
+			}
+			kept.unshift(line);
+			usedChars += line.length + 1;
+		}
+		if (truncatedCount > 0) {
+			lines.push(`（早期 ${truncatedCount} 个分节纪要已因长度护栏省略；如需回查请调用 \`paper_read\` / \`paper_search\`。）`);
+		}
+		lines.push(...kept);
+	}
+
+	lines.push(
+		"",
+		"### 事实核查指引",
+		"- 以上纪要仅作跨分节连贯记忆之用；需要核对前文原文表述、精确公式推导、表格数字或参数定义时，请按需调用 `paper_read` 或 `paper_search` 回查原论文。",
+	);
+
+	return lines.join("\n");
+}
+
+export function summarizePaperDirectoryProgress(
+	entries: readonly PaperDirectoryEntry[],
+	activeSectionId?: string,
+): {
+	clickableEntries: PaperDirectoryEntry[];
+	currentIndex: number;
+	activeEntry: PaperDirectoryEntry | undefined;
+	coveredCount: number;
+	totalCount: number;
+} {
+	const clickableEntries = entries.filter((e) => e.clickable);
+	const currentIndex = activeSectionId ? clickableEntries.findIndex((e) => e.id === activeSectionId) : -1;
+	const activeEntry = currentIndex >= 0 ? clickableEntries[currentIndex] : clickableEntries[0];
+	const bodyEntries = clickableEntries.filter((e) => e.kind === "section");
+	const progressSource = bodyEntries.length > 0 ? bodyEntries : clickableEntries;
+	const coveredCount = progressSource.filter((e) => e.status === "visited" || e.status === "current").length;
+	return {
+		clickableEntries,
+		currentIndex,
+		activeEntry,
+		coveredCount,
+		totalCount: progressSource.length,
+	};
+}
+

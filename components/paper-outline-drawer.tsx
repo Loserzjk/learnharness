@@ -15,7 +15,10 @@ import { cn } from "@/lib/utils";
 import {
 	derivedPaperSectionStatus,
 	filterPaperOutlineSections,
+	filterPaperDirectoryEntries,
+	summarizePaperDirectoryProgress,
 	type DerivedPaperOutlineStatuses,
+	type PaperDirectoryEntry,
 	type PaperOutline,
 	type PaperOutlineSection,
 	type PaperSessionState,
@@ -156,16 +159,29 @@ function progressSummary(outline: PaperOutline, statuses: DerivedPaperOutlineSta
 export function PaperOutlineChip({
 	outline,
 	statuses,
+	directoryEntries,
+	activeSectionId,
 	open,
 	onClick,
 }: {
-	outline: PaperOutline;
-	statuses: DerivedPaperOutlineStatuses;
+	outline?: PaperOutline | null;
+	statuses?: DerivedPaperOutlineStatuses | null;
+	directoryEntries?: PaperDirectoryEntry[];
+	activeSectionId?: string;
 	open: boolean;
 	onClick: () => void;
 }) {
-	const { covered, total, currentSection } = progressSummary(outline, statuses);
-	const label = currentSection ? currentSection.title : "带读路线";
+	const dirProgress =
+		directoryEntries && directoryEntries.length > 0
+			? summarizePaperDirectoryProgress(directoryEntries, activeSectionId)
+			: null;
+	const legacySummary =
+		!dirProgress && outline && statuses ? progressSummary(outline, statuses) : null;
+	const covered = dirProgress ? dirProgress.coveredCount : (legacySummary?.covered ?? 0);
+	const total = dirProgress ? dirProgress.totalCount : (legacySummary?.total ?? 0);
+	const label = dirProgress
+		? (dirProgress.activeEntry?.title ?? "带读路线")
+		: (legacySummary?.currentSection?.title ?? "带读路线");
 
 	return (
 		<Hint label="打开论文带读路线" side="bottom">
@@ -194,24 +210,30 @@ export function PaperOutlineChip({
 export function PaperOutlineDrawer({
 	outline,
 	statuses,
+	directoryEntries,
+	activeSectionId,
 	sectionMessageIds,
 	chatId,
 	paperDirPath,
 	busy,
 	hasPendingCheck,
 	onLocate,
+	onSelectSection,
 	onJump,
 	onStageJump,
 	onClose,
 }: {
-	outline: PaperOutline;
-	statuses: DerivedPaperOutlineStatuses;
+	outline?: PaperOutline | null;
+	statuses?: DerivedPaperOutlineStatuses | null;
+	directoryEntries?: PaperDirectoryEntry[];
+	activeSectionId?: string;
 	sectionMessageIds?: ReadonlyMap<string, string>;
 	chatId?: string;
 	paperDirPath?: string;
 	busy: boolean;
 	hasPendingCheck: boolean;
 	onLocate?: (sectionId: string) => void;
+	onSelectSection?: (sectionId: string) => void;
 	onJump: (sectionId: string) => void;
 	onStageJump: (section: PaperOutlineSection) => void;
 	onClose: () => void;
@@ -220,12 +242,14 @@ export function PaperOutlineDrawer({
 	const [folderStatus, setFolderStatus] = useState<string | null>(null);
 	const [filterQuery, setFilterQuery] = useState("");
 	const rootRef = useRef<HTMLDivElement>(null);
-	const blocked = busy || hasPendingCheck;
-	const { covered, total } = progressSummary(outline, statuses);
-	const filteredSections = useMemo(
-		() => filterPaperOutlineSections(outline.sections, filterQuery),
-		[outline.sections, filterQuery],
-	);
+	const isSectioned = Boolean(directoryEntries && directoryEntries.length > 0 && onSelectSection);
+	const blocked = !isSectioned && (busy || hasPendingCheck);
+	const dirProgress = isSectioned ? summarizePaperDirectoryProgress(directoryEntries!, activeSectionId) : null;
+	const legacyProgress = !isSectioned && outline && statuses ? progressSummary(outline, statuses) : null;
+	const covered = dirProgress ? dirProgress.coveredCount : (legacyProgress?.covered ?? 0);
+	const total = dirProgress ? dirProgress.totalCount : (legacyProgress?.total ?? 0);
+	const filteredSections = useMemo(() => filterPaperOutlineSections(outline?.sections ?? [], filterQuery), [outline?.sections, filterQuery]);
+	const filteredEntries = useMemo(() => filterPaperDirectoryEntries(directoryEntries ?? [], filterQuery), [directoryEntries, filterQuery]);
 
 	const layer = useInteractionLayer({
 		kind: "view",
@@ -237,11 +261,13 @@ export function PaperOutlineDrawer({
 		},
 	});
 
-	const guardReason = hasPendingCheck
-		? "当前存在未作答的理解检验题，点击小节不会中断当前回合，将暂存跳转请求到输入框。"
-		: busy
-			? "当前回合正在生成中，点击小节不会中断当前回合，将暂存跳转请求到输入框。"
-			: null;
+	const guardReason = isSectioned
+		? null
+		: hasPendingCheck
+			? "当前存在未作答的理解检验题，点击小节不会中断当前回合，将暂存跳转请求到输入框。"
+			: busy
+				? "当前回合正在生成中，点击小节不会中断当前回合，将暂存跳转请求到输入框。"
+				: null;
 
 	return (
 		<InteractionLayerOwner.Provider value={layer.id}>
@@ -262,7 +288,8 @@ export function PaperOutlineDrawer({
 							<ListTreeIcon className="size-4 shrink-0 text-primary" aria-hidden="true" />
 							<h2 className="truncate text-sm font-semibold text-foreground">带读路线</h2>
 							<span className="rounded-full bg-muted px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
-								{covered}/{total} · v{outline.version}
+								{covered}/{total}
+								{outline ? ` · v${outline.version}` : ""}
 							</span>
 						</div>
 						<button
@@ -374,15 +401,85 @@ export function PaperOutlineDrawer({
 
 					<div className="flex-1 overflow-y-auto px-2 py-2">
 						<div className="flex flex-col gap-0.5">
-							{filteredSections.length === 0 ? (
-								<div
-									data-testid="paper-outline-empty"
-									className="px-3 py-6 text-center text-xs text-muted-foreground"
-								>
-									未找到匹配的分节
-								</div>
-							) : filteredSections.map((section) => {
-								const status = derivedPaperSectionStatus(statuses, section.id);
+							{(isSectioned ? filteredEntries.length : filteredSections.length) === 0 ? (
+								<div data-testid="paper-outline-empty" className="px-3 py-6 text-center text-xs text-muted-foreground">????????</div>
+							) : isSectioned
+								? filteredEntries.map((entry) => {
+										const pageRange = formatPageRange(entry);
+										const indentPx = Math.max(0, entry.depth - 1) * 16 + 10;
+										if (!entry.clickable) {
+											return (
+												<div
+													key={entry.id}
+													data-section-group={entry.id}
+													style={{ paddingLeft: `${indentPx}px` }}
+													className="px-2 py-1.5 text-xs font-semibold tracking-wide text-muted-foreground select-none"
+												>
+													{entry.title}
+												</div>
+											);
+										}
+										const isActive = entry.id === activeSectionId;
+										return (
+											<button
+												key={entry.id}
+												type="button"
+												data-testid={`paper-outline-section-${entry.id}`}
+												data-section-status={entry.status}
+												style={{ paddingLeft: `${indentPx}px` }}
+												onClick={() => {
+													onSelectSection!(entry.id);
+													onClose();
+												}}
+												className={cn(
+													"flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg py-2 pr-2 text-left text-sm transition-colors",
+													isActive
+														? "bg-primary/10 font-medium text-foreground ring-1 ring-primary/30"
+														: entry.status === "visited"
+															? "text-muted-foreground hover:bg-accent/70 hover:text-foreground"
+															: "text-foreground/90 hover:bg-accent/70",
+												)}
+											>
+												<div className="flex min-w-0 items-center gap-2">
+													{entry.status === "current" ? (
+														<CircleDotIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+													) : entry.status === "visited" ? (
+														<CheckCircle2Icon className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+													) : (
+														<CircleIcon className="size-3.5 shrink-0 text-muted-foreground/60" aria-hidden="true" />
+													)}
+													<span className="truncate">{entry.title}</span>
+													{entry.source === "appendix" && (
+														<span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+															附录
+														</span>
+													)}
+													{entry.kind === "archived" && (
+														<span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+															已归档
+														</span>
+													)}
+												</div>
+												<div className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground">
+													{pageRange && <span className="font-mono">{pageRange}</span>}
+													<span
+														className={cn(
+															"rounded px-1.5 py-0.5 text-[10px] font-medium",
+															entry.status === "current"
+																? "bg-primary/15 text-primary"
+																: entry.status === "visited"
+																	? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+																	: "bg-muted text-muted-foreground",
+														)}
+													>
+														{entry.status === "current" ? "进行中" : entry.status === "visited" ? "已读" : "未读"}
+													</span>
+												</div>
+											</button>
+										);
+									})
+								: filteredSections.map((section) => {
+										const status = derivedPaperSectionStatus(statuses!, section.id);
 								const pageRange = formatPageRange(section);
 								const indentPx = Math.max(0, section.depth - 1) * 16 + 10;
 								const hasRecordedExplanation = sectionMessageIds

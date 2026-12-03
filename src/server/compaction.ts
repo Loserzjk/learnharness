@@ -36,9 +36,11 @@ import {
 	COMPACTION_RESERVE_TOKENS,
 	estimateContextTokens,
 	estimateTokens,
+	isPaperSectionThreadsEnabled,
 	newCompactionMarker,
 	paperOutlineToText,
 	planTreeToText,
+	resolveActivePaperSectionId,
 	serializeForSummary,
 	toLlmMessages,
 	type CompactionDetails,
@@ -108,6 +110,8 @@ export interface CompactionDeps {
 	modelId: string;
 	/** The session kind (summarizer wording: tutor vs practice vs paper). */
 	kind: "teach" | "practice" | "probe" | "paper";
+	/** Optional target section id for section-threaded paper sessions. */
+	sectionId?: string;
 	/** The effective trigger threshold, RESOLVED by the caller:
 	 *  min(settings threshold, contextWindow − reserve) — the owner's
 	 *  effective-trigger ruling. The catalog window lookup is the
@@ -135,17 +139,60 @@ function state(): CompactionState {
 	return (g.__lhCompaction ??= { inFlight: new Map() });
 }
 
-/** Is a compaction running for this chat? (The client status event's
- *  server-side twin — tests and the SSE emitter read it.) */
-export function compactionInFlight(chatId: string): boolean {
-	return state().inFlight.has(chatId);
+function sectionKey(chatId: string, sectionId?: string): string {
+	return sectionId ? `${chatId}::${sectionId}` : chatId;
 }
 
-/** Await any in-flight compaction for the chat — the structural gate
+function resolveTargetSectionId(record: ChatRecord, sectionId?: string): string | undefined {
+	if (sectionId) return sectionId;
+	if (record.kind === "paper" && isPaperSectionThreadsEnabled(record.paper)) {
+		return resolveActivePaperSectionId(record.paper);
+	}
+	return undefined;
+}
+
+function readTargetMessages(record: ChatRecord, sectionId?: string): LhMessage[] {
+	const targetId = resolveTargetSectionId(record, sectionId);
+	if (targetId && record.kind === "paper" && isPaperSectionThreadsEnabled(record.paper)) {
+		return record.paper?.sections?.[targetId]?.messages ?? [];
+	}
+	return record.messages;
+}
+
+function writeTargetMessages(chatStore: ChatStore, chatId: string, messages: LhMessage[], sectionId?: string): void {
+	if (sectionId && chatStore.saveSectionMessages) {
+		chatStore.saveSectionMessages(chatId, sectionId, messages);
+		return;
+	}
+	chatStore.saveMessages(chatId, messages);
+}
+
+/** Is a compaction running for this chat (or a specific section)? (The client status event's
+ *  server-side twin — tests and the SSE emitter read it.) */
+export function compactionInFlight(chatId: string, sectionId?: string): boolean {
+	if (sectionId) return state().inFlight.has(sectionKey(chatId, sectionId));
+	if (state().inFlight.has(chatId)) return true;
+	const prefix = `${chatId}::`;
+	for (const key of state().inFlight.keys()) {
+		if (key.startsWith(prefix)) return true;
+	}
+	return false;
+}
+
+/** Await any in-flight compaction for the chat (or a specific section) — the structural gate
  *  every model interaction for the chat passes through. */
-export async function awaitCompaction(chatId: string): Promise<void> {
-	const running = state().inFlight.get(chatId);
-	if (running) await running;
+export async function awaitCompaction(chatId: string, sectionId?: string): Promise<void> {
+	if (sectionId) {
+		const running = state().inFlight.get(sectionKey(chatId, sectionId));
+		if (running) await running;
+		return;
+	}
+	const prefix = `${chatId}::`;
+	const matching: Promise<void>[] = [];
+	for (const [key, promise] of state().inFlight.entries()) {
+		if (key === chatId || key.startsWith(prefix)) matching.push(promise);
+	}
+	if (matching.length > 0) await Promise.all(matching);
 }
 
 // ─── the effective threshold (owner ruling: min(setting, window − reserve)) ─
@@ -192,7 +239,7 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 	if (isTurnRunning(chatId)) return;
 	const record = deps.chatStore.getChat(chatId);
 	if (!record) return;
-	const messages = record.messages;
+	const messages = readTargetMessages(record, deps.sectionId);
 	const model = deps.includeReasoning ? deps.engine.model : undefined;
 	const tokensBefore = projectedContextTokens(deps.projectMessages?.(record) ?? messages, deps.systemPromptTokens, model);
 	if (tokensBefore <= deps.thresholdTokens) return; // settled beneath while we waited
@@ -234,10 +281,20 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 	const spanText = serializeForSummary(summaryMessages);
 	const fullSpan = priorSummary ? `[SYSTEM NOTE — prior compaction summary, still authoritative where not superseded]\n${priorSummary}\n\n${spanText}` : spanText;
 
+	const baseOutlineText = deps.kind === "paper" ? paperOutlineToText(record.paper?.outline, messages) : null;
+	const paperOutlineText =
+		deps.kind === "paper" && deps.sectionId
+			? [
+					`当前压缩目标精读分节：${record.paper?.sections?.[deps.sectionId]?.title ?? deps.sectionId} (\`${deps.sectionId}\`)`,
+					baseOutlineText,
+				]
+					.filter(Boolean)
+					.join("\n")
+			: baseOutlineText;
 	const prompt = buildCompactionPrompt({
 		spanText: fullSpan,
 		planTreeText: planTreeToText(record.tree, messages),
-		paperOutlineText: deps.kind === "paper" ? paperOutlineToText(record.paper?.outline, messages) : null,
+		paperOutlineText,
 		kind: deps.kind,
 	});
 
@@ -261,14 +318,22 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 		// matches compacting first and acting after (#518).
 		const current = deps.chatStore.getChat(chatId);
 		if (!current) throw new Error(`Chat not found: ${chatId}`);
+		const targetSectionId = resolveTargetSectionId(current, deps.sectionId);
+		const currentMessages = readTargetMessages(current, targetSectionId);
 		const end = messages.length;
-		deps.chatStore.saveMessages(chatId, [...current.messages.slice(0, end), marker, ...current.messages.slice(end)]);
+		writeTargetMessages(
+			deps.chatStore,
+			chatId,
+			[...currentMessages.slice(0, end), marker, ...currentMessages.slice(end)],
+			targetSectionId,
+		);
 		// The money channel: the summary is a real model call on the
 		// session's own engine — its usage keys to the marker (provenance:
 		// the transcript shows the compaction divider at the marker).
 		deps.chatStore.appendTurnUsage(chatId, {
 			id: crypto.randomUUID(),
 			messageId: marker.id,
+			...(targetSectionId ? { sectionId: targetSectionId } : {}),
 			at: details.at,
 			model: deps.modelId,
 			steps: [
@@ -306,11 +371,12 @@ export async function ensureCompacted(deps: CompactionDeps, chatId: string): Pro
 	// chats are fixtures — the service itself is tested directly with an
 	// injected summarizer.
 	if (process.env.NODE_ENV === "test" && !deps.summarize) return;
-	await awaitCompaction(chatId);
+	const key = sectionKey(chatId, deps.sectionId);
+	await awaitCompaction(chatId, deps.sectionId);
 	// Another fresh preflight may have started a summary after our initial
 	// structural check. Join it BEFORE any eligibility/threshold early exit:
 	// those checks govern new runs, never permission to bypass a live one.
-	const concurrent = state().inFlight.get(chatId);
+	const concurrent = state().inFlight.get(key);
 	if (concurrent) {
 		await concurrent;
 		return;
@@ -319,18 +385,19 @@ export async function ensureCompacted(deps: CompactionDeps, chatId: string): Pro
 	const record = deps.chatStore.getChat(chatId);
 	if (!record) return;
 	const model = deps.includeReasoning ? deps.engine.model : undefined;
-	if (projectedContextTokens(deps.projectMessages?.(record) ?? record.messages, deps.systemPromptTokens, model) <= deps.thresholdTokens) return;
-	const admitted = state().inFlight.get(chatId);
+	const targetMessages = readTargetMessages(record, deps.sectionId);
+	if (projectedContextTokens(deps.projectMessages?.(record) ?? targetMessages, deps.systemPromptTokens, model) <= deps.thresholdTokens) return;
+	const admitted = state().inFlight.get(key);
 	if (admitted) {
 		await admitted;
 		return;
 	}
 	const run = compact(deps, chatId);
-	state().inFlight.set(chatId, run);
+	state().inFlight.set(key, run);
 	try {
 		await run;
 	} finally {
-		if (state().inFlight.get(chatId) === run) state().inFlight.delete(chatId);
+		if (state().inFlight.get(key) === run) state().inFlight.delete(key);
 	}
 }
 
@@ -343,15 +410,17 @@ export async function ensureCompacted(deps: CompactionDeps, chatId: string): Pro
  * whatever this leaves running.
  */
 export function kickCompaction(buildDeps: () => CompactionDeps | null, chatId: string): void {
-	if (state().inFlight.has(chatId)) return;
 	const deps = buildDeps();
 	if (!deps || deps.canStart?.() === false) return;
+	const key = sectionKey(chatId, deps.sectionId);
+	if (state().inFlight.has(key)) return;
 	const record = deps.chatStore.getChat(chatId);
 	if (!record) return;
-	if (projectedContextTokens(record.messages, deps.systemPromptTokens, deps.includeReasoning ? deps.engine.model : undefined) <= deps.thresholdTokens) return;
+	const targetMessages = readTargetMessages(record, deps.sectionId);
+	if (projectedContextTokens(targetMessages, deps.systemPromptTokens, deps.includeReasoning ? deps.engine.model : undefined) <= deps.thresholdTokens) return;
 	const run = compact(deps, chatId);
-	state().inFlight.set(chatId, run);
+	state().inFlight.set(key, run);
 	void run.finally(() => {
-		if (state().inFlight.get(chatId) === run) state().inFlight.delete(chatId);
+		if (state().inFlight.get(key) === run) state().inFlight.delete(key);
 	});
 }
