@@ -1,5 +1,13 @@
 export { compileElkToSvg } from "./elk-compiler.ts";
 export {
+	getOfflineKitManifest,
+	listOfflineKits,
+	resolveOfflineKitBundle,
+	type OfflineKitBundle,
+	type OfflineKitManifest,
+	type VisualKitId,
+} from "./kits.ts";
+export {
 	compileDeclarativeVisual,
 	validateCompiledSvg,
 	validateVisualSpec,

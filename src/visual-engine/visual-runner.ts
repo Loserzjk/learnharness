@@ -42,12 +42,14 @@ export interface VisualMakerOptions {
 	chatId?: string;
 }
 
-const DECLARATIVE_INSTRUCTIONS = `FAST PATH — DECLARATIVE DIAGRAMS (preferred for architecture, flowcharts, pipelines, trees, and causal/concept maps):
-- Call write_diagram({ spec, notes }) ONCE to deterministically compile a clean, non-overlapping, theme-aware vector SVG via ELK.js (or Mermaid flowchart):
+const DECLARATIVE_INSTRUCTIONS = `FAST PATH — DECLARATIVE DIAGRAMS, DATA CHARTS & MATH COORDINATE PLOTS (preferred):
+- Call write_diagram({ spec, notes }) ONCE to deterministically compile a clean, non-overlapping, theme-aware figure:
   - ELK spec: { kind: "elk", title?: string, direction?: "DOWN"|"RIGHT"|"UP"|"LEFT", nodes: [{ id, label, sublabel?, tone?: "neutral"|"accent"|"muted"|"success"|"warn", children? }], edges?: [{ from, to, label?, style?: "solid"|"dashed" }] }
   - Mermaid spec: { kind: "mermaid", title?: string, code: "flowchart TD\\n..." }
+  - ECharts spec (statistical/scientific bar, line, scatter, heatmap, errorbar charts with hover tooltips): { kind: "echarts", title?: string, chartType?: "bar"|"line"|"scatter"|"heatmap"|"errorbar", xAxis?: { type?: "category"|"value", name?: string, data?: [...] }, yAxis?: { type?: "value"|"category", name?: string }, visualMap?: { min, max }, series: [{ name?, type: "bar"|"line"|"scatter"|"heatmap", data: [...], smooth?: boolean, errorData?: [...] }] }
+  - Math coordinate spec (explicit/parametric curves, tangents, shaded areas, vectors, key points, KaTeX labels): { kind: "math", title?: string, xRange: [min, max], yRange: [min, max], xMathLabel?, yMathLabel?, grid?: boolean, curves?: [{ expr: "sin(x)", mathLabel?, tone? }], parametricCurves?: [{ xExpr, yExpr, tRange: [t0, t1], mathLabel?, tone? }], tangents?: [{ curveIndex: 0, x0, mathLabel? }], shadedAreas?: [{ curveIndex: 0, xRange: [a, b], mathLabel? }], vectors?: [{ from: [x1, y1], to: [x2, y2], mathLabel? }], points?: [{ x, y, mathLabel? }] }
 - When write_diagram succeeds, the figure is delivered immediately in a single call — no render_svg round-trip needed.
-- Only use write_svg + render_svg when the brief requires freehand spatial geometry (exact angles, vectors, number lines, function plots, or custom shapes).`;
+- Only use write_svg + render_svg when the brief requires freehand spatial geometry or custom shapes.`;
 
 const INSTRUCTIONS = `You are a visual maker — a diagram author + renderer for precise, spatial figures. You
 receive a brief describing ONE idea, and you return ONE clean, correct SVG. You never see the lesson; the brief is everything you know.

@@ -1,6 +1,6 @@
 "use client";
 
-import { useContext, useState } from "react";
+import { useCallback, useContext, useRef, useState } from "react";
 import { ChatActionsContext } from "@/components/chat";
 import { DownloadIcon, ImageIcon, MaximizeIcon } from "lucide-react";
 import { InvertDiscIcon } from "@/components/artifacts/invert-disc";
@@ -12,6 +12,7 @@ import { DispatchCard } from "@/components/artifacts/dispatch-card";
 import { SvgImage } from "@/components/artifacts/svg-image";
 import { useImageSnapshot } from "@/components/artifacts/use-image-snapshot";
 import { embedLearnerImage, type ArtifactPartProps, type VisualResult } from "@/src/core";
+import { EChartsFigure } from "./echarts-figure";
 import { downloadSvgAsPng } from "./export-png";
 import { applyVisualThemeToSvg, resolveVisualThemePalette } from "./theme-tokens";
 
@@ -59,6 +60,10 @@ export function VisualOutputCard({
 	const { resolvedMode, colors } = useAppearance();
 
 	const [inverted, setInverted] = useState(initialInverted);
+	const echartsSvgGetterRef = useRef<(() => string) | null>(null);
+	const handleEChartsSvgGetterReady = useCallback((getter: (() => string) | null) => {
+		echartsSvgGetterRef.current = getter;
+	}, []);
 	const toggleInverted = (next: boolean) => {
 		setInverted(next);
 		if (!actions?.chatId || !messageId) return;
@@ -78,11 +83,14 @@ export function VisualOutputCard({
 		);
 	}
 	const failed = result.svg.length === 0;
-	const themeAware = Boolean(result.renderMeta?.themeAware);
+	const isECharts = result.spec?.kind === "echarts";
+	const echartsSpec = isECharts && result.spec?.kind === "echarts" ? result.spec : undefined;
+	const themeAware = Boolean(result.renderMeta?.themeAware) || isECharts;
 	const invertible = result.image === undefined && !themeAware;
 	const shownInverted = invertible && inverted;
 	const svg = themeAware ? applyVisualThemeToSvg(rawSvg, resolvedMode, colors) : rawSvg;
 	const stem = result.spec?.title ? slugFilename(result.spec.title) : "figure";
+	const exportSvg = () => (isECharts ? echartsSvgGetterRef.current?.() ?? svg : svg);
 
 	if (failed) {
 		return (
@@ -119,17 +127,27 @@ export function VisualOutputCard({
 				style={{ filter: shownInverted ? "invert(1) hue-rotate(180deg)" : undefined }}
 				data-testid="visual-svg"
 			>
-				<SvgImage
-					svg={svg}
-					width={natural ?? undefined}
-					className={
-						!invertible && !themeAware
-							? "block h-auto w-auto max-h-[60vh] max-w-full"
-							: natural !== null
-								? "block h-auto max-w-full"
-								: "block h-auto w-full"
-					}
-				/>
+				{echartsSpec ? (
+					<EChartsFigure
+						spec={echartsSpec}
+						fallbackSvg={svg}
+						mode={resolvedMode}
+						colors={colors}
+						onSvgGetterReady={handleEChartsSvgGetterReady}
+					/>
+				) : (
+					<SvgImage
+						svg={svg}
+						width={natural ?? undefined}
+						className={
+							!invertible && !themeAware
+								? "block h-auto w-auto max-h-[60vh] max-w-full"
+								: natural !== null
+									? "block h-auto max-w-full"
+									: "block h-auto w-full"
+						}
+					/>
+				)}
 			</div>
 			<div
 				className={
@@ -153,7 +171,7 @@ export function VisualOutputCard({
 						type="button"
 						aria-label="Download figure as SVG"
 						title="Download as SVG"
-						onClick={() => downloadFile(`${stem}.svg`, svg, "image/svg+xml")}
+						onClick={() => downloadFile(`${stem}.svg`, exportSvg(), "image/svg+xml")}
 						data-testid="visual-download"
 						className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
 					>
@@ -163,7 +181,7 @@ export function VisualOutputCard({
 						type="button"
 						aria-label="Download figure as PNG"
 						title="Download as PNG"
-						onClick={() => void downloadSvgAsPng(svg, `${stem}.png`, bg)}
+						onClick={() => void downloadSvgAsPng(exportSvg(), `${stem}.png`, bg)}
 						data-testid="visual-download-png"
 						className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
 					>
@@ -174,7 +192,7 @@ export function VisualOutputCard({
 							type="button"
 							aria-label="Open figure fullscreen"
 							title="Open fullscreen"
-							onClick={() => overlay.openFigure(svg, shownInverted)}
+							onClick={() => overlay.openFigure(exportSvg(), shownInverted, echartsSpec)}
 							data-testid="visual-open"
 							className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
 						>

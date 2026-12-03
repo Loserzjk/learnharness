@@ -1,11 +1,15 @@
 import type {
+	EChartsVisualSpec,
 	ElkVisualNode,
 	ElkVisualSpec,
+	MathVisualSpec,
 	MermaidVisualSpec,
 	VisualDeclarativeSpec,
 	VisualRenderMeta,
 } from "../core/contracts/jobs.ts";
+import { compileEChartsToSvg, validateEChartsSpec } from "./echarts-compiler.ts";
 import { compileElkToSvg } from "./elk-compiler.ts";
+import { compileMathToSvg, validateMathSpec } from "./math-compiler.ts";
 
 export interface SpecValidationResult {
 	ok: boolean;
@@ -100,7 +104,17 @@ export function validateVisualSpec(spec: unknown): SpecValidationResult {
 		return errors.length === 0 ? { ok: true, errors: [] } : { ok: false, errors };
 	}
 
-	return { ok: false, errors: [`Unsupported spec kind "${String((s as { kind?: unknown }).kind)}". Expected "elk" or "mermaid".`] };
+	if (s.kind === "echarts") {
+		const errors = validateEChartsSpec(s as Partial<EChartsVisualSpec>);
+		return errors.length === 0 ? { ok: true, errors: [] } : { ok: false, errors };
+	}
+
+	if (s.kind === "math") {
+		const errors = validateMathSpec(s as Partial<MathVisualSpec>);
+		return errors.length === 0 ? { ok: true, errors: [] } : { ok: false, errors };
+	}
+
+	return { ok: false, errors: [`Unsupported spec kind "${String((s as { kind?: unknown }).kind)}". Expected "elk", "mermaid", "echarts", or "math".`] };
 }
 
 /** Parse simple Mermaid flowchart/graph edges into an ELK spec for deterministic server-side SVG compilation. */
@@ -195,6 +209,36 @@ export async function compileDeclarativeVisual(spec: VisualDeclarativeSpec): Pro
 				ok: true,
 				svg,
 				renderMeta: { engine: "elk", themeAware: true, width, height },
+			};
+		} catch (err) {
+			return { ok: false, errors: [err instanceof Error ? err.message : String(err)] };
+		}
+	}
+
+	if (spec.kind === "echarts") {
+		try {
+			const { svg, width, height } = compileEChartsToSvg(spec);
+			const svgErrors = validateCompiledSvg(svg);
+			if (svgErrors.length > 0) return { ok: false, errors: svgErrors };
+			return {
+				ok: true,
+				svg,
+				renderMeta: { engine: "echarts", themeAware: true, width, height },
+			};
+		} catch (err) {
+			return { ok: false, errors: [err instanceof Error ? err.message : String(err)] };
+		}
+	}
+
+	if (spec.kind === "math") {
+		try {
+			const { svg, width, height } = compileMathToSvg(spec);
+			const svgErrors = validateCompiledSvg(svg);
+			if (svgErrors.length > 0) return { ok: false, errors: svgErrors };
+			return {
+				ok: true,
+				svg,
+				renderMeta: { engine: "math", themeAware: true, width, height },
 			};
 		} catch (err) {
 			return { ok: false, errors: [err instanceof Error ? err.message : String(err)] };
