@@ -4,6 +4,7 @@ import {
 	derivePaperDirectoryEntries,
 	filterPaperDirectoryEntries,
 	filterPaperOutlineSections,
+	resolvePaperSessionMessages,
 } from "../src/core/paper-outline.ts";
 import { searchPaperSectionThreads } from "../src/core/session-find.ts";
 import type { PaperOutline, PaperSessionState } from "../src/core/contracts/chat.ts";
@@ -42,6 +43,21 @@ function makePaperState(): PaperSessionState {
 		},
 	};
 }
+
+it("reopens the active paper thread while preserving empty, archived and legacy histories", () => {
+	const paper = makePaperState();
+	const saved: LhMessage[] = [{ id: "saved-intro", role: "user", content: "Earlier introduction question", timestamp: 1 }];
+	paper.activeSectionId = "abstract";
+	paper.sections!.abstract!.messages = saved;
+	assert.equal(resolvePaperSessionMessages(paper, []), saved);
+	paper.activeSectionId = "method-encoder";
+	assert.deepEqual(resolvePaperSessionMessages(paper, saved), [], "an empty section must not borrow another section's messages");
+	paper.sections!["old-intro"] = { sectionId: "old-intro", archived: true, messages: saved, updatedAt: "2026-12-04" };
+	paper.activeSectionId = "old-intro";
+	assert.equal(resolvePaperSessionMessages(paper, []), saved);
+	assert.equal(resolvePaperSessionMessages({ ...paper, sectionMode: undefined }, saved), saved);
+	assert.equal(resolvePaperSessionMessages(undefined, saved), saved);
+});
 
 describe("filterPaperDirectoryEntries & filterPaperOutlineSections", () => {
 	it("returns full list on empty/whitespace query, preserves parent group when child matches, and returns empty on no match", () => {

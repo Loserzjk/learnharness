@@ -1,6 +1,6 @@
 import { notFound } from "next/navigation";
 import { Chat } from "@/components/chat";
-import { slotsConfigured } from "@/src/core";
+import { resolvePaperSessionMessages, slotsConfigured } from "@/src/core";
 import { compactionInFlight, getChat, isTurnRunning, readSettingsRecord, runningSectionId, syncPaperSessionState, turnFailure } from "@/src/server";
 
 export const dynamic = "force-dynamic";
@@ -28,9 +28,9 @@ export default async function ChatPage({
 			kind={chat.kind ?? "teach"}
 			initialPaper={chat.paper}
 			// Wave D: the record IS native agent history — the client view is
-				// derived app-side (core/view.ts projectView; GET serves the same
-				// native messages).
-				initialMessages={chat.messages}
+			// derived app-side (core/view.ts projectView; GET serves the same
+			// native messages).
+			initialMessages={chat.kind === "paper" ? resolvePaperSessionMessages(chat.paper, chat.messages) : chat.messages}
 			initialError={turnFailure(chat.id)}
 			initialConfigured={slotsConfigured(record?.models)}
 			initialPrompt={prompt}

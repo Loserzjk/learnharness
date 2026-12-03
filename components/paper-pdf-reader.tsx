@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties } from "re
 import {
 	ChevronLeftIcon,
 	ChevronRightIcon,
+	HandIcon,
 	LocateFixedIcon,
 	MaximizeIcon,
 	ZoomInIcon,
@@ -476,6 +477,9 @@ export function PaperPdfReader({
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
 	const [reloadNonce, setReloadNonce] = useState(0);
+	const [panMode, setPanMode] = useState(false);
+	const [panning, setPanning] = useState(false);
+	const panRef = useRef<{ pointerId: number; x: number; y: number; left: number; top: number } | null>(null);
 
 	const [scale, setScale] = useState(1);
 	const [autoZoom, setAutoZoom] = useState(() => {
@@ -502,18 +506,45 @@ export function PaperPdfReader({
 	const lastPulsedNonceRef = useRef<number | null>(null);
 	const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const fitWidthRevisionRef = useRef(0);
+	const navigationRevisionRef = useRef(0);
+	const paragraphNavigationRevisionRef = useRef(0);
 
 	const cancelRegionScroll = useCallback(() => {
 		regionJumpRevisionRef.current++;
 		setRegionScrollTarget(null);
 	}, []);
+	const cancelAutomaticLocate = useCallback(() => {
+		navigationRevisionRef.current++;
+		cancelRegionScroll();
+	}, [cancelRegionScroll]);
+	useEffect(() => {
+		const container = scrollerRef.current;
+		if (!container) return;
+		const interrupt = (event: Event) => {
+			if (event.type === "keydown") {
+				if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "PageUp", "PageDown", "Home", "End", " "].includes((event as KeyboardEvent).key)) return;
+				if (event.target instanceof Element && event.target.closest("input, textarea, [contenteditable=true]")) return;
+			}
+			cancelAutomaticLocate();
+		};
+		const events = ["wheel", "touchmove", "pointerdown", "keydown"];
+		for (const event of events) container.addEventListener(event, interrupt, { passive: true });
+		return () => { for (const event of events) container.removeEventListener(event, interrupt); };
+	}, [cancelAutomaticLocate]);
+	const stopPan = useCallback(() => {
+		const pointerId = panRef.current?.pointerId;
+		panRef.current = null;
+		setPanning(false);
+		const container = scrollerRef.current;
+		if (pointerId !== undefined && container?.hasPointerCapture?.(pointerId)) container.releasePointerCapture(pointerId);
+	}, []);
 
 	const applyManualZoom = useCallback((delta: number) => {
-		cancelRegionScroll();
+		cancelAutomaticLocate();
 		fitWidthRevisionRef.current++;
 		setFitWidthMode(false);
 		setScale((value) => clampScale(value + delta));
-	}, [cancelRegionScroll]);
+	}, [cancelAutomaticLocate]);
 
 	const clearParagraphHighlights = useCallback(() => {
 		const container = scrollerRef.current;
@@ -672,7 +703,9 @@ export function PaperPdfReader({
 				setLocatedPage(clamped);
 			}
 
+			const revision = navigationRevisionRef.current;
 			return scheduleScroll(() => {
+				if (revision !== navigationRevisionRef.current) return;
 				const container = scrollerRef.current;
 				if (!container) return;
 				const el = container.querySelector(
@@ -729,6 +762,7 @@ export function PaperPdfReader({
 		}
 		setRegionScrollTarget(null);
 		if (jumpRequest.paragraphText) {
+			paragraphNavigationRevisionRef.current = navigationRevisionRef.current;
 			setActiveParagraphTarget(jumpRequest);
 			setFallbackNotice(null);
 			return scrollToPage(jumpRequest.page, true);
@@ -812,6 +846,7 @@ export function PaperPdfReader({
 			applySpanHighlightRange(spans, hit.startSpanIndex, hit.endSpanIndex, false);
 			const stableNonce = lastPulsedNonceRef.current ?? 0;
 			lastPulsedNonceRef.current = stableNonce;
+			paragraphNavigationRevisionRef.current = navigationRevisionRef.current;
 			setActiveParagraphTarget({
 				page: pageNumber,
 				nonce: stableNonce,
@@ -883,7 +918,9 @@ export function PaperPdfReader({
 			lastPulsedNonceRef.current = activeParagraphTarget.nonce;
 
 			const firstSpan = found.spans[found.match.startSpanIndex];
+			const revision = paragraphNavigationRevisionRef.current;
 			return scheduleScroll(() => {
+				if (revision !== navigationRevisionRef.current) return;
 				if (firstSpan && typeof firstSpan.scrollIntoView === "function") {
 					firstSpan.scrollIntoView({ behavior: "smooth", block: "center" });
 				} else {
@@ -904,6 +941,7 @@ export function PaperPdfReader({
 			setPageInput(String(currentPage));
 			return;
 		}
+		cancelAutomaticLocate();
 		scrollToPage(parsed, true);
 	};
 
@@ -914,6 +952,7 @@ export function PaperPdfReader({
 		<div className="relative flex min-h-0 flex-1 flex-col bg-muted/15">
 			<div
 				data-testid="paper-pdf-controls"
+				onPointerDown={cancelAutomaticLocate}
 				className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/50 bg-background/90 px-4 py-1.5 text-xs"
 			>
 				<div className="flex items-center gap-1.5">
@@ -921,7 +960,7 @@ export function PaperPdfReader({
 						type="button"
 						data-testid="paper-pdf-prev-page"
 						disabled={!handle || currentPage <= 1}
-						onClick={() => scrollToPage(currentPage - 1, true)}
+						onClick={() => { cancelAutomaticLocate(); scrollToPage(currentPage - 1, true); }}
 						title="上一页"
 						aria-label="上一页"
 						className="inline-flex size-6 items-center justify-center rounded border border-border/60 bg-background text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
@@ -962,7 +1001,7 @@ export function PaperPdfReader({
 						type="button"
 						data-testid="paper-pdf-next-page"
 						disabled={!handle || currentPage >= totalPages}
-						onClick={() => scrollToPage(currentPage + 1, true)}
+						onClick={() => { cancelAutomaticLocate(); scrollToPage(currentPage + 1, true); }}
 						title="下一页"
 						aria-label="下一页"
 						className="inline-flex size-6 items-center justify-center rounded border border-border/60 bg-background text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
@@ -972,6 +1011,17 @@ export function PaperPdfReader({
 				</div>
 
 				<div className="flex items-center gap-1">
+					<button
+						type="button"
+						data-testid="paper-pdf-pan"
+						aria-pressed={panMode}
+						aria-label="拖动 PDF"
+						title="切换拖动模式"
+						onClick={() => { stopPan(); setPanMode(value => !value); }}
+						className={cn("inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium", panMode ? "bg-primary/10 text-primary" : "text-muted-foreground hover:bg-muted")}
+					>
+						<HandIcon className="size-3" />拖动
+					</button>
 					<button
 						type="button"
 						data-testid="paper-pdf-auto-zoom"
@@ -1067,7 +1117,31 @@ export function PaperPdfReader({
 			<div
 				ref={scrollerRef}
 				data-testid="paper-pdf-reader"
-				className="min-h-0 flex-1 space-y-4 overflow-auto px-4 py-4"
+				tabIndex={0}
+				className={cn("min-h-0 flex-1 space-y-4 overflow-auto px-4 py-4", panMode && "select-none", panMode && (panning ? "cursor-grabbing" : "cursor-grab"))}
+				style={panMode ? { touchAction: "none" } : undefined}
+				onPointerDown={event => {
+					if (!panMode || event.button !== 0) return;
+					event.preventDefault();
+					cancelRegionScroll();
+					setActiveParagraphTarget(null);
+					const container = event.currentTarget;
+					panRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, left: container.scrollLeft, top: container.scrollTop };
+					container.setPointerCapture(event.pointerId);
+					setPanning(true);
+				}}
+				onPointerMove={event => {
+					const pan = panRef.current;
+					if (!pan || pan.pointerId !== event.pointerId) return;
+					event.preventDefault();
+					event.currentTarget.scrollLeft = pan.left + pan.x - event.clientX;
+					event.currentTarget.scrollTop = pan.top + pan.y - event.clientY;
+				}}
+				onPointerUp={stopPan}
+				onPointerCancel={stopPan}
+				onLostPointerCapture={stopPan}
+				onClickCapture={event => { if (panMode) { event.preventDefault(); event.stopPropagation(); } }}
+				onDoubleClickCapture={event => { if (panMode) { event.preventDefault(); event.stopPropagation(); } }}
 			>
 				{loading && (
 					<div className="py-12 text-center text-sm text-muted-foreground">正在加载原版 PDF…</div>
@@ -1101,10 +1175,10 @@ export function PaperPdfReader({
 							regions={activeRegions.filter((region) => region.page === pageNumber)}
 							regionPulse={regionPulse}
 							onTextLayerRendered={handleTextLayerRendered}
-							onPageBlankClick={handlePageBlankClick}
-							onCoordinateLocate={handleCoordinateLocate}
-							onTextLayerClick={handleTextLayerClick}
-							onTextLayerDoubleClick={handleTextLayerDoubleClick}
+							onPageBlankClick={panMode ? undefined : handlePageBlankClick}
+							onCoordinateLocate={panMode ? undefined : handleCoordinateLocate}
+							onTextLayerClick={panMode ? undefined : handleTextLayerClick}
+							onTextLayerDoubleClick={panMode ? undefined : handleTextLayerDoubleClick}
 						/>
 					))}
 			</div>

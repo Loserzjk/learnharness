@@ -43,3 +43,20 @@ test("a stats-only read preserves the missing-session contract", async () => {
 	assert.equal(response.status, 404);
 	assert.deepEqual(await response.json(), { error: "Not found" });
 });
+
+test("settings and coverage reads do not transfer the transcript or paper threads", async () => {
+	const record = chatStore.createChat("large history fixture");
+	chatStore.saveMessages(record.id, [{ id: "large", role: "user", content: "x".repeat(256_000), timestamp: 1 }]);
+	for (const view of ["settings", "coverage"]) {
+		const response = await GET(new Request(`http://localhost/api/chats/${record.id}?view=${view}`), { params: Promise.resolve({ id: record.id }) });
+		assert.equal(response.status, 200);
+		const text = await response.text();
+		const body = JSON.parse(text);
+		assert.ok(text.length < 2048, `${view} must not download full history`);
+		assert.equal(body.messages, undefined);
+		assert.equal(body.paper, undefined);
+		assert.deepEqual(Object.keys(body).filter(key => key !== view), []);
+		const missing = await GET(new Request(`http://localhost/api/chats/missing?view=${view}`), { params: Promise.resolve({ id: "missing" }) });
+		assert.equal(missing.status, 404);
+	}
+});

@@ -511,6 +511,13 @@ export function resolveActivePaperSectionId(paper?: PaperSessionState | null): s
 	return PAPER_OVERVIEW_SECTION_ID;
 }
 
+/** Shared by the initial page and subsequent record reads. */
+export function resolvePaperSessionMessages(paper: PaperSessionState | undefined, legacyMessages: LhMessage[]): LhMessage[] {
+	return isPaperSectionThreadsEnabled(paper)
+		? (paper?.sections?.[resolveActivePaperSectionId(paper)]?.messages ?? [])
+		: legacyMessages;
+}
+
 export interface PaperDirectoryEntry {
 	id: string;
 	title: string;

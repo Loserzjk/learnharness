@@ -283,9 +283,9 @@ function ParagraphBlock({
 			data-paper-active={isActive ? "true" : undefined}
 			data-paper-pulse={isPulsing ? "true" : undefined}
 			className={cn(
-				"group relative rounded-md px-3 py-1.5 transition-colors duration-300",
+				"group relative rounded-md border-l-2 border-transparent px-3 py-1.5 transition-colors duration-300",
 				isHeading ? "pt-5 pb-1" : "my-1",
-				isActive && "border-l-2 border-primary/55 bg-primary/[0.04]",
+				isActive && "border-primary/55 bg-primary/[0.04]",
 				isPulsing && "bg-primary/10 ring-1 ring-primary/35",
 			)}
 		>

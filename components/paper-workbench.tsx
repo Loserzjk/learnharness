@@ -48,6 +48,25 @@ const MIN_DUAL_SPLIT_PERCENT = 25;
 const MAX_DUAL_SPLIT_PERCENT = 75;
 const NARROW_BREAKPOINT = 960;
 
+// Share only pending reads: StrictMode replays effects, but a later visit must
+// still see fresh translations, layout upgrades and calibration results.
+const pendingDocumentReads = new Map<string, Promise<PaperDocumentPayload>>();
+function readPaperDocument(chatId: string, key: string): Promise<PaperDocumentPayload> {
+	const pending = pendingDocumentReads.get(key);
+	if (pending) return pending;
+	const request = fetch(`/api/chats/${encodeURIComponent(chatId)}/paper/document`)
+		.then(async res => {
+			if (!res.ok) {
+				const data = await res.json().catch(() => null) as { error?: string } | null;
+				throw new Error(data?.error || `加载论文失败 (${res.status})`);
+			}
+			return await res.json() as PaperDocumentPayload;
+		})
+		.finally(() => { if (pendingDocumentReads.get(key) === request) pendingDocumentReads.delete(key); });
+	pendingDocumentReads.set(key, request);
+	return request;
+}
+
 function readStoredClampedNumber(key: string, fallback: number, min: number, max: number): number {
 	try {
 		const raw = window.localStorage.getItem(key);
@@ -260,14 +279,7 @@ export function PaperWorkbench({
 		let cancelled = false;
 		setLoading(true);
 		setError(null);
-		fetch(`/api/chats/${encodeURIComponent(chatId)}/paper/document`)
-			.then(async (res) => {
-				if (!res.ok) {
-					const data = (await res.json().catch(() => null)) as { error?: string } | null;
-					throw new Error(data?.error || `加载论文失败 (${res.status})`);
-				}
-				return (await res.json()) as PaperDocumentPayload;
-			})
+		readPaperDocument(chatId, JSON.stringify([chatId, artifactKey, fetchNonce]))
 			.then((payload) => {
 				if (cancelled) return;
 				setDoc(payload);
@@ -1000,13 +1012,12 @@ export function PaperWorkbench({
 					setLastSingleViewMode("pdf");
 				} else {
 					setReaderViewMode("dual");
-					scrollLeftToParagraph(paragraph.index);
 				}
 			}
 
 			triggerPdfParagraphJump(paragraph);
 		},
-		[doc?.hasPdf, effectiveViewMode, isNarrow, pulseParagraph, scrollLeftToParagraph, triggerPdfParagraphJump],
+		[doc?.hasPdf, effectiveViewMode, isNarrow, pulseParagraph, triggerPdfParagraphJump],
 	);
 
 	const handleReverseLocateFromPdf = useCallback(

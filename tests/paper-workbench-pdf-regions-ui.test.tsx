@@ -37,6 +37,27 @@ async function mountWorkbench(env: ReturnType<typeof installDom>, loader: PdfDoc
         await act(async () => { (element.querySelector('[data-testid="paper-view-dual"]') as HTMLElement).click(); });
     return { root, element };
 }
+
+it("shares an in-flight document read across StrictMode remounts", async () => {
+    const env = installDom();
+    const { createRoot } = await import("react-dom/client");
+    const { PaperWorkbench } = await import("../components/paper-workbench.tsx");
+    const root = createRoot(env.dom.document.getElementById("root")!);
+    const fetch = globalThis.fetch;
+    let reads = 0;
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    globalThis.fetch = async (input, init) => { reads++; await pending; return fetch(input, init); };
+    try {
+        await act(async () => root.render(<React.StrictMode><PaperWorkbench chatId="strict-paper" paperState={{
+            source: { kind: "pdf", sourcePath: "/test/paper.pdf" }, status: "ready",
+            artifacts: { markdownPath: "/test/strict.md" },
+        }} messages={[]}><div>Discussion</div></PaperWorkbench></React.StrictMode>));
+        assert.equal(reads, 1, "the second mount must reuse the pending request");
+        await act(async () => { finish(); await pending; });
+        assert.ok(env.dom.document.querySelector('[data-paper-paragraph-id="p1"]'));
+    } finally { finish(); await act(async () => root.unmount()); env.restore(); }
+});
 it("highlights every region across pages, pulses once, and clears on blank click", async () => {
     const env = installDom();
     let root: Awaited<ReturnType<typeof mountWorkbench>>["root"] | undefined;
@@ -270,6 +291,23 @@ it("keeps a newer manual zoom when an older region measurement finishes late", a
         await act(async () => root?.unmount());
         env.restore();
     }
+});
+it("lets manual PDF scrolling cancel a pending automatic region jump", async () => {
+    const env = installDom();
+    let root: Awaited<ReturnType<typeof mountWorkbench>>["root"] | undefined;
+    try {
+        let block = false;
+        let finish!: (size: { width: number; height: number }) => void;
+        const mounted = await mountWorkbench(env, () => ({ pageCount: 2, getPageSize: () => block ? new Promise(resolve => { finish = resolve; }) : { width: 600, height: 800 }, renderPage: () => {} }));
+        root = mounted.root;
+        block = true;
+        await act(async () => (mounted.element.querySelector('[data-testid="paper-paragraph-pdf-jump-p1"]') as HTMLElement).click());
+        await act(async () => (mounted.element.querySelector('[data-testid="paper-pdf-reader"]') as HTMLElement).dispatchEvent(new env.dom.window.Event("wheel", { bubbles: true })));
+        env.scrolls.length = 0;
+        await act(async () => { finish({ width: 600, height: 800 }); await new Promise(resolve => setTimeout(resolve, 20)); });
+        assert.equal(mounted.element.querySelector('[data-testid="paper-pdf-zoom-label"]')?.textContent, "100%");
+        assert.equal(env.scrolls.length, 0, "the late jump must not take the PDF away from the user");
+    } finally { await act(async () => root?.unmount()); env.restore(); }
 });
 it("locates headings, equations, tables, image captions and image-only blocks using their supplied regions", async () => {
     const blocks = [

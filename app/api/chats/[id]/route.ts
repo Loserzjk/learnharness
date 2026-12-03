@@ -4,11 +4,18 @@ import {
 	activeProblemOf,
 	isPaperSectionThreadsEnabled,
 	resolveActivePaperSectionId,
+	resolvePaperSessionMessages,
 } from "@/src/core";
 
 export async function GET(req: Request, { params }: { params: Promise<{ id: string }> }) {
 	const { id } = await params;
-	if (new URL(req.url).searchParams.get("view") === "stats") {
+	const view = new URL(req.url).searchParams.get("view");
+	if (view === "settings" || view === "coverage") {
+		const chat = getChat(id);
+		if (!chat) return Response.json({ error: "Not found" }, { status: 404 });
+		return Response.json(view === "settings" ? { settings: chat.settings } : { coverage: sessionCoverage(id) });
+	}
+	if (view === "stats") {
 		// Stats refreshes don't adopt history or need plugin availability.
 		const chat = getChat(id);
 		return chat ? Response.json({ turns: chat.turns, pricing: sessionCost(chat) })
@@ -49,10 +56,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
 		isSectionedPaper && chat.paper
 			? { ...chat.paper, activeSectionId: resolvedActiveSectionId }
 			: chat.paper;
-	const effectiveMessages =
-		isSectionedPaper && resolvedActiveSectionId
-			? (chat.paper?.sections?.[resolvedActiveSectionId]?.messages ?? [])
-			: chat.messages;
+	const effectiveMessages = chat.kind === "paper" ? resolvePaperSessionMessages(chat.paper, chat.messages) : chat.messages;
 	const paperJob =
 		chat.kind === "paper" && chat.paper?.status === "parsing" && chat.paper.jobId
 			? getMineruPreparseManager().listJobs().find((j) => j.id === chat.paper!.jobId)

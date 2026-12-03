@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import * as echarts from "echarts";
+import type { ECharts } from "echarts";
 import { SvgImage } from "@/components/artifacts/svg-image";
 import { buildEChartsOption, type EChartsVisualSpec, type RenderedMode, type ThemeColors } from "@/src/core";
 
@@ -36,23 +36,31 @@ export function EChartsFigure({
 			onSvgGetterReady?.(null);
 			return;
 		}
-		const chart = echarts.init(el, undefined, { renderer: "svg" });
-		chart.setOption(buildEChartsOption(spec, mode, colors));
-		setMounted(true);
-		onSvgGetterReady?.(() => chart.renderToSVGString());
-
-		const ro =
-			typeof ResizeObserver !== "undefined"
-				? new ResizeObserver(() => {
-						chart.resize();
-					})
-				: null;
-		ro?.observe(el);
+		let cancelled = false;
+		let chart: ECharts | undefined;
+		let ro: ResizeObserver | undefined;
+		setMounted(false);
+		void import("echarts").then(echarts => {
+			if (cancelled) return;
+			const instance = echarts.init(el, undefined, { renderer: "svg" });
+			chart = instance;
+			instance.setOption(buildEChartsOption(spec, mode, colors));
+			setMounted(true);
+			onSvgGetterReady?.(() => instance.renderToSVGString());
+			if (typeof ResizeObserver !== "undefined") {
+				ro = new ResizeObserver(() => instance.resize());
+				ro.observe(el);
+			}
+		}).catch(() => {
+			// The persisted SVG remains readable if the interactive engine fails.
+			if (!cancelled) { setMounted(false); onSvgGetterReady?.(null); }
+		});
 
 		return () => {
+			cancelled = true;
 			onSvgGetterReady?.(null);
 			ro?.disconnect();
-			chart.dispose();
+			chart?.dispose();
 		};
 	}, [spec, mode, colors, onSvgGetterReady]);
 
