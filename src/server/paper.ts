@@ -10,14 +10,14 @@ import {
 	isValidMineruCacheKey,
 	isValidPaperSectionId,
 	type ChatRecord,
+	type PaperArtifacts,
 	type PaperSessionState,
 	type PaperSourceSpec,
 } from "../core/index.ts";
 import { inspectMineruPathCache, resolveMineruArchiveArtifacts } from "../agent/subagents/mineru.ts";
 import { abortPreparseJob, getMineruPreparseManager } from "../agent/subagents/mineru-preparse.ts";
 import { resolveSourcePath } from "../agent/tools/fs-shared.ts";
-import { relocatePaperArtifactsIfStale, resolveMarkdownImageCandidates } from "../agent/tools/paper-document.ts";
-import { readPaperLayoutIndex } from "../agent/tools/paper-layout.ts";
+import { loadPaperDocument, relocatePaperArtifactsIfStale, resolveMarkdownImageCandidates } from "../agent/tools/paper-document.ts";
 import { effectiveSettings, stores } from "./stores.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
 import { runningSectionId } from "./turn-runs.ts";
@@ -32,6 +32,17 @@ function detectTitleFromMarkdown(markdown: string): string | undefined {
 		if (m?.[1]) return m[1].trim();
 	}
 	return undefined;
+}
+
+async function initialPaperArtifacts(artifacts: PaperArtifacts): Promise<PaperArtifacts> {
+	// Freeze the same document that determines the initial paragraph source. A
+	// resolved selection can be bound after a concurrent archive replacement.
+	const document = await loadPaperDocument({ ...artifacts, paragraphSource: "layout" });
+	return {
+		...artifacts,
+		paragraphSource: document.hasLayoutIndex ? "layout" : "pages",
+		paragraphSnapshot: document.paragraphs.map(p => ({ page: p.page, markdown: p.text })),
+	};
 }
 
 async function resolveCacheKeyCreation(
@@ -81,9 +92,8 @@ async function resolveCacheKeyCreation(
 				label: firstSource ? path.basename(firstSource) : defaultTitle,
 			},
 			status: "ready",
-			artifacts: {
+			artifacts: await initialPaperArtifacts({
 				markdownPath,
-				paragraphSource: await readPaperLayoutIndex(path.dirname(markdownPath)) ? "layout" : "pages",
 				pagesJsonPath,
 				...(imagesDir ? { imagesDir } : {}),
 				...(preferredPdfPath ? { pdfPath: preferredPdfPath } : {}),
@@ -91,7 +101,7 @@ async function resolveCacheKeyCreation(
 				...(title ? { title } : {}),
 				tier: meta.tier,
 				cacheKey,
-			},
+			}),
 		},
 	};
 }
@@ -178,14 +188,13 @@ async function resolveExternalMarkdownCreation(
 				label,
 			},
 			status: "ready",
-			artifacts: {
+			artifacts: await initialPaperArtifacts({
 				markdownPath: resolvedMdPath,
-				paragraphSource: await readPaperLayoutIndex(mdDir) ? "layout" : "pages",
 				...(pagesJsonPath ? { pagesJsonPath } : {}),
 				...(imagesDir ? { imagesDir } : {}),
 				...(pdfPath ? { pdfPath } : {}),
 				...(detectedTitle ? { title: detectedTitle } : {}),
-			},
+			}),
 		},
 	};
 }

@@ -6,7 +6,7 @@ import { normalizeFigureRelativePath, stableFigureId } from "../../core/paper-fi
 import { resolveMineruArchiveArtifacts, type MineruPageEntry } from "../subagents/mineru.ts";
 import { resolveSourcePath } from "./fs-shared.ts";
 import { readPaperLayoutIndex } from "./paper-layout.ts";
-import { regionsForLayoutBlock, type PaperLayoutIndex, type PaperLayoutPage, type PaperParagraphSnapshotPage, type PaperRegion } from "../../core/paper-layout.ts";
+import { regionsForLayoutBlock, type PaperLayoutBlock, type PaperLayoutIndex, type PaperLayoutPage, type PaperParagraphSnapshotPage, type PaperRegion } from "../../core/paper-layout.ts";
 
 export interface PaperParagraph {
 	index: number;
@@ -58,7 +58,7 @@ export interface PaperDocumentIndex {
 }
 
 export const MARKDOWN_IMAGE_REF_RE = /!\[([^\]]*)\]\(([^)\s]+)\)|<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi;
-const HEADING_RE = /^(#{1,6})\s+(.+?)\s*$/;
+const HEADING_RE = /^(?:<a\b[^>]*>\s*<\/a>\s*)*(#{1,6})\s+(.+?)\s*$/i;
 const PAGE_COMMENT_RE = /^<!--\s*(?:mineru-)?page\s*:?\s*(\d+)\s*-->$/i;
 const CAPTION_LINE_RE =
 	/^(?:\*{1,2}|_{1,2})?\s*(?:(?:Extended\s+Data|Supplementary)\s+)?(?:Fig(?:ure)?\.?\s*\d+[a-zA-Z]?|Table\s*\d+|图\s*\d+[a-zA-Z]?|表\s*\d+)\b/i;
@@ -341,11 +341,12 @@ function alignmentScore(text: string, target: string): number {
 /** Only attach supported matches; unmatched legacy paragraphs keep honest text-layer fallback. */
 function projectLegacyRegions(paragraphs: PaperParagraph[], layout: PaperLayoutIndex): void {
 	const cursorByPage = new Map<number, number>();
+	const consumedText = new Map<PaperLayoutBlock, number>();
 	for (const paragraph of paragraphs) {
 		const candidates = layout.blocks.filter(b => b.page >= paragraph.page);
 		const target = alignmentText(paragraph.text);
 		const cursor = cursorByPage.get(paragraph.page) ?? 0;
-		let best: { start: number; end: number; score: number } | undefined;
+		let best: { start: number; end: number; score: number; consumed: number } | undefined;
 		for (let start = cursor; start < candidates.length; start++) {
 			if (candidates[start]!.page !== paragraph.page) break;
 			let text = "";
@@ -353,17 +354,29 @@ function projectLegacyRegions(paragraphs: PaperParagraph[], layout: PaperLayoutI
 				const block = candidates[end]!;
 				const previous = candidates[end - 1];
 				if (end > start && block.page !== previous?.page && (!block.continuesPrev || block.blockType !== previous?.blockType)) break;
-				text += alignmentText(block.markdown);
+				text += alignmentText(block.markdown).slice(consumedText.get(block) ?? 0);
 				const imageMatch = end === start && paragraph.images.some(img => (block.images ?? []).some(rel => img.replace(/\\/g, "/").endsWith(`/${rel}`)));
-				const score = imageMatch ? 0.99 : alignmentScore(text, target);
-				if (score >= 0.7 && (!best || score > best.score)) best = { start, end, score };
+				const offset = target ? text.indexOf(target) : -1;
+				const contained = offset >= 0 && target.length >= 12;
+				const score = imageMatch ? 0.99 : text === target ? 1 : contained ? 0.99 : alignmentScore(text, target);
+				if (score >= 0.7 && (!best || score > best.score)) {
+					best = { start, end, score, consumed: contained ? offset + target.length : text.length };
+				}
 				if (text.length > target.length * 2 + 100) break;
 			}
 		}
 		if (best) {
 			paragraph.regions = candidates.slice(best.start, best.end + 1).flatMap(regionsForLayoutBlock);
-			// The same physical block may legitimately contain several legacy Markdown blocks.
-			cursorByPage.set(paragraph.page, best.end);
+			let remaining = best.consumed;
+			for (const block of candidates.slice(best.start, best.end + 1)) {
+				const offset = consumedText.get(block) ?? 0;
+				const consumed = Math.min(remaining, alignmentText(block.markdown).length - offset);
+				consumedText.set(block, offset + consumed);
+				remaining -= consumed;
+			}
+			// Keep only the unconsumed suffix available for another historical subparagraph.
+			const last = candidates[best.end]!;
+			cursorByPage.set(paragraph.page, best.end + (consumedText.get(last) === alignmentText(last.markdown).length ? 1 : 0));
 		}
 	}
 }

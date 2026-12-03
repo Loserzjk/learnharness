@@ -51,6 +51,25 @@ it("historical papers retain every original pN and project precise regions witho
 	assert.equal(before.paragraphs[2]!.regions?.[0]?.blockIndex, 2);
 });
 
+it("recognizes anchored layout headings without splitting their native paragraph or snapshot", async () => {
+	const artifacts = await fixture("anchored-heading");
+	const indexPath = path.join(path.dirname(artifacts.markdownPath), "blocks.json");
+	const layout = JSON.parse(await fs.readFile(indexPath, "utf8"));
+	const heading = '<a id="results"></a>\n## Results';
+	layout.blocks[0].markdown = heading;
+	await fs.writeFile(indexPath, JSON.stringify(layout));
+	const nativeArtifacts = { ...artifacts, paragraphSource: "layout" as const };
+	const native = await loadPaperDocument(nativeArtifacts);
+	assert.deepEqual(native.sections.map(s => [s.title, s.depth, s.paragraphStart, s.paragraphEnd]), [["Results", 2, 1, 2]]);
+	assert.deepEqual(native.paragraphs.map(p => [p.id, p.text, p.sectionTitle]), [
+		["p1", heading, "Results"], ["p2", "A paragraph begins in the next column.", "Results"],
+	]);
+	const paragraphSnapshot = await capturePaperParagraphSnapshot(nativeArtifacts);
+	const frozen = await loadPaperDocument({ ...nativeArtifacts, paragraphSnapshot });
+	assert.deepEqual(frozen.sections, native.sections);
+	assert.deepEqual(frozen.paragraphs.map(p => [p.id, p.text, p.sectionTitle]), native.paragraphs.map(p => [p.id, p.text, p.sectionTitle]));
+});
+
 it("projects high-confidence OCR differences without assigning unmatched historical text", async () => {
 	const artifacts = await fixture("legacy-ocr");
 	const markdown = "The efficiency of the material is significantly improved at room temperature.\n\nThis historical note has no corresponding source region.";
@@ -64,6 +83,40 @@ it("projects high-confidence OCR differences without assigning unmatched histori
 	assert.equal(doc.paragraphs[0]!.regions?.[0]?.blockIndex, 0);
 	assert.equal(doc.paragraphs[1]!.regions, undefined);
 	assert.deepEqual(doc.paragraphs.map(p => p.text), markdown.split("\n\n"));
+});
+
+it("projects repeated historical paragraphs onto successive physical blocks", async () => {
+	const artifacts = await fixture("repeated-paragraphs");
+	const repeated = "This identical paragraph occurs twice in the source.";
+	await fs.writeFile(artifacts.pagesJsonPath, JSON.stringify({ pages: [{ page: 1, markdown: `${repeated}\n\n${repeated}` }] }));
+	await fs.writeFile(path.join(path.dirname(artifacts.markdownPath), "blocks.json"), JSON.stringify({
+		version: 1, pages: [{ page: 1, width: 600, height: 800 }], blocks: [
+			{ page: 1, blockIndex: 0, blockType: "paragraph", bbox: [.1, .1, .4, .2], markdown: repeated },
+			{ page: 1, blockIndex: 1, blockType: "paragraph", bbox: [.1, .3, .4, .4], markdown: repeated },
+		],
+	}));
+	const doc = await loadPaperDocument(artifacts);
+	assert.deepEqual(doc.paragraphs.map(p => [p.id, p.regions?.[0]?.blockIndex, p.regions?.[0]?.bbox]), [
+		["p1", 0, [.1, .1, .4, .2]], ["p2", 1, [.1, .3, .4, .4]],
+	]);
+});
+
+it("shares a physical region across distinct historical subparagraphs before advancing to the next block", async () => {
+	const artifacts = await fixture("shared-physical-block");
+	const first = "The first historical paragraph describes the measurement.";
+	const second = "The second historical paragraph explains its uncertainty.";
+	const third = "The following physical block describes the control.";
+	await fs.writeFile(artifacts.pagesJsonPath, JSON.stringify({ pages: [{ page: 1, markdown: `${first}\n\n${second}\n\n${third}` }] }));
+	await fs.writeFile(path.join(path.dirname(artifacts.markdownPath), "blocks.json"), JSON.stringify({
+		version: 1, pages: [{ page: 1, width: 600, height: 800 }], blocks: [
+			{ page: 1, blockIndex: 0, blockType: "paragraph", bbox: [.1, .1, .4, .3], markdown: `${first} ${second}` },
+			{ page: 1, blockIndex: 1, blockType: "paragraph", bbox: [.1, .4, .4, .5], markdown: third },
+		],
+	}));
+	const doc = await loadPaperDocument(artifacts);
+	assert.deepEqual(doc.paragraphs.map(p => [p.id, p.text, p.regions?.[0]?.blockIndex]), [
+		["p1", first, 0], ["p2", second, 0], ["p3", third, 1],
+	]);
 });
 
 it("snapshots freeze both legacy and layout paragraph boundaries across replacement and repeat capture", async () => {
@@ -119,6 +172,25 @@ it("reads external content-list geometry and associates image/caption regions wi
 	assert.equal(doc.paragraphs.length, 2);
 	assert.deepEqual(doc.figures[0]?.items[0]?.regions?.[0]?.bbox, [0.1, 0.1, 0.5, 0.4]);
 	assert.equal(doc.figures[0]?.items[0]?.caption, "Fig. 1. Sample");
+});
+
+it("retains standard external image, table and code captions, bodies and footnotes in reading order", async () => {
+	const artifacts = await fixture("external-content-fields");
+	const dir = path.dirname(artifacts.markdownPath);
+	await fs.unlink(path.join(dir, "blocks.json"));
+	await fs.writeFile(path.join(dir, "paper_content_list.json"), JSON.stringify([
+		{ type: "image", img_path: "images/fig.png", image_caption: ["Fig. 1. First caption", "Second caption"], image_footnote: ["Image footnote"], bbox: [.1, .1, .5, .3], page_idx: 0, page_size: [600, 800] },
+		{ type: "table", table_body: "<table><tr><td>42</td></tr></table>", table_caption: ["Table 1. Caption"], table_footnote: ["Table footnote"], bbox: [.1, .4, .5, .6], page_idx: 0, page_size: [600, 800] },
+		{ type: "code", code_body: "print(42)", code_caption: ["Example 1"], code_footnote: ["Code footnote"], bbox: [.1, .7, .5, .8], page_idx: 0, page_size: [600, 800] },
+	]));
+	const before = await fs.readdir(dir);
+	const doc = await loadPaperDocument({ ...artifacts, paragraphSource: "layout" });
+	assert.deepEqual(doc.paragraphs.map(p => [p.text, p.regions?.[0]?.blockType]), [
+		["![](images/fig.png)\n\nFig. 1. First caption\n\nSecond caption\n\nImage footnote", "image"],
+		["Table 1. Caption\n\n<table><tr><td>42</td></tr></table>\n\nTable footnote", "table"],
+		["Example 1\n\n```\nprint(42)\n```\n\nCode footnote", "code"],
+	]);
+	assert.deepEqual(await fs.readdir(dir), before);
 });
 
 it("preserves heading and list semantics in external layout JSON", async () => {

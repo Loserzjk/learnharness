@@ -79,6 +79,8 @@ module("pypdfium2", PdfiumError=type("PdfiumError", (Exception,), {}), raw=Obj(F
 request = json.load(sys.stdin)
 sys.stdin = io.StringIO(json.dumps(request))
 source = Path(request["sourcePath"])
+if source.name == "multi-image.pdf":
+    pages[0].blocks.insert(7, block("image", 7, "![Second](images/second.png)", [0.1, 0.82, 0.45, 0.92]))
 sha = hashlib.sha256(source.read_bytes()).hexdigest()
 db_path = source.parent / "cache.db"
 with sqlite3.connect(db_path) as db:

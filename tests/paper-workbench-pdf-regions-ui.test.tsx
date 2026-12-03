@@ -1,11 +1,9 @@
 import React, { act } from "react";
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { parseHTML } from "linkedom";
+import { installPaperWorkbenchDom } from "./helpers/paper-workbench-dom.ts";
 import { PaperInlineAnchorChip } from "../components/paper-inline-anchor-chip.tsx";
 import type { PdfDocumentLoader } from "../components/paper-pdf-reader.tsx";
-(globalThis as Record<string, unknown>).React = React;
-(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 function installDom(options: {
     bbox?: number[];
     extraParagraphs?: unknown[];
@@ -15,83 +13,14 @@ function installDom(options: {
     figures?: unknown[];
     canUpgrade?: boolean;
 } = {}) {
-    const dom = parseHTML('<!doctype html><html><body><div id="root"></div></body></html>');
-    const keys = ["window", "document", "Node", "Element", "HTMLElement", "HTMLInputElement", "localStorage", "location", "ResizeObserver", "IntersectionObserver", "fetch", "getComputedStyle"];
-    const globals = globalThis as Record<string, unknown>;
-    const previous = new Map(keys.map((key) => [key, globals[key]]));
-    const storage = new Map<string, string>();
-    const intersections: FakeIntersectionObserver[] = [];
-    const resizes: FakeResizeObserver[] = [];
-    let width = 648;
-    class FakeIntersectionObserver {
-        targets = new Set<Element>();
-        constructor(public callback: IntersectionObserverCallback, public options: IntersectionObserverInit) { intersections.push(this); }
-        observe(target: Element) { this.targets.add(target); }
-        unobserve(target: Element) { this.targets.delete(target); }
-        disconnect() { this.targets.clear(); }
-        show(pages: number[]) {
-            this.callback([...this.targets].map((target) => ({
-                target, isIntersecting: pages.includes(Number(target.getAttribute("data-page-number"))),
-            })) as IntersectionObserverEntry[], this as unknown as IntersectionObserver);
-        }
-    }
-    class FakeResizeObserver {
-        targets = new Set<Element>();
-        constructor(public callback: ResizeObserverCallback) { resizes.push(this); }
-        observe(target: Element) { this.targets.add(target); }
-        unobserve(target: Element) { this.targets.delete(target); }
-        disconnect() { this.targets.clear(); }
-    }
-    Object.defineProperty(dom.HTMLElement.prototype, "clientWidth", { configurable: true, get() { return this.getAttribute("data-testid") === "paper-pdf-reader" ? width : (options.innerWidth ?? 1280); } });
-    Object.defineProperty(dom.HTMLElement.prototype, "clientHeight", { configurable: true, get() { return 800; } });
-    const scrolls: ScrollToOptions[] = [];
-    Object.assign(dom.HTMLElement.prototype, {
-        scrollLeft: 0,
-        scrollTop: 0,
-        scrollTo: (value: ScrollToOptions) => scrolls.push(value),
-        getBoundingClientRect() {
-            const surface = this as unknown as HTMLElement;
-            const isSurface = surface.getAttribute("data-testid") === "paper-pdf-surface";
-            return {
-                left: isSurface ? 24 : 0,
-                top: isSurface ? 50 : 0,
-                width: isSurface ? Number.parseFloat(surface.style.width) : width,
-                height: isSurface ? Number.parseFloat(surface.style.height) : 800,
-                bottom: 800,
-                right: width,
-            };
-        },
-        getAnimations: () => [],
-        scrollIntoView: () => {},
-        oninput: null,
-    });
-    Object.assign(dom.window, { innerWidth: options.innerWidth ?? 1280, oninput: null, getSelection: () => null });
-    Object.assign(globals, {
-        window: dom.window, document: dom.document, Node: dom.Node, Element: dom.Element,
-        HTMLElement: dom.HTMLElement, HTMLInputElement: dom.window.HTMLInputElement,
-        localStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) },
-        location: { hash: "", pathname: "/c/test", search: "" },
-        IntersectionObserver: FakeIntersectionObserver, ResizeObserver: FakeResizeObserver,
-        getComputedStyle: () => ({ userSelect: "text" }),
-        fetch: async () => new Response(JSON.stringify({
+    return installPaperWorkbenchDom({
+        innerWidth: options.innerWidth, outerWidth: options.innerWidth ?? 1280, surfaceGeometry: true,
+        document: () => ({
             title: "Layout paper", hasLayoutIndex: options.regions !== false, canUpgradeLayoutIndex: options.canUpgrade ?? false, pageCount: 2, hasPdf: options.hasPdf ?? true, bilingual: false, figures: options.figures ?? [], translations: {},
             sections: [{ id: "s1", title: "Introduction", depth: 1, pageStart: 1, pageEnd: 2, paragraphStart: 1, paragraphEnd: 1, images: [] }],
             paragraphs: [{ id: "p1", index: 1, page: 1, text: "Exact region passage", regions: options.regions === false ? undefined : [{ page: 1, bbox: options.bbox ?? [0.1, 0.2, 0.5, 0.3], blockType: "paragraph", blockIndex: 1 }, { page: 2, bbox: [0.55, 0.1, 0.95, 0.2], blockType: "paragraph", blockIndex: 2 }], sectionId: "s1", sectionTitle: "Introduction", images: [] }, ...(options.extraParagraphs ?? [])],
-        }), { headers: { "Content-Type": "application/json" } }),
+        }),
     });
-    return {
-        dom, intersections, resizes, scrolls, storage,
-        resize(nextWidth: number) {
-            width = nextWidth;
-            for (const observer of [...resizes]) {
-                if (!observer.targets.size)
-                    continue;
-                observer.callback([...observer.targets].map((target) => ({ target, contentRect: { width: target.getAttribute("data-testid") === "paper-pdf-reader" ? width : (options.innerWidth ?? 1280), height: 800 } })) as ResizeObserverEntry[], observer as unknown as ResizeObserver);
-            }
-        },
-        restore() { for (const [key, value] of previous)
-            globals[key] = value; },
-    };
 }
 async function mountWorkbench(env: ReturnType<typeof installDom>, loader: PdfDocumentLoader, dual = true) {
     const { createRoot } = await import("react-dom/client");

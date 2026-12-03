@@ -99,6 +99,84 @@ it("cache misses reparse the archived original after snapshotting every shared s
     assert.equal(prepared.cacheKey, chatStore.getChat(chat.id)!.paper!.artifacts!.cacheKey);
 });
 
+it("preserves paragraphs for sessions created or bound during reparse and resolutions bound after publication", async () => {
+    const { chat, prepared } = await fixture("late-bindings");
+    const { replacePaperSource, retryPaperPreparse, syncPaperSessionState } = await import("../src/server/paper.ts");
+    const { settingsStore } = await import("../src/store/settings.ts");
+    settingsStore.writeSettings({ version: 1, agent: { mineru: { enabled: true } } });
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const parsing = new Promise<void>(resolve => { entered = resolve; });
+    mineruRunnerOverride.current = async request => {
+        if (request.mode) return { ok: true, tier: request.tier, backend: "doclib", pageCount: 1, imageFiles: [], layoutAvailable: false };
+        entered();
+        await gate;
+        await fs.mkdir(request.stagingDir, { recursive: true });
+        const combined = "First paragraph. Second paragraph.";
+        await fs.writeFile(path.join(request.stagingDir, "markdown.md"), combined);
+        await fs.writeFile(path.join(request.stagingDir, "pages.json"), JSON.stringify({ pages: [{ page: 1, markdown: combined, images: [] }] }));
+        await fs.writeFile(path.join(request.stagingDir, "blocks.json"), JSON.stringify({ ...layout, blocks: [{ ...layout.blocks[0], markdown: combined }] }));
+        return { ok: true, tier: request.tier, backend: "local", pageCount: 1, imageFiles: [] };
+    };
+    let status = await (await upgradePaperLayoutResponse(chat.id)).json();
+    await parsing;
+    const ids: string[] = [];
+    try {
+        const lateResolution = await resolvePaperCreation({ cacheKey: prepared.cacheKey });
+        assert.ok(lateResolution.ok);
+        const late = chatStore.createChat("During parse", "paper", lateResolution.paper);
+        ids.push(late.id);
+        const delayedResolution = await resolvePaperCreation({ cacheKey: prepared.cacheKey });
+        assert.ok(delayedResolution.ok);
+        const rawPdfResolution = await resolvePaperCreation({ sourcePath: path.join(root, "late-bindings.pdf") });
+        assert.ok(rawPdfResolution.ok);
+        const replacement = chatStore.createChat("Rebound", "paper", chat.paper);
+        assert.ok((await replacePaperSource(replacement.id, { cacheKey: prepared.cacheKey })).ok);
+        ids.push(replacement.id);
+        const pending = chatStore.createChat("Retry binding", "paper", {
+            source: { kind: "mineru-cache", cacheKey: prepared.cacheKey }, status: "error",
+        });
+        assert.ok((await retryPaperPreparse(pending.id)).ok);
+        ids.push(pending.id);
+        for (const id of ids) {
+            chatStore.mergePaperTranslations(id, { p2: "translation saved during reparse" });
+            assert.ok(chatStore.saveSectionMessages);
+            chatStore.saveSectionMessages(id, "overview", []);
+            const before = await (await getPaperDocumentResponse(id)).json();
+            assert.deepEqual(before.paragraphs.map((p: { id: string; text: string }) => [p.id, p.text]), [["p1", "First paragraph."], ["p2", "Second paragraph."]]);
+        }
+        release();
+        for (let n = 0; n < 100 && status.status === "running"; n++) {
+            await new Promise(resolve => setTimeout(resolve, 20));
+            status = await (await getPaperLayoutUpgradeResponse(chat.id)).json();
+        }
+        assert.equal(status.status, "ready", JSON.stringify(status));
+        const parsed = chatStore.createChat("Awaiting parse", "paper", rawPdfResolution.paper);
+        await syncPaperSessionState(parsed.id);
+        const parsedDoc = await (await getPaperDocumentResponse(parsed.id)).json();
+        assert.deepEqual(parsedDoc.paragraphs.map((p: { text: string }) => p.text), ["First paragraph. Second paragraph."]);
+        assert.deepEqual(chatStore.getChat(parsed.id)!.paper!.artifacts!.paragraphSnapshot, [{ page: 1, markdown: "First paragraph. Second paragraph." }]);
+        const delayed = chatStore.createChat("After publication", "paper", delayedResolution.paper);
+        ids.push(delayed.id);
+        for (const id of ids) {
+            const response = await getPaperDocumentResponse(id);
+            const after = await response.json();
+            assert.equal(response.status, 200, JSON.stringify({ chat: chatStore.getChat(id), after }));
+            assert.deepEqual(after.paragraphs.map((p: { id: string; text: string }) => [p.id, p.text]), [["p1", "First paragraph."], ["p2", "Second paragraph."]]);
+            if (id !== delayed.id) {
+                assert.equal(after.translations.p2, "translation saved during reparse");
+                assert.ok(chatStore.getChat(id)!.paper!.sections?.overview);
+            }
+        }
+        const fresh = await resolvePaperCreation({ cacheKey: prepared.cacheKey });
+        assert.ok(fresh.ok);
+        const newest = chatStore.createChat("New layout", "paper", fresh.paper);
+        const document = await (await getPaperDocumentResponse(newest.id)).json();
+        assert.deepEqual(document.paragraphs.map((p: { id: string; text: string }) => [p.id, p.text]), [["p1", "First paragraph. Second paragraph."]]);
+    } finally { release(); }
+});
+
 it("rechecks original integrity after asynchronous cache materialization", async () => {
     const { chat, prepared } = await fixture("integrity-race");
     mineruRunnerOverride.current = async request => {
