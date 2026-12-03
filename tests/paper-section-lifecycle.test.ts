@@ -450,9 +450,11 @@ describe("Paper section-threads lifecycle (Ticket 03)", () => {
 				new Request(`http://localhost/api/chats/${id}`),
 				{ params: Promise.resolve({ id }) },
 			);
-			const afterPayload = (await afterGet.json()) as { turnInFlight: boolean; runningSectionId?: string | null };
+			const afterPayload = (await afterGet.json()) as { turnInFlight: boolean; runningSectionId?: string | null; paper: { activeSectionId: string; sections: Record<string, { messages: unknown[] }> } };
 			assert.equal(afterPayload.turnInFlight, false);
 			assert.equal(afterPayload.runningSectionId, null);
+			assert.equal(afterPayload.paper.activeSectionId, "method-encoder", "settling the background turn must preserve the selected section");
+			assert.ok(afterPayload.paper.sections.abstract.messages.length > 0, "background output remains in its own section");
 		} finally {
 			releaseSlowTurn();
 			await new Promise((r) => setTimeout(r, 30));
