@@ -1,16 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import {
 	ChevronLeftIcon,
 	ChevronRightIcon,
+	LocateFixedIcon,
 	MaximizeIcon,
 	ZoomInIcon,
 	ZoomOutIcon,
 } from "lucide-react";
 import {
 	matchParagraphInTextLayer,
+	reverseMatchParagraphFromTextLayer,
 	type ParagraphOrderInPage,
+	type ReverseParagraphCandidate,
 } from "@/components/paper-pdf-text-matcher";
 import { cn } from "@/lib/utils";
 
@@ -60,6 +63,11 @@ function clampScale(value: number): number {
 function clampPage(page: number, total: number): number {
 	if (total <= 0) return 1;
 	return Math.min(total, Math.max(1, Math.trunc(page)));
+}
+
+function hasNonEmptyTextSelection(): boolean {
+	const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+	return Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0);
 }
 
 function scheduleScroll(fn: () => void): () => void {
@@ -205,6 +213,8 @@ function PdfPageItem({
 	isLocated,
 	onTextLayerRendered,
 	onPageBlankClick,
+	onTextLayerClick,
+	onTextLayerDoubleClick,
 }: {
 	handle: PdfDocumentHandle;
 	pageNumber: number;
@@ -212,6 +222,8 @@ function PdfPageItem({
 	isLocated: boolean;
 	onTextLayerRendered?: (pageNumber: number) => void;
 	onPageBlankClick?: (pageNumber: number) => void;
+	onTextLayerClick?: (pageNumber: number, clickedSpanIndex: number, spans: HTMLElement[]) => void;
+	onTextLayerDoubleClick?: (pageNumber: number, clickedSpanIndex: number, spans: HTMLElement[]) => void;
 }) {
 	const canvasRef = useRef<HTMLCanvasElement | null>(null);
 	const textLayerRef = useRef<HTMLDivElement | null>(null);
@@ -284,8 +296,7 @@ function PdfPageItem({
 			data-page-located={isLocated ? "true" : undefined}
 			aria-label={`第 ${pageNumber} 页`}
 			onClick={(e) => {
-				const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
-				if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+				if (hasNonEmptyTextSelection()) return;
 				const target = e.target as HTMLElement | null;
 				if (target?.closest('[data-testid="paper-pdf-text-layer"] span, button, input, a')) return;
 				onPageBlankClick?.(pageNumber);
@@ -324,6 +335,30 @@ function PdfPageItem({
 					ref={textLayerRef}
 					data-testid="paper-pdf-text-layer"
 					data-page-number={pageNumber}
+					onClick={(e) => {
+						if (hasNonEmptyTextSelection()) return;
+						const layer = textLayerRef.current;
+						if (!layer) return;
+						const target = e.target as HTMLElement | null;
+						const clickedSpan = target?.closest("span");
+						if (!clickedSpan || !layer.contains(clickedSpan)) return;
+						const spans = Array.from(layer.querySelectorAll("span")) as HTMLElement[];
+						const idx = spans.indexOf(clickedSpan as HTMLElement);
+						if (idx === -1) return;
+						onTextLayerClick?.(pageNumber, idx, spans);
+					}}
+					onDoubleClick={(e) => {
+						if (hasNonEmptyTextSelection()) return;
+						const layer = textLayerRef.current;
+						if (!layer) return;
+						const target = e.target as HTMLElement | null;
+						const clickedSpan = target?.closest("span");
+						if (!clickedSpan || !layer.contains(clickedSpan)) return;
+						const spans = Array.from(layer.querySelectorAll("span")) as HTMLElement[];
+						const idx = spans.indexOf(clickedSpan as HTMLElement);
+						if (idx === -1) return;
+						onTextLayerDoubleClick?.(pageNumber, idx, spans);
+					}}
 					className="lh-source-passage absolute inset-0 select-text overflow-hidden text-transparent selection:bg-primary/25"
 				/>
 			</div>
@@ -334,15 +369,34 @@ function PdfPageItem({
 interface PaperPdfReaderProps {
 	pdfUrl: string;
 	jumpRequest?: PdfJumpRequest | null;
+	syncScrollTarget?: PdfJumpRequest | null;
 	pdfLoader?: PdfDocumentLoader;
+	paragraphs?: ReadonlyArray<ReverseParagraphCandidate>;
+	reverseLocateMode?: "direct" | "pill";
+	onReverseLocateParagraph?: (paragraph: ReverseParagraphCandidate) => void;
+	scrollContainerRef?: RefObject<HTMLDivElement | null>;
 }
 
 export function PaperPdfReader({
 	pdfUrl,
 	jumpRequest,
+	syncScrollTarget,
 	pdfLoader = loadPdfDocumentWithPdfjs,
+	paragraphs,
+	reverseLocateMode = "pill",
+	onReverseLocateParagraph,
+	scrollContainerRef,
 }: PaperPdfReaderProps) {
 	const scrollerRef = useRef<HTMLDivElement | null>(null);
+	const setScrollerNode = useCallback(
+		(node: HTMLDivElement | null) => {
+			scrollerRef.current = node;
+			if (scrollContainerRef) {
+				scrollContainerRef.current = node;
+			}
+		},
+		[scrollContainerRef],
+	);
 	const [handle, setHandle] = useState<PdfDocumentHandle | null>(null);
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
@@ -356,6 +410,7 @@ export function PaperPdfReader({
 	const [activeParagraphTarget, setActiveParagraphTarget] = useState<PdfJumpRequest | null>(null);
 	const [textLayerRevision, setTextLayerRevision] = useState(0);
 	const [fallbackNotice, setFallbackNotice] = useState<{ page: number; message: string } | null>(null);
+	const [pendingReverseTarget, setPendingReverseTarget] = useState<ReverseParagraphCandidate | null>(null);
 	const lastPulsedNonceRef = useRef<number | null>(null);
 	const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -371,6 +426,32 @@ export function PaperPdfReader({
 			el.classList.remove("lh-pdf-paragraph-highlight", "lh-pdf-paragraph-pulse");
 		}
 	}, []);
+
+	const applySpanHighlightRange = useCallback(
+		(spans: HTMLElement[], startSpanIndex: number, endSpanIndex: number, shouldPulse: boolean) => {
+			clearParagraphHighlights();
+			for (let i = startSpanIndex; i <= endSpanIndex; i++) {
+				const span = spans[i];
+				if (!span) continue;
+				span.setAttribute("data-paper-pdf-highlight", "true");
+				span.classList.add("lh-pdf-paragraph-highlight");
+				if (shouldPulse) {
+					span.setAttribute("data-paper-pdf-highlight-pulse", "true");
+					span.classList.add("lh-pdf-paragraph-pulse");
+				}
+			}
+			if (shouldPulse) {
+				if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
+				pulseTimerRef.current = setTimeout(() => {
+					for (const span of spans) {
+						span.removeAttribute("data-paper-pdf-highlight-pulse");
+						span.classList.remove("lh-pdf-paragraph-pulse");
+					}
+				}, 1600);
+			}
+		},
+		[clearParagraphHighlights],
+	);
 
 	useEffect(() => {
 		return () => {
@@ -461,7 +542,14 @@ export function PaperPdfReader({
 	);
 
 	useEffect(() => {
+		if (reverseLocateMode === "direct") {
+			setPendingReverseTarget(null);
+		}
+	}, [reverseLocateMode]);
+
+	useEffect(() => {
 		if (!jumpRequest || !handle) return;
+		setPendingReverseTarget(null);
 		if (jumpRequest.paragraphText) {
 			setActiveParagraphTarget(jumpRequest);
 			setFallbackNotice(null);
@@ -473,6 +561,47 @@ export function PaperPdfReader({
 		return scrollToPage(jumpRequest.page, true);
 	}, [clearParagraphHighlights, handle, jumpRequest, scrollToPage]);
 
+	useEffect(() => {
+		if (!syncScrollTarget || !handle) return;
+		const total = handle.pageCount || 1;
+		const targetPage = clampPage(syncScrollTarget.page, total);
+		setCurrentPage(targetPage);
+		setPageInput(String(targetPage));
+
+		return scheduleScroll(() => {
+			const container = scrollerRef.current;
+			if (!container) return;
+			if (syncScrollTarget.paragraphText) {
+				const textLayer = container.querySelector(
+					`[data-testid="paper-pdf-text-layer"][data-page-number="${targetPage}"]`,
+				) as HTMLElement | null;
+				if (textLayer) {
+					const spans = Array.from(textLayer.querySelectorAll("span")) as HTMLElement[];
+					if (spans.length > 0) {
+						const match = matchParagraphInTextLayer(
+							syncScrollTarget.paragraphText,
+							spans.map((s) => s.textContent ?? ""),
+							syncScrollTarget.paragraphOrderInPage,
+						);
+						if (match.matched) {
+							const firstSpan = spans[match.startSpanIndex];
+							if (firstSpan && typeof firstSpan.scrollIntoView === "function") {
+								firstSpan.scrollIntoView({ behavior: "smooth", block: "start" });
+								return;
+							}
+						}
+					}
+				}
+			}
+			const pageEl = container.querySelector(
+				`[data-testid="paper-pdf-page"][data-page-number="${targetPage}"]`,
+			) as HTMLElement | null;
+			if (pageEl && typeof pageEl.scrollIntoView === "function") {
+				pageEl.scrollIntoView({ behavior: "smooth", block: "start" });
+			}
+		});
+	}, [handle, syncScrollTarget]);
+
 	const handleTextLayerRendered = useCallback((_pageNumber: number) => {
 		setTextLayerRevision((n) => n + 1);
 	}, []);
@@ -480,8 +609,63 @@ export function PaperPdfReader({
 	const handlePageBlankClick = useCallback(() => {
 		setActiveParagraphTarget(null);
 		setFallbackNotice(null);
+		setPendingReverseTarget(null);
 		clearParagraphHighlights();
 	}, [clearParagraphHighlights]);
+
+	const resolveTextLayerHit = useCallback(
+		(pageNumber: number, clickedSpanIndex: number, spans: HTMLElement[]) => {
+			if (!paragraphs || paragraphs.length === 0) return null;
+			const pageParagraphs = paragraphs.filter((p) => p.page === pageNumber);
+			if (pageParagraphs.length === 0) return null;
+			const hit = reverseMatchParagraphFromTextLayer(
+				clickedSpanIndex,
+				spans.map((s) => s.textContent ?? ""),
+				pageParagraphs,
+			);
+			if (!hit) return null;
+
+			setFallbackNotice(null);
+			setLocatedPage(pageNumber);
+			applySpanHighlightRange(spans, hit.startSpanIndex, hit.endSpanIndex, false);
+			setActiveParagraphTarget({
+				page: pageNumber,
+				nonce: lastPulsedNonceRef.current ?? 0,
+				paragraphId: hit.paragraph.id,
+				paragraphIndex: hit.paragraph.index,
+				paragraphText: hit.paragraph.text,
+			});
+			return hit.paragraph;
+		},
+		[applySpanHighlightRange, paragraphs],
+	);
+
+	const handleTextLayerClick = useCallback(
+		(pageNumber: number, clickedSpanIndex: number, spans: HTMLElement[]) => {
+			if (hasNonEmptyTextSelection()) return;
+			const para = resolveTextLayerHit(pageNumber, clickedSpanIndex, spans);
+			if (!para) return;
+
+			if (reverseLocateMode === "direct") {
+				setPendingReverseTarget(null);
+				onReverseLocateParagraph?.(para);
+			} else {
+				setPendingReverseTarget(para);
+			}
+		},
+		[onReverseLocateParagraph, resolveTextLayerHit, reverseLocateMode],
+	);
+
+	const handleTextLayerDoubleClick = useCallback(
+		(pageNumber: number, clickedSpanIndex: number, spans: HTMLElement[]) => {
+			if (hasNonEmptyTextSelection()) return;
+			const para = resolveTextLayerHit(pageNumber, clickedSpanIndex, spans);
+			if (!para) return;
+			setPendingReverseTarget(null);
+			onReverseLocateParagraph?.(para);
+		},
+		[onReverseLocateParagraph, resolveTextLayerHit],
+	);
 
 	useEffect(() => {
 		if (!handle || !activeParagraphTarget || !activeParagraphTarget.paragraphText) return;
@@ -519,26 +703,10 @@ export function PaperPdfReader({
 		setLocatedPage(targetPage);
 		const shouldPulse = lastPulsedNonceRef.current !== activeParagraphTarget.nonce;
 
-		for (let i = match.startSpanIndex; i <= match.endSpanIndex; i++) {
-			const span = spans[i];
-			if (!span) continue;
-			span.setAttribute("data-paper-pdf-highlight", "true");
-			span.classList.add("lh-pdf-paragraph-highlight");
-			if (shouldPulse) {
-				span.setAttribute("data-paper-pdf-highlight-pulse", "true");
-				span.classList.add("lh-pdf-paragraph-pulse");
-			}
-		}
+		applySpanHighlightRange(spans, match.startSpanIndex, match.endSpanIndex, shouldPulse);
 
 		if (shouldPulse) {
 			lastPulsedNonceRef.current = activeParagraphTarget.nonce;
-			if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
-			pulseTimerRef.current = setTimeout(() => {
-				for (const span of spans) {
-					span.removeAttribute("data-paper-pdf-highlight-pulse");
-					span.classList.remove("lh-pdf-paragraph-pulse");
-				}
-			}, 1600);
 
 			const firstSpan = spans[match.startSpanIndex];
 			return scheduleScroll(() => {
@@ -569,7 +737,7 @@ export function PaperPdfReader({
 	const zoomPct = Math.round(scale * 100);
 
 	return (
-		<div className="flex min-h-0 flex-1 flex-col bg-muted/15">
+		<div className="relative flex min-h-0 flex-1 flex-col bg-muted/15">
 			<div
 				data-testid="paper-pdf-controls"
 				className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/50 bg-background/90 px-4 py-1.5 text-xs"
@@ -707,7 +875,7 @@ export function PaperPdfReader({
 			)}
 
 			<div
-				ref={scrollerRef}
+				ref={setScrollerNode}
 				data-testid="paper-pdf-reader"
 				className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4"
 			>
@@ -741,9 +909,28 @@ export function PaperPdfReader({
 							isLocated={locatedPage === pageNumber}
 							onTextLayerRendered={handleTextLayerRendered}
 							onPageBlankClick={handlePageBlankClick}
+							onTextLayerClick={handleTextLayerClick}
+							onTextLayerDoubleClick={handleTextLayerDoubleClick}
 						/>
 					))}
 			</div>
+			{reverseLocateMode === "pill" && pendingReverseTarget && (
+				<div className="pointer-events-none absolute right-4 bottom-4 z-20 flex items-center gap-1.5">
+					<button
+						type="button"
+						data-testid="paper-pdf-reverse-locate-pill"
+						onClick={() => {
+							const target = pendingReverseTarget;
+							setPendingReverseTarget(null);
+							onReverseLocateParagraph?.(target);
+						}}
+						className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-border/80 bg-background/95 px-3 py-1.5 text-xs font-medium text-foreground shadow-md backdrop-blur-xs transition-colors hover:border-primary/45 hover:bg-muted"
+					>
+						<LocateFixedIcon className="size-3.5 text-primary" />
+						<span>定位到精排 ¶{pendingReverseTarget.index}</span>
+					</button>
+				</div>
+			)}
 		</div>
 	);
 }

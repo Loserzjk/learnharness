@@ -18,6 +18,7 @@ import {
 import { PaperFigureStage } from "@/components/paper-figure-stage";
 import type { PaperFigurePatchPayload } from "@/components/paper-figure-edit-form";
 import { extractFigureCanonicalKeys } from "@/components/paper-inline-anchors";
+import { reverseMatchParagraphFromTextLayer, type ReverseParagraphCandidate } from "@/components/paper-pdf-text-matcher";
 import { PaperPdfReader, type PdfDocumentLoader, type PdfJumpRequest } from "@/components/paper-pdf-reader";
 import { PaperReaderToolbar, type PaperReaderViewMode } from "@/components/paper-reader-toolbar";
 import {
@@ -32,6 +33,7 @@ const SPLIT_STORAGE_KEY = "lh-paper-workbench-split";
 const COLLAPSED_STORAGE_KEY = "lh-paper-workbench-collapsed";
 const BILINGUAL_LAYOUT_STORAGE_KEY = "lh-paper-bilingual-layout";
 const DUAL_SPLIT_STORAGE_KEY = "lh-paper-dual-split";
+const DUAL_SCROLL_SYNC_STORAGE_KEY = "lh-paper-dual-scroll-sync";
 const DEFAULT_SPLIT_PERCENT = 52;
 const MIN_SPLIT_PERCENT = 28;
 const MAX_SPLIT_PERCENT = 80;
@@ -104,6 +106,17 @@ function readStoredBilingualLayout(): BilingualLayoutMode {
 	} catch {
 		return "side-by-side";
 	}
+}
+
+function readStoredDualScrollSync(): boolean {
+	try {
+		const raw = window.localStorage.getItem(DUAL_SCROLL_SYNC_STORAGE_KEY);
+		if (raw === "false") return false;
+		if (raw === "true") return true;
+	} catch {
+		/* ignore */
+	}
+	return true;
 }
 
 function computeParagraphOrderInPage(
@@ -202,6 +215,14 @@ export function PaperWorkbench({
 	const [bilingualLayout, setBilingualLayout] = useState<BilingualLayoutMode>("side-by-side");
 	const [pdfJumpRequest, setPdfJumpRequest] = useState<PdfJumpRequest | null>(null);
 	const pdfJumpNonceRef = useRef(0);
+	const [dualScrollSync, setDualScrollSync] = useState<boolean>(true);
+	const pdfScrollRef = useRef<HTMLDivElement | null>(null);
+	const [pdfSyncTarget, setPdfSyncTarget] = useState<PdfJumpRequest | null>(null);
+	const pdfSyncNonceRef = useRef(0);
+	const activeSyncSourceRef = useRef<"structured" | "pdf" | null>(null);
+	const syncCooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const lastSyncedPdfTargetRef = useRef<string | null>(null);
+	const lastSyncedStructuredTargetRef = useRef<number | null>(null);
 	const [recalibrating, setRecalibrating] = useState(false);
 	const [calibrationError, setCalibrationError] = useState<string | null>(null);
 
@@ -301,6 +322,7 @@ export function PaperWorkbench({
 		);
 		setLeftCollapsed(readStoredCollapsed());
 		setBilingualLayout(readStoredBilingualLayout());
+		setDualScrollSync(readStoredDualScrollSync());
 	}, []);
 
 	useEffect(() => {
@@ -490,6 +512,18 @@ export function PaperWorkbench({
 		if (mode === "structured" || mode === "pdf") {
 			setLastSingleViewMode(mode);
 		}
+	}, []);
+
+	const handleToggleDualScrollSync = useCallback(() => {
+		setDualScrollSync((prev) => {
+			const next = !prev;
+			try {
+				window.localStorage.setItem(DUAL_SCROLL_SYNC_STORAGE_KEY, String(next));
+			} catch {
+				/* ignore */
+			}
+			return next;
+		});
 	}, []);
 
 	const handleDualResizePointerDown = useCallback(
@@ -806,6 +840,25 @@ export function PaperWorkbench({
 			triggerPdfParagraphJump(paragraph);
 		},
 		[doc?.hasPdf, effectiveViewMode, isNarrow, scrollLeftToParagraph, triggerPdfParagraphJump],
+	);
+
+	const handleReverseLocateFromPdf = useCallback(
+		(paragraph: ReverseParagraphCandidate) => {
+			setFollowState("following");
+			setActiveParagraphRange({ start: paragraph.index, end: paragraph.index });
+			setPulsingRange({ start: paragraph.index, end: paragraph.index });
+			if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
+			pulseTimerRef.current = setTimeout(() => {
+				if (mountedRef.current) setPulsingRange(null);
+			}, 1600);
+
+			if (effectiveViewMode === "pdf") {
+				setReaderViewMode("structured");
+				setLastSingleViewMode("structured");
+			}
+			scrollLeftToParagraph(paragraph.index);
+		},
+		[effectiveViewMode, scrollLeftToParagraph],
 	);
 
 	const locateParagraphRange = useCallback(
@@ -1133,6 +1186,169 @@ export function PaperWorkbench({
 		};
 	}, [activeParagraphRange, currentReadingRange, doc, effectiveViewMode]);
 
+	useEffect(() => {
+		if (effectiveViewMode !== "dual" || !dualScrollSync || !doc) return;
+		const structuredScroller = leftScrollRef.current;
+		const pdfScroller = pdfScrollRef.current;
+		if (!structuredScroller || !pdfScroller) return;
+
+		lastSyncedPdfTargetRef.current = null;
+		lastSyncedStructuredTargetRef.current = null;
+		activeSyncSourceRef.current = null;
+
+		const engageSyncLock = (source: "structured" | "pdf") => {
+			activeSyncSourceRef.current = source;
+			if (syncCooldownTimerRef.current) clearTimeout(syncCooldownTimerRef.current);
+			syncCooldownTimerRef.current = setTimeout(() => {
+				activeSyncSourceRef.current = null;
+			}, 350);
+		};
+
+		const releaseLockFromStructured = () => {
+			if (activeSyncSourceRef.current === "pdf") {
+				activeSyncSourceRef.current = null;
+			}
+		};
+
+		const releaseLockFromPdf = () => {
+			if (activeSyncSourceRef.current === "structured") {
+				activeSyncSourceRef.current = null;
+			}
+		};
+
+		const onStructuredScroll = () => {
+			if (activeSyncSourceRef.current === "pdf" || isProgrammaticScrollRef.current) return;
+			const containerRect = structuredScroller.getBoundingClientRect();
+			if (!containerRect || containerRect.height <= 0) return;
+
+			const paraEls = Array.from(
+				structuredScroller.querySelectorAll("[data-paper-paragraph-id]"),
+			) as HTMLElement[];
+			let topParaId: string | null = null;
+			for (const el of paraEls) {
+				const rect = el.getBoundingClientRect();
+				if (rect.height <= 0) continue;
+				if (rect.bottom > containerRect.top + 8) {
+					topParaId = el.getAttribute("data-paper-paragraph-id");
+					break;
+				}
+			}
+			if (!topParaId) return;
+			const para = doc.paragraphs.find((p) => p.id === topParaId);
+			if (!para) return;
+			if (lastSyncedPdfTargetRef.current === para.id) return;
+
+			lastSyncedPdfTargetRef.current = para.id;
+			lastSyncedStructuredTargetRef.current = para.index;
+			engageSyncLock("structured");
+			pdfSyncNonceRef.current += 1;
+			setPdfSyncTarget({
+				page: para.page,
+				nonce: pdfSyncNonceRef.current,
+				paragraphId: para.id,
+				paragraphIndex: para.index,
+				paragraphText: para.text,
+				paragraphOrderInPage: computeParagraphOrderInPage(doc.paragraphs, para),
+			});
+		};
+
+		const onPdfScroll = () => {
+			if (activeSyncSourceRef.current === "structured") return;
+			const containerRect = pdfScroller.getBoundingClientRect();
+			if (!containerRect || containerRect.height <= 0) return;
+
+			const pageEls = Array.from(
+				pdfScroller.querySelectorAll('[data-testid="paper-pdf-page"]'),
+			) as HTMLElement[];
+			let visiblePage: number | null = null;
+			for (const pageEl of pageEls) {
+				const rect = pageEl.getBoundingClientRect();
+				if (rect.height <= 0) continue;
+				if (rect.bottom > containerRect.top + 16) {
+					const num = Number.parseInt(pageEl.getAttribute("data-page-number") ?? "", 10);
+					if (Number.isFinite(num) && num > 0) {
+						visiblePage = num;
+						break;
+					}
+				}
+			}
+			if (!visiblePage) return;
+
+			const pageParagraphs = doc.paragraphs.filter((p) => p.page === visiblePage);
+			let targetPara = pageParagraphs[0];
+
+			const textLayer = pdfScroller.querySelector(
+				`[data-testid="paper-pdf-text-layer"][data-page-number="${visiblePage}"]`,
+			) as HTMLElement | null;
+			if (textLayer && pageParagraphs.length > 0) {
+				const spans = Array.from(textLayer.querySelectorAll("span")) as HTMLElement[];
+				let topSpanIdx = -1;
+				for (let i = 0; i < spans.length; i++) {
+					const rect = spans[i]!.getBoundingClientRect();
+					if (rect.height <= 0) continue;
+					if (rect.bottom > containerRect.top + 8) {
+						topSpanIdx = i;
+						break;
+					}
+				}
+				if (topSpanIdx >= 0) {
+					const hit = reverseMatchParagraphFromTextLayer(
+						topSpanIdx,
+						spans.map((s) => s.textContent ?? ""),
+						pageParagraphs,
+					);
+					if (hit) targetPara = hit.paragraph;
+				}
+			}
+
+			if (!targetPara) return;
+			if (lastSyncedStructuredTargetRef.current === targetPara.index) return;
+
+			lastSyncedStructuredTargetRef.current = targetPara.index;
+			lastSyncedPdfTargetRef.current = targetPara.id;
+			engageSyncLock("pdf");
+
+			const targetEl = structuredScroller.querySelector(
+				`[data-paper-paragraph-id="${targetPara.id}"]`,
+			) as HTMLElement | null;
+			if (targetEl && typeof targetEl.scrollIntoView === "function") {
+				isProgrammaticScrollRef.current = true;
+				targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+				if (programmaticTimerRef.current) clearTimeout(programmaticTimerRef.current);
+				programmaticTimerRef.current = setTimeout(() => {
+					isProgrammaticScrollRef.current = false;
+				}, 350);
+			}
+		};
+
+		structuredScroller.addEventListener("wheel", releaseLockFromStructured, { passive: true });
+		structuredScroller.addEventListener("touchmove", releaseLockFromStructured, { passive: true });
+		structuredScroller.addEventListener("pointerdown", releaseLockFromStructured, { passive: true });
+		structuredScroller.addEventListener("scroll", onStructuredScroll, { passive: true });
+
+		pdfScroller.addEventListener("wheel", releaseLockFromPdf, { passive: true });
+		pdfScroller.addEventListener("touchmove", releaseLockFromPdf, { passive: true });
+		pdfScroller.addEventListener("pointerdown", releaseLockFromPdf, { passive: true });
+		pdfScroller.addEventListener("scroll", onPdfScroll, { passive: true });
+
+		return () => {
+			if (syncCooldownTimerRef.current) {
+				clearTimeout(syncCooldownTimerRef.current);
+				syncCooldownTimerRef.current = null;
+			}
+			activeSyncSourceRef.current = null;
+			structuredScroller.removeEventListener("wheel", releaseLockFromStructured);
+			structuredScroller.removeEventListener("touchmove", releaseLockFromStructured);
+			structuredScroller.removeEventListener("pointerdown", releaseLockFromStructured);
+			structuredScroller.removeEventListener("scroll", onStructuredScroll);
+
+			pdfScroller.removeEventListener("wheel", releaseLockFromPdf);
+			pdfScroller.removeEventListener("touchmove", releaseLockFromPdf);
+			pdfScroller.removeEventListener("pointerdown", releaseLockFromPdf);
+			pdfScroller.removeEventListener("scroll", onPdfScroll);
+		};
+	}, [doc, dualScrollSync, effectiveViewMode]);
+
 	const hasStageFigures = enrichedStageQueue.length > 0;
 	const showStage = hasStageFigures && !stageCollapsed;
 	const pdfAssetUrl = `/api/chats/${encodeURIComponent(chatId)}/paper/asset?kind=pdf`;
@@ -1149,6 +1365,8 @@ export function PaperWorkbench({
 				bilingual={effectiveBilingual}
 				bilingualLayout={bilingualLayout}
 				onChangeBilingualLayout={handleChangeBilingualLayout}
+				dualScrollSync={dualScrollSync}
+				onToggleDualScrollSync={handleToggleDualScrollSync}
 				onCollapseLeft={isNarrow ? undefined : () => handleToggleCollapse(true)}
 				stageCollapsed={stageCollapsed}
 				hasStageFigures={hasStageFigures}
@@ -1170,6 +1388,9 @@ export function PaperWorkbench({
 					pdfUrl={pdfAssetUrl}
 					jumpRequest={pdfJumpRequest}
 					pdfLoader={pdfLoader}
+					paragraphs={doc?.paragraphs}
+					reverseLocateMode="pill"
+					onReverseLocateParagraph={handleReverseLocateFromPdf}
 				/>
 			) : effectiveViewMode === "dual" ? (
 				<div ref={dualContainerRef} data-testid="paper-dual-view" className="flex min-h-0 flex-1 overflow-hidden">
@@ -1177,7 +1398,12 @@ export function PaperWorkbench({
 						<PaperPdfReader
 							pdfUrl={pdfAssetUrl}
 							jumpRequest={pdfJumpRequest}
+							syncScrollTarget={pdfSyncTarget}
 							pdfLoader={pdfLoader}
+							paragraphs={doc?.paragraphs}
+							reverseLocateMode="direct"
+							onReverseLocateParagraph={handleReverseLocateFromPdf}
+							scrollContainerRef={pdfScrollRef}
 						/>
 					</div>
 					<div

@@ -284,3 +284,98 @@ export function matchParagraphInTextLayer(
 		confidence: chosen.score,
 	};
 }
+
+export interface ReverseParagraphCandidate {
+	id: string;
+	index: number;
+	page: number;
+	text: string;
+}
+
+export interface ReverseTextLayerMatchResult<T extends ReverseParagraphCandidate = ReverseParagraphCandidate> {
+	paragraph: T;
+	startSpanIndex: number;
+	endSpanIndex: number;
+}
+
+/**
+ * Reverse-lookup which Markdown paragraph on a page owns the clicked PDF TextLayer span.
+ */
+export function reverseMatchParagraphFromTextLayer<T extends ReverseParagraphCandidate>(
+	clickedSpanIndex: number,
+	spanTexts: ReadonlyArray<string>,
+	pageParagraphs: ReadonlyArray<T>,
+): ReverseTextLayerMatchResult<T> | null {
+	if (clickedSpanIndex < 0 || clickedSpanIndex >= spanTexts.length || pageParagraphs.length === 0) {
+		return null;
+	}
+
+	const totalInPage = pageParagraphs.length;
+	const matchedEntries: Array<{ paragraph: T; startSpanIndex: number; endSpanIndex: number; confidence: number }> = [];
+
+	for (let i = 0; i < totalInPage; i++) {
+		const para = pageParagraphs[i]!;
+		const res = matchParagraphInTextLayer(para.text, spanTexts, {
+			positionInPage: i,
+			totalInPage,
+		});
+		if (res.matched) {
+			matchedEntries.push({
+				paragraph: para,
+				startSpanIndex: res.startSpanIndex,
+				endSpanIndex: res.endSpanIndex,
+				confidence: res.confidence,
+			});
+		}
+	}
+
+	const directHits = matchedEntries.filter(
+		(entry) => clickedSpanIndex >= entry.startSpanIndex && clickedSpanIndex <= entry.endSpanIndex,
+	);
+	if (directHits.length > 0) {
+		directHits.sort(
+			(a, b) =>
+				b.confidence - a.confidence ||
+				a.endSpanIndex - a.startSpanIndex - (b.endSpanIndex - b.startSpanIndex),
+		);
+		const best = directHits[0]!;
+		return {
+			paragraph: best.paragraph,
+			startSpanIndex: best.startSpanIndex,
+			endSpanIndex: best.endSpanIndex,
+		};
+	}
+
+	// Fallback: check local span window token overlap against paragraphs on this page
+	const localSlice = spanTexts
+		.slice(Math.max(0, clickedSpanIndex - 1), Math.min(spanTexts.length, clickedSpanIndex + 2))
+		.join(" ");
+	const localNorm = normalizeMatchText(localSlice);
+	if (!localNorm) return null;
+	const localTokens = tokenizeForMatch(localNorm);
+	if (localTokens.length === 0) return null;
+
+	let bestPara: T | null = null;
+	let bestScore = 0;
+	for (const para of pageParagraphs) {
+		const targetNorm = extractMatchableParagraphText(para.text);
+		if (!targetNorm) continue;
+		let hits = 0;
+		for (const token of localTokens) {
+			if (targetNorm.includes(token)) hits++;
+		}
+		const ratio = hits / localTokens.length;
+		if (hits >= 2 && ratio >= 0.5 && ratio > bestScore) {
+			bestScore = ratio;
+			bestPara = para;
+		}
+	}
+
+	if (!bestPara) return null;
+	const existing = matchedEntries.find((e) => e.paragraph.id === bestPara!.id);
+	return {
+		paragraph: bestPara,
+		startSpanIndex: existing ? existing.startSpanIndex : clickedSpanIndex,
+		endSpanIndex: existing ? existing.endSpanIndex : clickedSpanIndex,
+	};
+}
