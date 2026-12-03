@@ -91,6 +91,8 @@ export interface EffectiveSettings {
 		graphTools: { enabled?: boolean };
 		/** Resolved local MinerU document preprocessing preferences. */
 		mineru: EffectiveMineruSettings;
+		/** Optional vision-model first-screen screenshot review for interactive demos (default false). */
+		demoVisionReview: boolean;
 	};
 	/** The resolved strong/cheap/vision slots: each tier's concrete model or
 	 *  NULL when the tier holds no model (no factory floor — BYOK all the
@@ -220,6 +222,7 @@ export function resolveSettings(record: UserSettings | null): EffectiveSettings 
 				...(agent.mineru?.executablePath ? { executablePath: agent.mineru.executablePath } : {}),
 				...(agent.mineru?.pythonPath ? { pythonPath: agent.mineru.pythonPath } : {}),
 			},
+			demoVisionReview: agent.demoVisionReview ?? false,
 		},
 		models: {
 			strong: resolveSlot(modelsSection.strong),

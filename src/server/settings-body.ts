@@ -280,6 +280,12 @@ export function parseAgentSettingsBody(body: unknown): SettingsBodyResult<AgentS
 		}
 		settings.mineru = mineru;
 	}
+	if (raw.demoVisionReview !== undefined) {
+		if (typeof raw.demoVisionReview !== "boolean") {
+			return { ok: false, error: "demoVisionReview must be a boolean" };
+		}
+		settings.demoVisionReview = raw.demoVisionReview;
+	}
 	return { ok: true, settings };
 }
 
