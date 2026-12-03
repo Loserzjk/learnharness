@@ -134,6 +134,30 @@ after(() => {
 });
 
 describe("Paper section-threads core loop (Ticket 01)", () => {
+	it("rejects reserved roadmap IDs in threaded papers without changing existing state, while allowing legacy outlines", async () => {
+		const { createPaperTools } = await import("../src/agent/tools/paper.ts");
+		const { cacheKey } = seedFakeMineruCache("d".repeat(64));
+		for (const threaded of [true, false]) {
+			const chat = chatStore.createChat("Reserved IDs", "paper", {
+				source: { kind: "mineru-cache", cacheKey }, status: "ready",
+				...(threaded ? { sectionMode: "threads" as const } : {}),
+			});
+			const tool = createPaperTools({ chatId: chat.id, chatStore, jobStore: {} as never, spawn: () => {} }).paper_set_outline!;
+			const valid = await tool.execute!("valid", { sections: [{ id: "body", title: "Body", depth: 1 }] });
+			assert.ok(!valid.isError);
+			const before = chatStore.getChat(chat.id)!.paper;
+			for (const id of ["overview", "synthesis"]) {
+				const result = await tool.execute!(id, { sections: [{ id: ` ${id} `, title: "Heading", depth: 1 }] });
+				if (threaded) {
+					assert.match(JSON.stringify(result.content), /reserved/i);
+					assert.deepEqual(chatStore.getChat(chat.id)!.paper, before);
+				} else {
+					assert.ok(!result.isError);
+					assert.equal(chatStore.getChat(chat.id)!.paper!.outline!.sections[0]!.id, id);
+				}
+			}
+		}
+	});
 	it("creates new paper sessions with sectionMode='threads', defaults activeSectionId='overview', and maps leaf sections on paper_set_outline", async () => {
 		const { cacheKey } = seedFakeMineruCache();
 		const { providerId, modelId, unregister } = registerFauxModel([
