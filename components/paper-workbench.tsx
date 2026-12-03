@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowLeftIcon, LocateFixedIcon, PanelLeftOpenIcon } from "lucide-react";
+import { ArrowLeftIcon, LocateFixedIcon, PanelLeftOpenIcon, PanelRightCloseIcon, PanelRightOpenIcon } from "lucide-react";
 import type { LhViewMessage, PaperSessionState, TutorCitation } from "@/src/core";
 import { comparePaperFigures, messageAnchorId } from "@/src/core";
 import {
@@ -22,15 +22,17 @@ import { PaperReaderToolbar, type PaperReaderViewMode } from "@/components/paper
 import {
 	StructuredBilingualReader,
 	type BilingualDisplayMode,
+	type BilingualLayoutMode,
 	type TranslationErrorEntry,
 } from "@/components/paper-structured-reader";
 import { cn } from "@/lib/utils";
 
 const SPLIT_STORAGE_KEY = "lh-paper-workbench-split";
 const COLLAPSED_STORAGE_KEY = "lh-paper-workbench-collapsed";
+const BILINGUAL_LAYOUT_STORAGE_KEY = "lh-paper-bilingual-layout";
 const DEFAULT_SPLIT_PERCENT = 52;
 const MIN_SPLIT_PERCENT = 28;
-const MAX_SPLIT_PERCENT = 72;
+const MAX_SPLIT_PERCENT = 80;
 const NARROW_BREAKPOINT = 960;
 
 function readStoredClampedNumber(key: string, fallback: number, min: number, max: number): number {
@@ -91,6 +93,14 @@ function readStoredCollapsed(): boolean {
 	}
 }
 
+function readStoredBilingualLayout(): BilingualLayoutMode {
+	try {
+		return window.localStorage.getItem(BILINGUAL_LAYOUT_STORAGE_KEY) === "stacked" ? "stacked" : "side-by-side";
+	} catch {
+		return "side-by-side";
+	}
+}
+
 function scheduleScroll(fn: () => void): () => void {
 	if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
 		const id = window.requestAnimationFrame(fn);
@@ -145,6 +155,7 @@ export function PaperWorkbench({
 
 	const [splitPercent, setSplitPercent] = useState<number>(DEFAULT_SPLIT_PERCENT);
 	const [leftCollapsed, setLeftCollapsed] = useState<boolean>(false);
+	const [rightCollapsed, setRightCollapsed] = useState<boolean>(false);
 	const [isNarrow, setIsNarrow] = useState<boolean>(false);
 	const [narrowTab, setNarrowTab] = useState<"paper" | "chat">("chat");
 	const [showNarrowReturn, setShowNarrowReturn] = useState(false);
@@ -168,6 +179,7 @@ export function PaperWorkbench({
 	const stageCollapsed = stageVisibility !== "open";
 	const [readerViewMode, setReaderViewMode] = useState<PaperReaderViewMode>("structured");
 	const [bilingualDisplayMode, setBilingualDisplayMode] = useState<BilingualDisplayMode>("bilingual");
+	const [bilingualLayout, setBilingualLayout] = useState<BilingualLayoutMode>("side-by-side");
 	const [pdfJumpRequest, setPdfJumpRequest] = useState<PdfJumpRequest | null>(null);
 	const pdfJumpNonceRef = useRef(0);
 	const [recalibrating, setRecalibrating] = useState(false);
@@ -185,6 +197,7 @@ export function PaperWorkbench({
 		setFollowState("following");
 		setCurrentReadingRange(null);
 		setShowNarrowReturn(false);
+		setRightCollapsed(false);
 		lastExcerptTurnKeyRef.current = null;
 		setStageQueue([]);
 		setActiveFigureId(null);
@@ -258,6 +271,7 @@ export function PaperWorkbench({
 			readStoredClampedNumber(SPLIT_STORAGE_KEY, DEFAULT_SPLIT_PERCENT, MIN_SPLIT_PERCENT, MAX_SPLIT_PERCENT),
 		);
 		setLeftCollapsed(readStoredCollapsed());
+		setBilingualLayout(readStoredBilingualLayout());
 	}, []);
 
 	useEffect(() => {
@@ -422,8 +436,30 @@ export function PaperWorkbench({
 
 	const handleToggleCollapse = useCallback((next: boolean) => {
 		setLeftCollapsed(next);
+		if (next) {
+			setRightCollapsed(false);
+		}
 		try {
 			window.localStorage.setItem(COLLAPSED_STORAGE_KEY, next ? "true" : "false");
+		} catch {
+			// Ignore storage failures
+		}
+	}, []);
+
+	const handleToggleRightCollapse = useCallback(
+		(next: boolean) => {
+			setRightCollapsed(next);
+			if (next && leftCollapsed) {
+				handleToggleCollapse(false);
+			}
+		},
+		[handleToggleCollapse, leftCollapsed],
+	);
+
+	const handleChangeBilingualLayout = useCallback((next: BilingualLayoutMode) => {
+		setBilingualLayout(next);
+		try {
+			window.localStorage.setItem(BILINGUAL_LAYOUT_STORAGE_KEY, next);
 		} catch {
 			// Ignore storage failures
 		}
@@ -995,6 +1031,8 @@ export function PaperWorkbench({
 				displayMode={bilingualDisplayMode}
 				onChangeDisplayMode={setBilingualDisplayMode}
 				bilingual={effectiveBilingual}
+				bilingualLayout={bilingualLayout}
+				onChangeBilingualLayout={handleChangeBilingualLayout}
 				onCollapseLeft={isNarrow ? undefined : () => handleToggleCollapse(true)}
 				stageCollapsed={stageCollapsed}
 				hasStageFigures={hasStageFigures}
@@ -1026,6 +1064,7 @@ export function PaperWorkbench({
 					translations={mergedTranslations}
 					bilingual={effectiveBilingual}
 					displayMode={bilingualDisplayMode}
+					bilingualLayout={bilingualLayout}
 					activeRange={activeParagraphRange}
 					pulsingRange={pulsingRange}
 					scrollContainerRef={leftScrollRef}
@@ -1174,22 +1213,40 @@ export function PaperWorkbench({
 									ref={leftPaneRef}
 									data-testid="paper-workbench-left"
 									aria-label="论文阅读区"
-									style={{ width: `${splitPercent}%` }}
-									className="flex min-h-0 shrink-0 flex-col border-r border-border/60"
+									style={{ width: rightCollapsed ? "100%" : `${splitPercent}%` }}
+									className={cn(
+										"relative flex min-h-0 shrink-0 flex-col",
+										!rightCollapsed && "border-r border-border/60",
+									)}
 								>
 									{leftPaneNode}
+									{rightCollapsed && (
+										<button
+											type="button"
+											data-testid="paper-workbench-expand-right"
+											onClick={() => handleToggleRightCollapse(false)}
+											title="展开精读对话区"
+											aria-label="展开精读对话区"
+											className="absolute top-12 right-3 z-20 inline-flex items-center gap-1 rounded-md border border-border/70 bg-background/95 px-2.5 py-1 text-xs font-medium text-foreground shadow-sm backdrop-blur-xs transition-colors hover:bg-muted"
+										>
+											<PanelRightOpenIcon className="size-3.5" />
+											<span>展开精读</span>
+										</button>
+									)}
 								</section>
-								<div
-									data-testid="paper-workbench-resizer"
-									role="separator"
-									aria-orientation="vertical"
-									aria-label="调整论文阅读区与精读对话区宽度"
-									aria-valuemin={MIN_SPLIT_PERCENT}
-									aria-valuemax={MAX_SPLIT_PERCENT}
-									aria-valuenow={Math.round(splitPercent)}
-									onPointerDown={handleResizePointerDown}
-									className="w-1 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-primary/25 active:bg-primary/40"
-								/>
+								{!rightCollapsed && (
+									<div
+										data-testid="paper-workbench-resizer"
+										role="separator"
+										aria-orientation="vertical"
+										aria-label="调整论文阅读区与精读对话区宽度"
+										aria-valuemin={MIN_SPLIT_PERCENT}
+										aria-valuemax={MAX_SPLIT_PERCENT}
+										aria-valuenow={Math.round(splitPercent)}
+										onPointerDown={handleResizePointerDown}
+										className="w-1 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-primary/25 active:bg-primary/40"
+									/>
+								)}
 							</>
 						)}
 
@@ -1197,7 +1254,7 @@ export function PaperWorkbench({
 							ref={rightPaneRef}
 							data-testid="paper-workbench-right"
 							aria-label="精读对话区"
-							className="relative flex min-h-0 min-w-0 flex-1 flex-col"
+							className={cn("relative min-h-0 min-w-0 flex-1 flex-col", rightCollapsed ? "hidden" : "flex")}
 						>
 							{leftCollapsed && (
 								<button
@@ -1210,6 +1267,18 @@ export function PaperWorkbench({
 								>
 									<PanelLeftOpenIcon className="size-3.5" />
 									<span>论文</span>
+								</button>
+							)}
+							{!rightCollapsed && (
+								<button
+									type="button"
+									data-testid="paper-workbench-collapse-right"
+									onClick={() => handleToggleRightCollapse(true)}
+									title="收起精读对话区"
+									aria-label="收起精读对话区"
+									className="absolute top-2.5 right-2.5 z-20 inline-flex size-7 items-center justify-center rounded-md border border-border/70 bg-background/90 text-muted-foreground shadow-xs backdrop-blur-xs transition-colors hover:bg-muted hover:text-foreground"
+								>
+									<PanelRightCloseIcon className="size-4" />
 								</button>
 							)}
 							{children}

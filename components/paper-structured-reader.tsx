@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, type RefObject } from "react";
+import { useEffect, useMemo, useState, type RefObject } from "react";
 import { Maximize2Icon } from "lucide-react";
 import { ToolContentResponse } from "@/components/ai-elements/message";
 import { cn } from "@/lib/utils";
@@ -14,6 +14,8 @@ import {
 } from "@/components/paper-workbench-context";
 
 export type BilingualDisplayMode = "bilingual" | "original" | "translation";
+export type BilingualLayoutMode = "side-by-side" | "stacked";
+export const BILINGUAL_SIDE_BY_SIDE_MIN_WIDTH = 560;
 
 const HEADING_RE = /^(#{1,6})\s+(.+?)\s*$/;
 const MARKDOWN_IMAGE_REF_RE = /!\[([^\]]*)\]\(([^)\s]+)\)|<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*\/?>/gi;
@@ -122,6 +124,8 @@ interface StructuredBilingualReaderProps {
 	translations: Record<string, string>;
 	bilingual: boolean;
 	displayMode: BilingualDisplayMode;
+	bilingualLayout?: BilingualLayoutMode;
+	forceStacked?: boolean;
 	activeRange: { start: number; end: number } | null;
 	pulsingRange: { start: number; end: number } | null;
 	scrollContainerRef: RefObject<HTMLDivElement | null>;
@@ -205,6 +209,7 @@ function ParagraphBlock({
 	translation,
 	bilingual,
 	displayMode,
+	isSideBySide,
 	isActive,
 	isPulsing,
 	isTranslating,
@@ -226,6 +231,7 @@ function ParagraphBlock({
 	translation?: string;
 	bilingual: boolean;
 	displayMode: BilingualDisplayMode;
+	isSideBySide: boolean;
 	isActive: boolean;
 	isPulsing: boolean;
 	isTranslating: boolean;
@@ -285,7 +291,7 @@ function ParagraphBlock({
 							查看讲解
 						</button>
 					)}
-					{canTranslateParagraph && (
+					{canTranslateParagraph && !isSideBySide && (
 						<button
 							type="button"
 							data-testid={`paper-translate-paragraph-${paragraph.id}`}
@@ -321,22 +327,75 @@ function ParagraphBlock({
 				</div>
 			</div>
 
-			{showOriginal && (
+			{isSideBySide && !isHeading && hasProse ? (
 				<div
-					data-paper-original-id={paragraph.id}
-					className={cn(
-						"lh-source-passage min-w-0 text-foreground",
-						isHeading
-							? headingDepth <= 1
-								? "text-xl font-semibold tracking-tight leading-snug"
-								: headingDepth === 2
-									? "text-lg font-semibold tracking-tight leading-snug"
-									: "text-base font-medium leading-snug"
-							: "text-[0.96875rem] leading-[1.75]",
-					)}
+					data-paper-bilingual-columns={paragraph.id}
+					className="grid grid-cols-2 items-start gap-5"
 				>
-					<ToolContentResponse>{proseText}</ToolContentResponse>
+					<div className="min-w-0 overflow-x-auto">
+						{showOriginal && (
+							<div
+								data-paper-original-id={paragraph.id}
+								className="lh-source-passage min-w-0 text-[0.96875rem] leading-[1.75] text-foreground"
+							>
+								<ToolContentResponse>{proseText}</ToolContentResponse>
+							</div>
+						)}
+					</div>
+					<div className="min-w-0 overflow-x-auto border-l border-border/60 pl-4">
+						{showTranslation && translation ? (
+							<div
+								data-paper-translation-id={paragraph.id}
+								className="lh-source-passage min-w-0 text-[0.9375rem] leading-[1.7] text-muted-foreground"
+							>
+								<ToolContentResponse>{translation}</ToolContentResponse>
+							</div>
+						) : (
+							<div
+								data-paper-translation-placeholder={paragraph.id}
+								className="flex min-h-[2.25rem] items-start justify-between gap-2 rounded-md border border-dashed border-border/50 bg-muted/20 px-2.5 py-1.5 text-xs text-muted-foreground/70"
+							>
+								<span className="select-none">尚未翻译</span>
+								{canTranslateParagraph && (
+									<button
+										type="button"
+										data-testid={`paper-translate-paragraph-${paragraph.id}`}
+										disabled={isTranslating}
+										onClick={() => onTranslateParagraph?.(paragraph.id)}
+										className={cn(
+											"shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors",
+											isTranslating
+												? "cursor-wait text-muted-foreground/70"
+												: "text-muted-foreground hover:bg-muted hover:text-foreground",
+										)}
+									>
+										{isTranslating ? "翻译中…" : "译此段"}
+									</button>
+								)}
+							</div>
+						)}
+					</div>
 				</div>
+			) : (
+				<>
+					{showOriginal && (
+						<div
+							data-paper-original-id={paragraph.id}
+							className={cn(
+								"lh-source-passage min-w-0 overflow-x-auto text-foreground",
+								isHeading
+									? headingDepth <= 1
+										? "text-xl font-semibold tracking-tight leading-snug"
+										: headingDepth === 2
+											? "text-lg font-semibold tracking-tight leading-snug"
+											: "text-base font-medium leading-snug"
+									: "text-[0.96875rem] leading-[1.75]",
+							)}
+						>
+							<ToolContentResponse>{proseText}</ToolContentResponse>
+						</div>
+					)}
+				</>
 			)}
 
 			{hasFigures && (
@@ -352,11 +411,11 @@ function ParagraphBlock({
 				</div>
 			)}
 
-			{showTranslation && translation && (
+			{(!isSideBySide || isHeading || !hasProse) && showTranslation && translation && (
 				<div
 					data-paper-translation-id={paragraph.id}
 					className={cn(
-						"lh-source-passage min-w-0",
+						"lh-source-passage min-w-0 overflow-x-auto",
 						displayMode === "translation"
 							? "text-[0.96875rem] leading-[1.75] text-foreground"
 							: "mt-2 border-l-2 border-border/75 pl-3.5 text-[0.9375rem] leading-[1.7] text-muted-foreground",
@@ -396,6 +455,8 @@ export function StructuredBilingualReader({
 	translations,
 	bilingual,
 	displayMode,
+	bilingualLayout = "side-by-side",
+	forceStacked = false,
 	activeRange,
 	pulsingRange,
 	scrollContainerRef,
@@ -409,6 +470,31 @@ export function StructuredBilingualReader({
 	activeFigureId,
 	onPinFigure,
 }: StructuredBilingualReaderProps) {
+	const [isReaderNarrow, setIsReaderNarrow] = useState(false);
+
+	useEffect(() => {
+		const el = scrollContainerRef.current;
+		if (!el) return;
+		const updateWidth = (width: number) => {
+			if (width > 0) {
+				setIsReaderNarrow(width < BILINGUAL_SIDE_BY_SIDE_MIN_WIDTH);
+			} else if (typeof window !== "undefined" && window.innerWidth > 0) {
+				setIsReaderNarrow(window.innerWidth < BILINGUAL_SIDE_BY_SIDE_MIN_WIDTH);
+			}
+		};
+		updateWidth(el.clientWidth);
+
+		if (typeof ResizeObserver !== "undefined") {
+			const observer = new ResizeObserver((entries) => {
+				const entry = entries[0];
+				if (entry) updateWidth(entry.contentRect.width);
+			});
+			observer.observe(el);
+			return () => observer.disconnect();
+		}
+		return undefined;
+	}, [scrollContainerRef]);
+
 	const figurePathIndex = useMemo(() => buildFigurePathIndex(document), [document]);
 
 	const untranslatedBySection = useMemo(() => {
@@ -425,12 +511,21 @@ export function StructuredBilingualReader({
 		return map;
 	}, [document, translations]);
 
+	const effectiveLayout: "side-by-side" | "stacked" | "single" =
+		!bilingual || displayMode !== "bilingual"
+			? "single"
+			: forceStacked || bilingualLayout === "stacked" || isReaderNarrow
+				? "stacked"
+				: "side-by-side";
+	const isSideBySide = effectiveLayout === "side-by-side";
+
 	return (
 		<div className="relative flex min-h-0 flex-1 flex-col bg-background">
 
 			<div
 				ref={scrollContainerRef}
 				data-testid="paper-structured-reader"
+				data-bilingual-layout={effectiveLayout}
 				className="min-h-0 flex-1 overflow-y-auto px-5 py-6"
 			>
 				{loading && !document && (
@@ -453,7 +548,7 @@ export function StructuredBilingualReader({
 				)}
 
 				{document && (
-					<div className="mx-auto max-w-[68ch] space-y-1">
+					<div className={cn("mx-auto space-y-1", isSideBySide ? "max-w-[136ch]" : "max-w-[68ch]")}>
 						{document.paragraphs.map((paragraph) => {
 							const { proseText, visibleFigures, hideAsDecorative } = extractParagraphFigureMatches(
 								paragraph.text,
@@ -479,6 +574,7 @@ export function StructuredBilingualReader({
 									translation={translations[paragraph.id]}
 									bilingual={bilingual}
 									displayMode={displayMode}
+									isSideBySide={isSideBySide}
 									isActive={isInRange(paragraph.index, activeRange)}
 									isPulsing={isInRange(paragraph.index, pulsingRange)}
 									isTranslating={isTranslating}

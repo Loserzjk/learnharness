@@ -19,7 +19,7 @@ import {
 	type PaperDocumentFigure,
 	type PaperDocumentPayload,
 } from "@/components/paper-workbench-context";
-import type { BilingualDisplayMode } from "@/components/paper-structured-reader";
+import type { BilingualDisplayMode, BilingualLayoutMode } from "@/components/paper-structured-reader";
 import { comparePaperFigures, normalizeFigureRelativePath } from "@/src/core";
 import { cn } from "@/lib/utils";
 
@@ -32,6 +32,8 @@ interface PaperReaderToolbarProps {
 	displayMode: BilingualDisplayMode;
 	onChangeDisplayMode: (mode: BilingualDisplayMode) => void;
 	bilingual: boolean;
+	bilingualLayout?: BilingualLayoutMode;
+	onChangeBilingualLayout?: (layout: BilingualLayoutMode) => void;
 	onCollapseLeft?: () => void;
 	stageCollapsed?: boolean;
 	hasStageFigures?: boolean;
@@ -53,6 +55,8 @@ export function PaperReaderToolbar({
 	displayMode,
 	onChangeDisplayMode,
 	bilingual,
+	bilingualLayout = "side-by-side",
+	onChangeBilingualLayout,
 	onCollapseLeft,
 	stageCollapsed,
 	hasStageFigures,
@@ -208,40 +212,77 @@ export function PaperReaderToolbar({
 					)}
 
 					{viewMode === "structured" && bilingual && (
-						<div
-							data-testid="paper-bilingual-mode-toggle"
-							role="group"
-							aria-label="双语显示模式"
-							className="inline-flex items-center rounded-lg border border-border/70 bg-muted/40 p-0.5 text-xs"
-						>
-							{(
-								[
-									{ mode: "bilingual", label: "双语", testId: "paper-mode-bilingual" },
-									{ mode: "original", label: "仅原文", testId: "paper-mode-original" },
-									{ mode: "translation", label: "仅译文", testId: "paper-mode-translation" },
-								] as const
-							).map((item) => {
-								const active = displayMode === item.mode;
-								return (
-									<button
-										key={item.mode}
-										type="button"
-										data-testid={item.testId}
-										data-mode={item.mode}
-										aria-pressed={active}
-										onClick={() => onChangeDisplayMode(item.mode)}
-										className={cn(
-											"rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
-											active
-												? "bg-background text-foreground shadow-xs"
-												: "text-muted-foreground hover:text-foreground",
-										)}
-									>
-										{item.label}
-									</button>
-								);
-							})}
-						</div>
+						<>
+							<div
+								data-testid="paper-bilingual-mode-toggle"
+								role="group"
+								aria-label="双语显示模式"
+								className="inline-flex items-center rounded-lg border border-border/70 bg-muted/40 p-0.5 text-xs"
+							>
+								{(
+									[
+										{ mode: "bilingual", label: "双语", testId: "paper-mode-bilingual" },
+										{ mode: "original", label: "仅原文", testId: "paper-mode-original" },
+										{ mode: "translation", label: "仅译文", testId: "paper-mode-translation" },
+									] as const
+								).map((item) => {
+									const active = displayMode === item.mode;
+									return (
+										<button
+											key={item.mode}
+											type="button"
+											data-testid={item.testId}
+											data-mode={item.mode}
+											aria-pressed={active}
+											onClick={() => onChangeDisplayMode(item.mode)}
+											className={cn(
+												"rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
+												active
+													? "bg-background text-foreground shadow-xs"
+													: "text-muted-foreground hover:text-foreground",
+											)}
+										>
+											{item.label}
+										</button>
+									);
+								})}
+							</div>
+							{displayMode === "bilingual" && onChangeBilingualLayout && (
+								<div
+									data-testid="paper-bilingual-layout-toggle"
+									role="group"
+									aria-label="双语排版方向"
+									className="inline-flex items-center rounded-lg border border-border/70 bg-muted/40 p-0.5 text-xs"
+								>
+									{(
+										[
+											{ mode: "side-by-side", label: "左右", testId: "paper-layout-side-by-side" },
+											{ mode: "stacked", label: "上下", testId: "paper-layout-stacked" },
+										] as const
+									).map((item) => {
+										const active = bilingualLayout === item.mode;
+										return (
+											<button
+												key={item.mode}
+												type="button"
+												data-testid={item.testId}
+												data-layout-mode={item.mode}
+												aria-pressed={active}
+												onClick={() => onChangeBilingualLayout(item.mode)}
+												className={cn(
+													"rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
+													active
+														? "bg-background text-foreground shadow-xs"
+														: "text-muted-foreground hover:text-foreground",
+												)}
+											>
+												{item.label}
+											</button>
+										);
+									})}
+								</div>
+							)}
+						</>
 					)}
 
 					{onCollapseLeft && (
