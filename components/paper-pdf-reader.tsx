@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import {
 	ChevronLeftIcon,
 	ChevronRightIcon,
@@ -435,12 +435,10 @@ function PdfPageItem({
 interface PaperPdfReaderProps {
 	pdfUrl: string;
 	jumpRequest?: PdfJumpRequest | null;
-	syncScrollTarget?: PdfJumpRequest | null;
 	pdfLoader?: PdfDocumentLoader;
 	paragraphs?: ReadonlyArray<ReverseParagraphCandidate & { regions?: PaperRegion[] }>;
 	reverseLocateMode?: "direct" | "pill";
 	onReverseLocateParagraph?: (paragraph: ReverseParagraphCandidate) => void;
-	scrollContainerRef?: RefObject<HTMLDivElement | null>;
 }
 
 function findMatchedSpansOnPage(
@@ -468,23 +466,12 @@ function findMatchedSpansOnPage(
 export function PaperPdfReader({
 	pdfUrl,
 	jumpRequest,
-	syncScrollTarget,
 	pdfLoader = loadPdfDocumentWithPdfjs,
 	paragraphs,
 	reverseLocateMode = "pill",
 	onReverseLocateParagraph,
-	scrollContainerRef,
 }: PaperPdfReaderProps) {
 	const scrollerRef = useRef<HTMLDivElement | null>(null);
-	const setScrollerNode = useCallback(
-		(node: HTMLDivElement | null) => {
-			scrollerRef.current = node;
-			if (scrollContainerRef) {
-				scrollContainerRef.current = node;
-			}
-		},
-		[scrollContainerRef],
-	);
 	const [handle, setHandle] = useState<PdfDocumentHandle | null>(null);
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
@@ -771,41 +758,6 @@ export function PaperPdfReader({
 			});
 		});
 	}, [regionScrollTarget, scale]);
-
-	useEffect(() => {
-		if (!syncScrollTarget || !handle) return;
-		const total = handle.pageCount || 1;
-		const targetPage = clampPage(syncScrollTarget.page, total);
-		setCurrentPage(targetPage);
-		setVisiblePages(new Set([targetPage]));
-		setPageInput(String(targetPage));
-
-		return scheduleScroll(() => {
-			const container = scrollerRef.current;
-			if (!container) return;
-			if (syncScrollTarget.paragraphText) {
-				const found = findMatchedSpansOnPage(
-					container,
-					targetPage,
-					syncScrollTarget.paragraphText,
-					syncScrollTarget.paragraphOrderInPage,
-				);
-				if (found?.match?.matched) {
-					const firstSpan = found.spans[found.match.startSpanIndex];
-					if (firstSpan && typeof firstSpan.scrollIntoView === "function") {
-						firstSpan.scrollIntoView({ behavior: "smooth", block: "start" });
-						return;
-					}
-				}
-			}
-			const pageEl = container.querySelector(
-				`[data-testid="paper-pdf-page"][data-page-number="${targetPage}"]`,
-			) as HTMLElement | null;
-			if (pageEl && typeof pageEl.scrollIntoView === "function") {
-				pageEl.scrollIntoView({ behavior: "smooth", block: "start" });
-			}
-		});
-	}, [handle, syncScrollTarget]);
 
 	const handleTextLayerRendered = useCallback((_pageNumber: number) => {
 		setTextLayerRevision((n) => n + 1);
@@ -1113,7 +1065,7 @@ export function PaperPdfReader({
 			)}
 
 			<div
-				ref={setScrollerNode}
+				ref={scrollerRef}
 				data-testid="paper-pdf-reader"
 				className="min-h-0 flex-1 space-y-4 overflow-auto px-4 py-4"
 			>

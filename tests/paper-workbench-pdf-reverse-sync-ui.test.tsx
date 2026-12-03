@@ -1,7 +1,7 @@
 /**
  * Frontend integration tests for Ticket 04:
  * PDF -> Markdown reverse locate, selection zero-conflict guard,
- * single-view PDF pill/double-click return, and dual-source non-fighting scroll sync.
+ * single-view PDF pill/double-click return.
  */
 
 import React from "react";
@@ -193,7 +193,7 @@ function stubDocFetch(doc = SAMPLE_DOC) {
 	}) as typeof fetch;
 }
 
-describe("PaperWorkbench PDF -> Markdown reverse locate & dual scroll sync (Ticket 04)", () => {
+describe("PaperWorkbench PDF -> Markdown explicit reverse locate (Ticket 04)", () => {
 	it("in dual view, clicking a PDF paragraph span scrolls & pulses the right structured paragraph and keeps PDF highlight", async () => {
 		const env = installDom({ innerWidth: 1280 });
 		try {
@@ -503,185 +503,4 @@ describe("PaperWorkbench PDF -> Markdown reverse locate & dual scroll sync (Tick
 		}
 	});
 
-	it("in dual view, 「同步滚动」 defaults to on, persists off-state to localStorage, syncs both directions without fighting, and stops syncing when off", async () => {
-		const env = installDom({ innerWidth: 1280 });
-		try {
-			const { createRoot } = await import("react-dom/client");
-			const { PaperWorkbench } = await import("../components/paper-workbench.tsx");
-			stubDocFetch();
-
-			const scrolledTargets: Array<{ kind: "paragraph" | "pdf-span" | "pdf-page"; id: string }> = [];
-			const origScrollIntoView = env.dom.HTMLElement.prototype.scrollIntoView;
-			env.dom.HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
-				const pid = this.getAttribute("data-paper-paragraph-id");
-				if (pid) {
-					scrolledTargets.push({ kind: "paragraph", id: pid });
-					return;
-				}
-				if (this.tagName === "SPAN" && this.closest('[data-testid="paper-pdf-text-layer"]')) {
-					scrolledTargets.push({ kind: "pdf-span", id: this.textContent ?? "" });
-					return;
-				}
-				const page = this.getAttribute("data-page-number");
-				if (page && this.getAttribute("data-testid") === "paper-pdf-page") {
-					scrolledTargets.push({ kind: "pdf-page", id: page });
-				}
-			};
-
-			const rootEl = env.dom.document.getElementById("root")!;
-			const root = createRoot(rootEl);
-
-			await act(async () => {
-				root.render(
-					<PaperWorkbench
-						chatId="chat-dual-sync"
-						paperState={{
-							source: { kind: "mineru-cache", cacheKey: `${"a".repeat(64)}_standard`, label: "paper.pdf" },
-							status: "ready",
-							artifacts: { markdownPath: "/tmp/markdown.md", pdfPath: "/tmp/original.pdf" },
-						}}
-						messages={[]}
-						pdfLoader={createTextLayerPdfLoader()}
-					>
-						<div>right-pane</div>
-					</PaperWorkbench>,
-				);
-			});
-			await act(async () => {
-				await new Promise((r) => setTimeout(r, 20));
-			});
-
-			// Switch to 双源对照
-			await act(async () => {
-				(rootEl.querySelector('[data-testid="paper-view-dual"]') as HTMLButtonElement).click();
-			});
-			await act(async () => {
-				await new Promise((r) => setTimeout(r, 30));
-			});
-
-			const syncToggle = rootEl.querySelector('[data-testid="paper-dual-scroll-sync-toggle"]') as HTMLButtonElement | null;
-			assert.ok(syncToggle, "Expected 「同步滚动」 toggle in dual view");
-			assert.equal(syncToggle.getAttribute("aria-pressed"), "true", "Expected 「同步滚动」 on by default");
-
-			const structuredScroller = rootEl.querySelector('[data-testid="paper-structured-reader"]') as HTMLElement;
-			const pdfScroller = rootEl.querySelector('[data-testid="paper-pdf-reader"]') as HTMLElement;
-			assert.ok(structuredScroller);
-			assert.ok(pdfScroller);
-
-			// Mock bounding rects so p3 is at top of structuredScroller, and page 2 is at top of pdfScroller
-			structuredScroller.getBoundingClientRect = () => ({ top: 100, bottom: 700, left: 0, right: 400, width: 400, height: 600, x: 0, y: 100, toJSON: () => ({}) });
-			pdfScroller.getBoundingClientRect = () => ({ top: 100, bottom: 700, left: 0, right: 400, width: 400, height: 600, x: 0, y: 100, toJSON: () => ({}) });
-
-			const p1 = rootEl.querySelector('[data-paper-paragraph-id="p1"]') as HTMLElement;
-			const p2 = rootEl.querySelector('[data-paper-paragraph-id="p2"]') as HTMLElement;
-			const p3 = rootEl.querySelector('[data-paper-paragraph-id="p3"]') as HTMLElement;
-			const p4 = rootEl.querySelector('[data-paper-paragraph-id="p4"]') as HTMLElement;
-			p1.getBoundingClientRect = () => ({ top: -200, bottom: -100, left: 0, right: 400, width: 400, height: 100, x: 0, y: -200, toJSON: () => ({}) });
-			p2.getBoundingClientRect = () => ({ top: -90, bottom: 50, left: 0, right: 400, width: 400, height: 140, x: 0, y: -90, toJSON: () => ({}) });
-			p3.getBoundingClientRect = () => ({ top: 105, bottom: 260, left: 0, right: 400, width: 400, height: 155, x: 0, y: 105, toJSON: () => ({}) });
-			p4.getBoundingClientRect = () => ({ top: 270, bottom: 420, left: 0, right: 400, width: 400, height: 150, x: 0, y: 270, toJSON: () => ({}) });
-
-			const pdfPage1 = rootEl.querySelector('[data-testid="paper-pdf-page"][data-page-number="1"]') as HTMLElement;
-			const pdfPage2 = rootEl.querySelector('[data-testid="paper-pdf-page"][data-page-number="2"]') as HTMLElement;
-			pdfPage1.getBoundingClientRect = () => ({ top: -700, bottom: 50, left: 0, right: 400, width: 400, height: 750, x: 0, y: -700, toJSON: () => ({}) });
-			pdfPage2.getBoundingClientRect = () => ({ top: 110, bottom: 860, left: 0, right: 400, width: 400, height: 750, x: 0, y: 110, toJSON: () => ({}) });
-
-			// 1) Structured scroll -> drives PDF to p3 span, and immediate PDF scroll event during cooldown does NOT bounce back!
-			scrolledTargets.length = 0;
-			await act(async () => {
-				structuredScroller.dispatchEvent(new env.dom.window.Event("scroll"));
-			});
-			await act(async () => {
-				await new Promise((r) => setTimeout(r, 20));
-			});
-			assert.ok(
-				scrolledTargets.some((t) => t.kind === "pdf-span" && t.id.includes("Attention mechanisms")),
-				`Expected structured scroll to drive PDF to p3 span, got: ${JSON.stringify(scrolledTargets)}`,
-			);
-
-			// Simulate PDF programmatic scroll feedback firing immediately during cooldown
-			scrolledTargets.length = 0;
-			await act(async () => {
-				pdfScroller.dispatchEvent(new env.dom.window.Event("scroll"));
-			});
-			await act(async () => {
-				await new Promise((r) => setTimeout(r, 20));
-			});
-			assert.equal(scrolledTargets.length, 0, "Expected anti-fighting lock to block PDF feedback scroll during cooldown");
-
-			// Wait for cooldown to expire, then user scrolls PDF -> drives structured reader to p4
-			await act(async () => {
-				await new Promise((r) => setTimeout(r, 380));
-			});
-			scrolledTargets.length = 0;
-			await act(async () => {
-				pdfScroller.dispatchEvent(new env.dom.window.Event("scroll"));
-			});
-			await act(async () => {
-				await new Promise((r) => setTimeout(r, 20));
-			});
-			assert.ok(
-				scrolledTargets.some((t) => t.kind === "paragraph" && t.id === "p4"),
-				`Expected PDF scroll to drive structured reader to p4, got: ${JSON.stringify(scrolledTargets)}`,
-			);
-
-			// 2) Turn off 「同步滚动」 -> persists to localStorage and stops syncing
-			await act(async () => {
-				syncToggle.click();
-			});
-			assert.equal(syncToggle.getAttribute("aria-pressed"), "false");
-			assert.equal(env.storageMap.get("lh-paper-dual-scroll-sync"), "false");
-
-			await act(async () => {
-				await new Promise((r) => setTimeout(r, 380));
-			});
-			scrolledTargets.length = 0;
-			await act(async () => {
-				structuredScroller.dispatchEvent(new env.dom.window.Event("scroll"));
-				pdfScroller.dispatchEvent(new env.dom.window.Event("scroll"));
-			});
-			await act(async () => {
-				await new Promise((r) => setTimeout(r, 20));
-			});
-			assert.equal(scrolledTargets.length, 0, "Expected no sync scrolling when toggle is off");
-
-			await act(async () => {
-				root.unmount();
-			});
-
-			// 3) Remount -> persists off state from localStorage
-			const root2 = createRoot(rootEl);
-			await act(async () => {
-				root2.render(
-					<PaperWorkbench
-						chatId="chat-dual-sync"
-						paperState={{
-							source: { kind: "mineru-cache", cacheKey: `${"a".repeat(64)}_standard`, label: "paper.pdf" },
-							status: "ready",
-							artifacts: { markdownPath: "/tmp/markdown.md", pdfPath: "/tmp/original.pdf" },
-						}}
-						messages={[]}
-						pdfLoader={createTextLayerPdfLoader()}
-					>
-						<div>right-pane</div>
-					</PaperWorkbench>,
-				);
-			});
-			await act(async () => {
-				await new Promise((r) => setTimeout(r, 20));
-			});
-			await act(async () => {
-				(rootEl.querySelector('[data-testid="paper-view-dual"]') as HTMLButtonElement).click();
-			});
-			const remountToggle = rootEl.querySelector('[data-testid="paper-dual-scroll-sync-toggle"]') as HTMLButtonElement | null;
-			assert.equal(remountToggle?.getAttribute("aria-pressed"), "false");
-
-			env.dom.HTMLElement.prototype.scrollIntoView = origScrollIntoView;
-			await act(async () => {
-				root2.unmount();
-			});
-		} finally {
-			env.restore();
-		}
-	});
 });

@@ -142,7 +142,7 @@ it("retains ordinary structured reading and locates only via Alt, badge or hover
         }
     }
 });
-it("persists the autozoom preference, keeps passive sync at the current scale, and restores responsive page width", async () => {
+it("persists the autozoom preference, keeps independent scrolling at the current scale, and restores responsive page width", async () => {
     const env = installDom();
     let root: Awaited<ReturnType<typeof mountWorkbench>>["root"] | undefined;
     try {

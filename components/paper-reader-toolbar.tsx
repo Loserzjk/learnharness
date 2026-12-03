@@ -35,8 +35,6 @@ interface PaperReaderToolbarProps {
 	bilingual: boolean;
 	bilingualLayout?: BilingualLayoutMode;
 	onChangeBilingualLayout?: (layout: BilingualLayoutMode) => void;
-	dualScrollSync?: boolean;
-	onToggleDualScrollSync?: () => void;
 	onCollapseLeft?: () => void;
 	stageCollapsed?: boolean;
 	hasStageFigures?: boolean;
@@ -61,8 +59,6 @@ export function PaperReaderToolbar({
 	bilingual,
 	bilingualLayout = "side-by-side",
 	onChangeBilingualLayout,
-	dualScrollSync = true,
-	onToggleDualScrollSync,
 	onCollapseLeft,
 	stageCollapsed,
 	hasStageFigures,
@@ -290,24 +286,6 @@ export function PaperReaderToolbar({
 								</div>
 							)}
 						</>
-					)}
-
-					{viewMode === "dual" && onToggleDualScrollSync && (
-						<button
-							type="button"
-							data-testid="paper-dual-scroll-sync-toggle"
-							aria-pressed={dualScrollSync}
-							onClick={onToggleDualScrollSync}
-							title={dualScrollSync ? "已开启双源同步滚动（点击关闭）" : "已关闭双源同步滚动（点击开启）"}
-							className={cn(
-								"inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors",
-								dualScrollSync
-									? "border-primary/50 bg-primary/10 text-primary hover:bg-primary/15"
-									: "border-border/70 bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground",
-							)}
-						>
-							<span>同步滚动</span>
-						</button>
 					)}
 
 					{onCollapseLeft && (
