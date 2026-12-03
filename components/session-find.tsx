@@ -307,7 +307,7 @@ export function SessionFind({ scopeRef, scrollContextRef, paperSearch }: {
 										>
 											{match.snippet.slice(0, match.matchStart)}
 											<mark className="rounded bg-primary/25 px-0.5 font-medium text-foreground">
-												{match.snippet.slice(match.matchStart, match.matchEnd, match.messageId, match.contextOccurrence)}
+												{match.snippet.slice(match.matchStart, match.matchEnd)}
 											</mark>
 											{match.snippet.slice(match.matchEnd)}
 										</button>
