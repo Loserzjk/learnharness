@@ -50,31 +50,40 @@ export function inspectDependencyTree(directory) {
 	}
 	const installedLockPath = path.join(directory, "node_modules", ".package-lock.json");
 	const installed = readJson(installedLockPath);
-	if (!installed || typeof installed.packages !== "object" || installed.packages === null) {
-		return { ok: false, missing: ["node_modules/.package-lock.json"], mismatched: [], missingInstalledLock: true };
-	}
+	const installedPackages = installed && typeof installed.packages === "object" && installed.packages !== null
+		? installed.packages
+		: null;
+	const missingInstalledLock = installedPackages === null;
 
 	const missing = [];
 	const mismatched = [];
 
 	for (const [pkgPath, meta] of Object.entries(lock.packages)) {
 		if (!pkgPath || pkgPath === "" || !meta || typeof meta !== "object") continue;
-		const installedMeta = installed.packages[pkgPath];
+		const installedMeta = installedPackages?.[pkgPath];
 		if (installedMeta && installedMeta.version !== meta.version) {
 			mismatched.push(pkgPath);
 			continue;
 		}
 		if (!meta.optional && !meta.inBundle && !meta.devOptional && !meta.link) {
-			if (!fs.existsSync(path.join(directory, pkgPath, "package.json"))) {
+			const pkgJsonPath = path.join(directory, pkgPath, "package.json");
+			if (!fs.existsSync(pkgJsonPath)) {
 				missing.push(pkgPath);
+			} else if (missingInstalledLock && typeof meta.version === "string") {
+				const pkgJson = readJson(pkgJsonPath);
+				if (typeof pkgJson?.version === "string" && pkgJson.version !== meta.version) {
+					mismatched.push(pkgPath);
+				}
 			}
 		}
 	}
 
-	for (const [pkgPath, meta] of Object.entries(installed.packages)) {
-		if (!pkgPath || pkgPath === "" || !meta || typeof meta !== "object" || meta.link) continue;
-		if (!fs.existsSync(path.join(directory, pkgPath, "package.json")) && !missing.includes(pkgPath)) {
-			missing.push(pkgPath);
+	if (installedPackages) {
+		for (const [pkgPath, meta] of Object.entries(installedPackages)) {
+			if (!pkgPath || pkgPath === "" || !meta || typeof meta !== "object" || meta.link) continue;
+			if (!fs.existsSync(path.join(directory, pkgPath, "package.json")) && !missing.includes(pkgPath)) {
+				missing.push(pkgPath);
+			}
 		}
 	}
 
@@ -82,7 +91,7 @@ export function inspectDependencyTree(directory) {
 		ok: missing.length === 0 && mismatched.length === 0,
 		missing,
 		mismatched,
-		missingInstalledLock: false,
+		missingInstalledLock,
 	};
 }
 
@@ -95,17 +104,17 @@ export function repairDependencyTree(directory, report, { run = runNpmCommand } 
 	console.log(`[dev-preflight] repairing dependencies in ${path.basename(directory)} (${detail})`);
 
 	if (report.missingInstalledLock || report.mismatched.length > 0) {
-		run(["ci", "--no-audit", "--no-fund", "--prefer-offline"], directory);
+		run(["ci", "--no-audit", "--no-fund", "--prefer-offline", "--loglevel=error"], directory);
 		return true;
 	}
 
 	// Partial package loss (e.g. missing scoped folders after workspace sync):
 	// restore with `npm install` first so healthy packages don't all wipe/reinstall.
-	run(["install", "--no-audit", "--no-fund", "--prefer-offline"], directory);
+	run(["install", "--no-audit", "--no-fund", "--prefer-offline", "--loglevel=error"], directory);
 	const afterInstall = inspectDependencyTree(directory);
 	if (!afterInstall.ok) {
 		console.log(`[dev-preflight] falling back to clean npm ci in ${path.basename(directory)}`);
-		run(["ci", "--no-audit", "--no-fund", "--prefer-offline"], directory);
+		run(["ci", "--no-audit", "--no-fund", "--prefer-offline", "--loglevel=error"], directory);
 	}
 	return true;
 }

@@ -59,9 +59,16 @@ test("inspectDependencyTree detects healthy, missing package, missing lock, and 
 		assert.deepEqual(mismatchReport.mismatched, ["node_modules/@alloc/quick-lru"]);
 
 		fs.rmSync(path.join(root, "node_modules", ".package-lock.json"));
-		const noLockReport = inspectDependencyTree(root);
-		assert.equal(noLockReport.ok, false);
-		assert.equal(noLockReport.missingInstalledLock, true);
+		const noLockHealthyReport = inspectDependencyTree(root);
+		assert.equal(noLockHealthyReport.ok, true);
+		assert.deepEqual(noLockHealthyReport.missing, []);
+		assert.deepEqual(noLockHealthyReport.mismatched, []);
+
+		fs.rmSync(path.join(root, "node_modules", "@alloc"), { recursive: true, force: true });
+		const noLockMissingReport = inspectDependencyTree(root);
+		assert.equal(noLockMissingReport.ok, false);
+		assert.equal(noLockMissingReport.missingInstalledLock, true);
+		assert.deepEqual(noLockMissingReport.missing, ["node_modules/@alloc/quick-lru"]);
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true });
 	}
@@ -84,7 +91,9 @@ test("repairDependencyTree repairs missing packages via npm install and falls ba
 		});
 		assert.equal(repaired, true);
 		assert.equal(calls[0]?.[0], "install");
+		assert.ok(calls[0]?.includes("--loglevel=error"));
 		assert.equal(calls[1]?.[0], "ci");
+		assert.ok(calls[1]?.includes("--loglevel=error"));
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true });
 	}
