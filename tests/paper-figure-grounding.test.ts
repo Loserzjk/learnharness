@@ -1129,3 +1129,605 @@ describe("Single-flight dedup, bounded concurrency, per-page priority wait & cro
 		assert.equal(fs.existsSync(path.join(archDir, "figures.json")), false);
 	});
 });
+
+describe("Ticket 02: Paper Agent figure grounding & show_image guards", () => {
+	it("paper_outline includes canonical label, status, summary, and path from Figure Index and excludes decorative images", async () => {
+		const archive = seedArchiveWithImages({
+			title: "Outline Figure Index Paper",
+			pages: [
+				{
+					page: 1,
+					imageFiles: ["logo.png", "p1_a.png", "p1_b.png"],
+					markdown: [
+						"## 1 Results",
+						"",
+						"![](images/logo.png)",
+						"",
+						"![](images/p1_a.png)",
+						"",
+						"![](images/p1_b.png)",
+					].join("\n"),
+				},
+				{
+					page: 2,
+					imageFiles: ["uncal.png"],
+					markdown: ["## 2 Discussion", "", "![](images/uncal.png)"].join("\n"),
+				},
+			],
+		});
+
+		const artifacts = {
+			markdownPath: archive.markdownPath,
+			pagesJsonPath: archive.pagesJsonPath,
+			imagesDir: archive.imagesDir,
+			pageCount: 2,
+			tier: "standard" as const,
+			cacheKey: archive.cacheKey,
+		};
+
+		const chat = chatStore.createChat("Outline Grounding", "paper", {
+			source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "outline.pdf" },
+			status: "ready",
+			artifacts,
+		});
+
+		const { mutatePaperFigureIndex } = await import("../src/agent/subagents/paper-figures.ts");
+		await mutatePaperFigureIndex({ chatId: chat.id, artifacts, chatStore }, () => ({
+			version: 1,
+			updatedAt: new Date().toISOString(),
+			entries: {
+				"images/logo.png": {
+					id: "fig-logo",
+					page: 1,
+					path: "images/logo.png",
+					category: "decorative",
+					keys: [],
+					summary: "Journal header logo",
+					status: "verified",
+					source: "vision",
+				},
+				"images/p1_a.png": {
+					id: "fig-1d",
+					page: 1,
+					path: "images/p1_a.png",
+					category: "figure",
+					label: "Fig. 1d",
+					primaryKey: "fig:1d",
+					parentKey: "fig:1",
+					keys: ["fig:1d"],
+					summary: "Accuracy bar chart across four benchmarks",
+					status: "verified",
+					source: "vision",
+				},
+				"images/p1_b.png": {
+					id: "fig-1b",
+					page: 1,
+					path: "images/p1_b.png",
+					category: "figure",
+					label: "Fig. 1b",
+					primaryKey: "fig:1b",
+					parentKey: "fig:1",
+					keys: ["fig:1b"],
+					summary: "Encoder block diagram with residual path",
+					status: "verified",
+					source: "vision",
+				},
+			},
+			pages: {
+				"1": { page: 1, status: "completed", updatedAt: new Date().toISOString() },
+			},
+		}));
+
+		const { createPaperTools } = await import("../src/agent/tools/paper.ts");
+		const tools = createPaperTools({
+			chatId: chat.id,
+			chatStore,
+			jobStore: { list: () => [], get: () => null, create: () => { throw new Error("unused"); }, update: () => {}, delete: () => false } as never,
+			spawn: () => {},
+		});
+
+		const res = await tools.paper_outline!.execute!("tc-outline", {});
+		const text = res.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+
+		assert.ok(text.includes("Fig. 1b"), "includes canonical label Fig. 1b");
+		assert.ok(text.includes("Fig. 1d"), "includes canonical label Fig. 1d");
+		assert.ok(text.includes("verified"), "includes verification status");
+		assert.ok(text.includes("Encoder block diagram with residual path"), "includes summary");
+		assert.ok(text.includes("p1_b.png"), "includes path");
+		assert.equal(text.includes("logo.png"), false, "excludes decorative image path");
+		assert.equal(text.includes("Journal header logo"), false, "excludes decorative image summary");
+		assert.ok(text.includes("unverified"), "degrades uncalibrated page 2 figure honestly");
+		assert.ok(text.includes("uncal.png"), "includes uncalibrated figure path");
+	});
+
+	it("paper_read prioritizes and awaits in-flight page calibration, returns verified metadata, and excludes decorative images", async () => {
+		const archive = seedArchiveWithImages({
+			title: "Read Priority Wait Paper",
+			pages: [
+				{
+					page: 1,
+					imageFiles: ["p1_slow.png"],
+					markdown: ["## 1 Intro", "", "Intro text.", "", "![](images/p1_slow.png)"].join("\n"),
+				},
+				{
+					page: 2,
+					imageFiles: ["p2_logo.png", "p2_fig.png"],
+					markdown: ["## 2 Method", "", "Method text.", "", "![](images/p2_logo.png)", "", "![](images/p2_fig.png)"].join("\n"),
+				},
+			],
+		});
+		const artifacts = {
+			markdownPath: archive.markdownPath,
+			pagesJsonPath: archive.pagesJsonPath,
+			imagesDir: archive.imagesDir,
+			pageCount: 2,
+			tier: "standard" as const,
+			cacheKey: archive.cacheKey,
+		};
+		const chat = chatStore.createChat("Read Priority Wait", "paper", {
+			source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "read.pdf" },
+			status: "ready",
+			artifacts,
+		});
+
+		let releasePage1!: () => void;
+		const page1Gate = new Promise<void>((r) => {
+			releasePage1 = r;
+		});
+		const faux = createFauxCore({});
+		const seenPages: number[] = [];
+		const pageHandler = async (context: TranscriptContext) => {
+			const userMsg = context.messages.find((m) => m.role === "user")!;
+			const parts = Array.isArray(userMsg.content) ? userMsg.content : [];
+			const text = parts
+				.filter((p): p is { type: "text"; text: string } => p.type === "text")
+				.map((p) => p.text)
+				.join("\n");
+			const page = Number.parseInt(/Target page:\s*(\d+)/.exec(text)![1]!, 10);
+			seenPages.push(page);
+			if (page === 1) {
+				await page1Gate;
+				return fauxAssistantMessage([
+					fauxText(
+						JSON.stringify({
+							figures: [{ path: "images/p1_slow.png", category: "figure", label: "Fig. 1", summary: "Slow intro figure", status: "verified" }],
+						}),
+					),
+				]);
+			}
+			return fauxAssistantMessage([
+				fauxText(
+					JSON.stringify({
+						figures: [
+							{ path: "images/p2_logo.png", category: "decorative", summary: "Publisher badge", status: "verified" },
+							{ path: "images/p2_fig.png", category: "figure", label: "Fig. 2a", summary: "Pipeline overview diagram", status: "verified" },
+						],
+					}),
+				),
+			]);
+		};
+		faux.setResponses([pageHandler, pageHandler]);
+		paperFigureVisionEngineOverride.current = async () => ({
+			ok: true,
+			engine: { model: faux.getModel(), streamFn: faux.streamSimple, level: "off" },
+			modelId: "faux:vision",
+			tier: "vision",
+		});
+
+		const { loadPaperDocument } = await import("../src/agent/tools/paper-document.ts");
+		const { startPaperFigureCalibration, waitForPaperFigureCalibrationIdle, readPaperFigureIndex } = await import("../src/agent/subagents/paper-figures.ts");
+		const doc = await loadPaperDocument(artifacts);
+		// Start background calibration with maxConcurrency=1 so page 1 is running and page 2 is queued
+		const started = await startPaperFigureCalibration({ chatId: chat.id, artifacts, chatStore }, doc, { maxConcurrency: 1 });
+		assert.equal(started.started, true, `expected calibration to start, got: ${JSON.stringify(started.snapshot)}`);
+
+		const { createPaperTools } = await import("../src/agent/tools/paper.ts");
+		const tools = createPaperTools({
+			chatId: chat.id,
+			chatStore,
+			jobStore: { list: () => [], get: () => null, create: () => { throw new Error("unused"); }, update: () => {}, delete: () => false } as never,
+			spawn: () => {},
+		});
+
+		// Release page 1 shortly after calling paper_read(page 2)
+		setTimeout(() => releasePage1(), 30);
+		const res = await tools.paper_read!.execute!("tc-read", { pageStart: 2, pageEnd: 2 });
+		const idxAfter = await readPaperFigureIndex({ chatId: chat.id, artifacts, chatStore });
+		assert.equal(idxAfter?.pages["2"]?.status, "completed", `page 2 status: ${JSON.stringify(idxAfter?.pages["2"])}`);
+		const text = res.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+
+		const figuresFooter = text.split("\n---\n")[1] ?? "";
+		assert.ok(text.includes("Method text."));
+		assert.ok(figuresFooter.includes("Fig. 2a"), `includes calibrated label Fig. 2a, got:\n${text}`);
+		assert.ok(figuresFooter.includes("verified"), "includes verified status");
+		assert.ok(figuresFooter.includes("Pipeline overview diagram"), "includes visual summary");
+		assert.ok(figuresFooter.includes("p2_fig.png"), "includes path");
+		assert.equal(figuresFooter.includes("p2_logo.png"), false, "excludes decorative logo from Figures footer");
+		assert.equal(figuresFooter.includes("Publisher badge"), false, "excludes decorative summary");
+
+		await waitForPaperFigureCalibrationIdle({ chatId: chat.id, artifacts });
+	});
+
+	it("show_image supports figureId/label resolution, rejects decorative images, enforces Guard 1 conflict block with correction, and Guard 2 range/parent rules", async () => {
+		const archive = seedArchiveWithImages({
+			title: "Show Image Guards 1 & 2",
+			pages: [
+				{
+					page: 1,
+					imageFiles: ["logo.png", "fig1a.png", "fig1b.png", "fig1d.png", "fig5df.png"],
+					markdown: [
+						"![](images/logo.png)",
+						"![](images/fig1a.png)",
+						"![](images/fig1b.png)",
+						"![](images/fig1d.png)",
+						"![](images/fig5df.png)",
+					].join("\n\n"),
+				},
+			],
+		});
+		const artifacts = {
+			markdownPath: archive.markdownPath,
+			pagesJsonPath: archive.pagesJsonPath,
+			imagesDir: archive.imagesDir,
+			pageCount: 1,
+			tier: "standard" as const,
+			cacheKey: archive.cacheKey,
+		};
+		const chat = chatStore.createChat("Guards 1 & 2", "paper", {
+			source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "guards12.pdf" },
+			status: "ready",
+			artifacts,
+		});
+
+		const { mutatePaperFigureIndex } = await import("../src/agent/subagents/paper-figures.ts");
+		await mutatePaperFigureIndex({ chatId: chat.id, artifacts, chatStore }, () => ({
+			version: 1,
+			updatedAt: new Date().toISOString(),
+			entries: {
+				"images/logo.png": {
+					id: "fig_logo",
+					page: 1,
+					path: "images/logo.png",
+					category: "decorative",
+					keys: [],
+					summary: "Journal header logo",
+					status: "verified",
+					source: "vision",
+				},
+				"images/fig1a.png": {
+					id: "fig_1a_id",
+					page: 1,
+					path: "images/fig1a.png",
+					category: "figure",
+					label: "Fig. 1a",
+					primaryKey: "fig:1a",
+					parentKey: "fig:1",
+					keys: ["fig:1a"],
+					summary: "Overall system input",
+					status: "verified",
+					source: "vision",
+				},
+				"images/fig1b.png": {
+					id: "fig_1b_id",
+					page: 1,
+					path: "images/fig1b.png",
+					category: "figure",
+					label: "Fig. 1b",
+					primaryKey: "fig:1b",
+					parentKey: "fig:1",
+					keys: ["fig:1b"],
+					summary: "Encoder block diagram",
+					status: "verified",
+					source: "vision",
+				},
+				"images/fig1d.png": {
+					id: "fig_1d_id",
+					page: 1,
+					path: "images/fig1d.png",
+					category: "figure",
+					label: "Fig. 1d",
+					primaryKey: "fig:1d",
+					parentKey: "fig:1",
+					keys: ["fig:1d"],
+					summary: "Accuracy comparison bar chart",
+					status: "verified",
+					source: "vision",
+				},
+				"images/fig5df.png": {
+					id: "fig_5df_id",
+					page: 1,
+					path: "images/fig5df.png",
+					category: "figure",
+					label: "Fig. 5d–f",
+					primaryKey: "fig:5d-f",
+					parentKey: "fig:5",
+					keys: ["fig:5d-f", "fig:5d", "fig:5e", "fig:5f"],
+					summary: "Ablation spectra d to f",
+					status: "verified",
+					source: "vision",
+				},
+			},
+			pages: {
+				"1": { page: 1, status: "completed", updatedAt: new Date().toISOString() },
+			},
+		}));
+
+		const { createPaperTools } = await import("../src/agent/tools/paper.ts");
+		const tools = createPaperTools({
+			chatId: chat.id,
+			chatStore,
+			jobStore: { list: () => [], get: () => null, create: () => { throw new Error("unused"); }, update: () => {}, delete: () => false } as never,
+			spawn: () => {},
+		});
+
+		// 1. Resolve by canonical label via figureId
+		const resById = await tools.show_image!.execute!("tc-1", { figureId: "Fig. 1d", caption: "Fig. 1d 准确率" });
+		assert.equal(Boolean(resById.isError), false, "figureId resolution succeeds");
+		assert.ok((resById.details as { path: string; snapshotId: string }).path.endsWith("fig1d.png"));
+		assert.ok((resById.details as { snapshotId: string }).snapshotId);
+
+		const snapshotsBeforeBlocked = Object.keys(chatStore.getChat(chat.id)?.imageSnapshots ?? {}).length;
+
+		// 2. Decorative guard
+		const resDeco = await tools.show_image!.execute!("tc-2", { path: path.join(archive.imagesDir, "logo.png"), caption: "Logo" });
+		assert.equal(resDeco.isError, true, "decorative image is rejected");
+		const decoText = resDeco.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+		assert.ok(decoText.toLowerCase().includes("decorative"), "mentions decorative");
+
+		// 3. Guard 1: mismatch conflict hard block + corrective guidance
+		const resConflict = await tools.show_image!.execute!("tc-3", {
+			path: path.join(archive.imagesDir, "fig1b.png"),
+			caption: "图 1d 准确率对比",
+		});
+		assert.equal(resConflict.isError, true, "mismatched figure caption is rejected");
+		const conflictText = resConflict.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+		assert.ok(conflictText.includes("Fig. 1b"), "explains actual label Fig. 1b");
+		assert.ok(conflictText.includes("Encoder block diagram"), "explains actual summary");
+		assert.ok(conflictText.includes("fig1d.png"), "suggests correct path for Fig. 1d");
+		assert.ok(conflictText.includes("Accuracy comparison bar chart"), "includes correct summary for Fig. 1d");
+
+		// Ensure blocked calls did not persist snapshots
+		assert.equal(Object.keys(chatStore.getChat(chat.id)?.imageSnapshots ?? {}).length, snapshotsBeforeBlocked);
+
+		// 4. Guard 2a: multi-panel range inclusion
+		const resRange = await tools.show_image!.execute!("tc-4", {
+			path: path.join(archive.imagesDir, "fig5df.png"),
+			caption: "图 5e 光谱对比",
+		});
+		assert.equal(Boolean(resRange.isError), false, "multi-panel range inclusion is allowed");
+
+		// 5. Guard 2b: parent-only soft hint
+		const resParent = await tools.show_image!.execute!("tc-5", {
+			path: path.join(archive.imagesDir, "fig1a.png"),
+			caption: "Fig. 1 整体示意图",
+		});
+		assert.equal(Boolean(resParent.isError), false, "parent-only citation on single subpanel is allowed");
+		const parentText = resParent.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+		assert.ok(parentText.includes("Fig. 1a") || parentText.includes("1a"), "includes soft hint to mention subpanel 1a");
+	});
+
+	it("show_image Guard 3 blocks unverified/uncertain images until inspected via read or paper_render_page on vision models, allows with honest PDF hint on text-only models, and preserves Markdown export", async () => {
+		const archive = seedArchiveWithImages({
+			title: "Guard 3 Inspect-Before-Show Paper",
+			withPdf: true,
+			pages: [
+				{ page: 1, imageFiles: ["uncal1.png"], markdown: "![](images/uncal1.png)\n\nText 1." },
+				{ page: 2, imageFiles: ["uncert2.png"], markdown: "![](images/uncert2.png)\n\nText 2." },
+			],
+		});
+		const artifacts = {
+			markdownPath: archive.markdownPath,
+			pagesJsonPath: archive.pagesJsonPath,
+			imagesDir: archive.imagesDir,
+			pdfPath: archive.pdfPath,
+			pageCount: 2,
+			tier: "standard" as const,
+			cacheKey: archive.cacheKey,
+		};
+
+		// Vision-capable session
+		const visionChat = chatStore.createChat("Guard 3 Vision", "paper", {
+			source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "g3v.pdf" },
+			status: "ready",
+			artifacts,
+		});
+		const { mutatePaperFigureIndex } = await import("../src/agent/subagents/paper-figures.ts");
+		await mutatePaperFigureIndex({ chatId: visionChat.id, artifacts, chatStore }, () => ({
+			version: 1,
+			updatedAt: new Date().toISOString(),
+			entries: {
+				"images/uncert2.png": {
+					id: "fig_uncert2",
+					page: 2,
+					path: "images/uncert2.png",
+					category: "figure",
+					label: "Fig. 2",
+					primaryKey: "fig:2",
+					keys: ["fig:2"],
+					summary: "Uncertain noisy plot",
+					status: "uncertain",
+					source: "vision",
+				},
+			},
+			pages: {
+				"2": { page: 2, status: "completed", updatedAt: new Date().toISOString() },
+			},
+		}));
+
+		const fauxVision = createFauxCore({});
+		const visionModel = { ...fauxVision.getModel(), input: ["text", "image"] as ("text" | "image")[] };
+		const { createPaperTools } = await import("../src/agent/tools/paper.ts");
+		const visionTools = createPaperTools(
+			{
+				chatId: visionChat.id,
+				chatStore,
+				jobStore: { list: () => [], get: () => null, create: () => { throw new Error("unused"); }, update: () => {}, delete: () => false } as never,
+				spawn: () => {},
+			},
+			undefined,
+			visionModel,
+		);
+
+		// Unverified on page 1 -> blocked before read/render
+		const blockedUnverified = await visionTools.show_image!.execute!("tc-u1", {
+			path: path.join(archive.imagesDir, "uncal1.png"),
+			caption: "Fig. 1",
+		});
+		assert.equal(blockedUnverified.isError, true, "unverified image blocked before read/render");
+		const blockedText = blockedUnverified.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+		assert.ok(blockedText.includes("read") || blockedText.includes("paper_render_page"), "instructs AI to inspect first");
+
+		// Inspect uncal1.png via read -> now show_image succeeds
+		await visionTools.read!.execute!("tc-r1", { path: path.join(archive.imagesDir, "uncal1.png") });
+		const allowedAfterRead = await visionTools.show_image!.execute!("tc-u2", {
+			path: path.join(archive.imagesDir, "uncal1.png"),
+			caption: "Fig. 1",
+		});
+		assert.equal(Boolean(allowedAfterRead.isError), false, "unverified image allowed after read");
+
+		// Uncertain on page 2 -> blocked before read/render
+		const blockedUncertain = await visionTools.show_image!.execute!("tc-u3", {
+			path: path.join(archive.imagesDir, "uncert2.png"),
+			caption: "Fig. 2",
+		});
+		assert.equal(blockedUncertain.isError, true, "uncertain image blocked before read/render");
+
+		// Render page 2 via paper_render_page -> now show_image succeeds
+		headlessOverride.current = makeFakeHeadless([]);
+		await visionTools.paper_render_page!.execute!("tc-rp2", { pages: [2] });
+		const allowedAfterRender = await visionTools.show_image!.execute!("tc-u4", {
+			path: path.join(archive.imagesDir, "uncert2.png"),
+			caption: "Fig. 2",
+		});
+		assert.equal(Boolean(allowedAfterRender.isError), false, "uncertain image allowed after paper_render_page");
+
+		// Text-only session -> not blocked, returns honest PDF verification hint
+		const textChat = chatStore.createChat("Guard 3 TextOnly", "paper", {
+			source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "g3t.pdf" },
+			status: "ready",
+			artifacts,
+		});
+		const textModel = { ...fauxVision.getModel(), input: ["text"] as ("text" | "image")[] };
+		const textTools = createPaperTools(
+			{
+				chatId: textChat.id,
+				chatStore,
+				jobStore: { list: () => [], get: () => null, create: () => { throw new Error("unused"); }, update: () => {}, delete: () => false } as never,
+				spawn: () => {},
+			},
+			undefined,
+			textModel,
+		);
+		const textAllowed = await textTools.show_image!.execute!("tc-t1", {
+			path: path.join(archive.imagesDir, "uncal1.png"),
+			caption: "Fig. 1",
+		});
+		assert.equal(Boolean(textAllowed.isError), false, "text-only model is not blocked on unverified image");
+		const textHint = textAllowed.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+		assert.ok(textHint.includes("Page 1") || textHint.includes("PDF"), "includes honest PDF page cross-check hint");
+	});
+
+	it("Paper Agent prompt includes Figure Index guidance, agent recovers from Guard 1 mismatch, Markdown export stays compatible, and Teach show_image is unaffected", async () => {
+		const archive = seedArchiveWithImages({
+			title: "End-to-End Paper Grounding",
+			pages: [
+				{
+					page: 1,
+					imageFiles: ["fig1b.png", "fig1d.png"],
+					markdown: "![](images/fig1b.png)\n\n![](images/fig1d.png)",
+				},
+			],
+		});
+		const artifacts = {
+			markdownPath: archive.markdownPath,
+			pagesJsonPath: archive.pagesJsonPath,
+			imagesDir: archive.imagesDir,
+			pageCount: 1,
+			tier: "standard" as const,
+			cacheKey: archive.cacheKey,
+		};
+		const chat = chatStore.createChat("E2E Paper Grounding", "paper", {
+			source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "e2e.pdf" },
+			status: "ready",
+			artifacts,
+		});
+		const { mutatePaperFigureIndex } = await import("../src/agent/subagents/paper-figures.ts");
+		await mutatePaperFigureIndex({ chatId: chat.id, artifacts, chatStore }, () => ({
+			version: 1,
+			updatedAt: new Date().toISOString(),
+			entries: {
+				"images/fig1b.png": {
+					id: "fig_1b",
+					page: 1,
+					path: "images/fig1b.png",
+					category: "figure",
+					label: "Fig. 1b",
+					primaryKey: "fig:1b",
+					parentKey: "fig:1",
+					keys: ["fig:1b"],
+					summary: "Architecture diagram",
+					status: "verified",
+					source: "vision",
+				},
+				"images/fig1d.png": {
+					id: "fig_1d",
+					page: 1,
+					path: "images/fig1d.png",
+					category: "figure",
+					label: "Fig. 1d",
+					primaryKey: "fig:1d",
+					parentKey: "fig:1",
+					keys: ["fig:1d"],
+					summary: "Benchmark chart",
+					status: "verified",
+					source: "vision",
+				},
+			},
+			pages: { "1": { page: 1, status: "completed", updatedAt: new Date().toISOString() } },
+		}));
+
+		const { createPaperAgent } = await import("../src/agent/teacher-agent.ts");
+		const { fauxToolCall } = await import("@earendil-works/pi-ai");
+		const faux = createFauxCore({});
+		faux.setResponses([
+			fauxAssistantMessage([fauxToolCall("show_image", { path: path.join(archive.imagesDir, "fig1b.png"), caption: "Fig. 1d Benchmark" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("show_image", { path: path.join(archive.imagesDir, "fig1d.png"), caption: "Fig. 1d Benchmark" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxText("已展示 Fig. 1d。")]),
+		]);
+
+		const agent = createPaperAgent(
+			{
+				chatId: chat.id,
+				chatStore,
+				jobStore: { list: () => [], get: () => null, create: () => { throw new Error("unused"); }, update: () => {}, delete: () => false } as never,
+				spawn: () => {},
+			},
+			{ engine: { model: faux.getModel(), streamFn: faux.streamSimple, level: "off" } },
+		);
+
+		assert.ok(agent.state.systemPrompt.includes("Figure Index"), "Paper system prompt mentions Figure Index");
+		assert.ok(agent.state.systemPrompt.includes("decorative"), "Paper system prompt warns against decorative images");
+
+		await agent.prompt("讲解 Fig. 1d");
+		const toolResults = agent.state.messages.filter((m) => m.role === "toolResult");
+		assert.equal(toolResults.length, 2);
+		assert.equal(toolResults[0]!.isError, true, "first mismatched show_image is blocked");
+		assert.equal(toolResults[1]!.isError, false, "corrected show_image succeeds");
+
+		// Markdown export compatibility
+		const { sessionMarkdown } = await import("../src/core/session-markdown.ts");
+		const exportedMd = sessionMarkdown(agent.state.messages as unknown as Parameters<typeof sessionMarkdown>[0], { title: chat.title });
+		assert.ok(exportedMd.includes("Fig. 1d Benchmark"), "Markdown export preserves show_image caption");
+		assert.ok(exportedMd.includes("fig1d.png"), "Markdown export preserves show_image path");
+
+		// Non-paper (Teach) show_image remains unaffected
+		const { createShowImageTool } = await import("../src/agent/tools/show-image.ts");
+		const teachChat = chatStore.createChat("Teach Chat");
+		const teachShowImage = createShowImageTool({ chatId: teachChat.id, chatStore });
+		const teachRes = await teachShowImage.execute!("tc-teach", {
+			path: path.join(archive.imagesDir, "fig1b.png"),
+			caption: "Fig. 1d",
+		});
+		assert.equal(Boolean(teachRes.isError), false, "Teach mode show_image is completely unaffected");
+	});
+});

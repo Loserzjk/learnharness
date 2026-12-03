@@ -1,7 +1,17 @@
+import * as path from "node:path";
 import { Type } from "typebox";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { PaperArtifacts, PaperOutlineSection } from "../../core/contracts.ts";
 import { createPaperOutline, PaperOutlineError } from "../../core/paper-outline.ts";
+import {
+	comparePaperFigures,
+	fusePaperFiguresWithIndex,
+	matchFigureClaim,
+	parseFigureReference,
+	type PaperDocumentFigureItem,
+	type PaperFigureEntry,
+	type PaperFigureIndex,
+} from "../../core/paper-figures.ts";
 import type { EnabledTools } from "../../core/pending.ts";
 import type { ChatStore, JobStore } from "../../core/ports.ts";
 import {
@@ -15,6 +25,11 @@ import { invalidInputResult, questionResult, runWithAbortGuard, serverExecute } 
 import { filterEnabledTools } from "../../core/pending.ts";
 import { isMineruPdfPath } from "../../core/mineru.ts";
 import { resolveMineruArchiveArtifacts } from "../subagents/mineru.ts";
+import {
+	readPaperFigureIndex,
+	waitForPageCalibration,
+	type PaperFigureTarget,
+} from "../subagents/paper-figures.ts";
 import { resolveSourcePath } from "./fs-shared.ts";
 import {
 	loadPaperDocument,
@@ -38,13 +53,15 @@ import {
 	quizMechanics,
 	withoutMechanics,
 } from "../tools.ts";
-import { createShowImageTool } from "./show-image.ts";
+import { loadLearnerImage } from "./learner-image.ts";
+import type { ShowImageDetails } from "../../core/contracts.ts";
 
 export { loadPaperDocument, type PaperDocumentIndex, type PaperIndexedSection, type PaperParagraph };
 
 export interface PaperToolContext {
 	chatId: string;
-	chatStore: Pick<ChatStore, "getChat" | "saveImageSnapshot" | "savePaperState">;
+	chatStore: Pick<ChatStore, "getChat" | "saveImageSnapshot" | "savePaperState"> &
+		Partial<Pick<ChatStore, "updatePaperFigureIndex">>;
 	jobStore: JobStore;
 	spawn: JobToolContext["spawn"];
 	searchAvailable?: JobToolContext["searchAvailable"];
@@ -52,6 +69,100 @@ export interface PaperToolContext {
 
 const DEFAULT_MAX_CHARS = 12_000;
 const HARD_MAX_CHARS = 24_000;
+const FIGURE_CALIBRATION_WAIT_MS = 15_000;
+
+function normalizeFsKey(filePath: string): string {
+	const resolved = path.resolve(filePath);
+	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+const sessionVisualInspection = new Map<string, { imagePaths: Set<string>; pages: Set<number> }>();
+
+function getSessionInspection(chatId: string): { imagePaths: Set<string>; pages: Set<number> } {
+	let entry = sessionVisualInspection.get(chatId);
+	if (!entry) {
+		entry = { imagePaths: new Set<string>(), pages: new Set<number>() };
+		sessionVisualInspection.set(chatId, entry);
+	}
+	return entry;
+}
+
+function figureTargetFor(ctx: PaperToolContext, artifacts: PaperArtifacts): PaperFigureTarget {
+	const record = ctx.chatStore.getChat(ctx.chatId);
+	return {
+		chatId: ctx.chatId,
+		artifacts,
+		...(record?.settings ? { chatSettings: record.settings } : {}),
+		chatStore: {
+			getChat: (id) => ctx.chatStore.getChat(id),
+			updatePaperFigureIndex: (id, index) => ctx.chatStore.updatePaperFigureIndex?.(id, index ?? null) ?? null,
+		},
+	};
+}
+
+function resolvePaperImageAbsolutePath(artifacts: PaperArtifacts, relPath: string): string {
+	const cleaned = relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+	const imagesDir = artifacts.imagesDir ? resolveSourcePath(artifacts.imagesDir) : undefined;
+	const markdownDir = path.dirname(resolveSourcePath(artifacts.markdownPath));
+	const candidate =
+		imagesDir && cleaned.startsWith("images/")
+			? path.join(imagesDir, cleaned.slice("images/".length))
+			: path.isAbsolute(relPath)
+				? relPath
+				: path.resolve(markdownDir, cleaned);
+	return resolveSourcePath(candidate);
+}
+
+interface ResolvedPaperFigureItem {
+	item: PaperDocumentFigureItem;
+	absPath: string;
+	entry?: PaperFigureEntry;
+}
+
+function buildFusedFigureLookup(
+	artifacts: PaperArtifacts,
+	doc: PaperDocumentIndex,
+	figureIndex: PaperFigureIndex | null,
+) {
+	const fused = fusePaperFiguresWithIndex(doc.figures, figureIndex, (rel) => rel);
+	const byAbsPath = new Map<string, ResolvedPaperFigureItem>();
+	const decorativeAbsPaths = new Set<string>();
+	const allMainItems: ResolvedPaperFigureItem[] = [];
+
+	const register = (item: PaperDocumentFigureItem, isDecorative: boolean) => {
+		let absPath: string;
+		try {
+			absPath = resolvePaperImageAbsolutePath(artifacts, item.path);
+		} catch {
+			return;
+		}
+		const entry = figureIndex?.entries[item.path];
+		const resolved: ResolvedPaperFigureItem = { item, absPath, ...(entry ? { entry } : {}) };
+		byAbsPath.set(normalizeFsKey(absPath), resolved);
+		if (isDecorative) {
+			decorativeAbsPaths.add(normalizeFsKey(absPath));
+		} else {
+			allMainItems.push(resolved);
+		}
+	};
+
+	for (const group of fused.figures) {
+		for (const item of group.items) register(item, false);
+	}
+	for (const item of fused.ignoredFigures) {
+		register(item, true);
+	}
+
+	return { byAbsPath, decorativeAbsPaths, allMainItems, fused };
+}
+
+function formatPaperFigureLine(resolved: ResolvedPaperFigureItem): string {
+	const { item, absPath } = resolved;
+	const label = item.label ?? (item.category === "unnumbered" ? "Unnumbered" : "Uncalibrated");
+	const desc = item.summary || item.caption;
+	const descPart = desc ? ` | "${desc}"` : "";
+	return `[${label} | ${item.status} | id:${item.id}${descPart}] ${absPath}`;
+}
 
 function requireReadyPaperArtifacts(ctx: PaperToolContext): PaperArtifacts {
 	const record = ctx.chatStore.getChat(ctx.chatId);
@@ -119,6 +230,197 @@ const paperAdvanceSectionInput = Type.Object({
 	action: Type.Optional(Type.Union([Type.Literal("enter"), Type.Literal("complete")], { description: "'enter' (default) sets this section as current; 'complete' marks it visited." })),
 });
 
+const paperShowImageInput = Type.Object({
+	path: Type.Optional(
+		Type.String({ minLength: 1, description: "Path to the image file (from paper_outline / paper_read, or learner filesystem)" }),
+	),
+	figureId: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description: "Canonical figure ID (e.g. 'fig_...') or figure label/key (e.g. 'Fig. 1d', 'fig:1d') from the Figure Index.",
+		}),
+	),
+	caption: Type.Optional(Type.String({ description: "One short line shown under the image" })),
+});
+
+function resolveByFigureId(
+	rawId: string,
+	lookup: ReturnType<typeof buildFusedFigureLookup>,
+): ResolvedPaperFigureItem | undefined {
+	const trimmed = rawId.trim();
+	const parsed = parseFigureReference(trimmed);
+	const allItems = [...lookup.byAbsPath.values()];
+	const matches = (item: PaperDocumentFigureItem): boolean => {
+		if (item.id === trimmed) return true;
+		if (item.primaryKey === trimmed || item.keys.includes(trimmed)) return true;
+		if (parsed && (item.primaryKey === parsed.primaryKey || item.keys.includes(parsed.primaryKey))) return true;
+		if (item.label && item.label.toLowerCase() === trimmed.toLowerCase()) return true;
+		return false;
+	};
+	return allItems.find((r) => r.item.category !== "decorative" && matches(r.item)) ?? allItems.find((r) => matches(r.item));
+}
+
+function createPaperShowImageTool(
+	ctx: PaperToolContext,
+	model?: ReadModel,
+): AgentTool<typeof paperShowImageInput> {
+	return {
+		name: "show_image",
+		label: "show_image",
+		description:
+			"Show a paper figure or learner image file (jpg, png, gif, webp, bmp) in the lesson as-is, with an optional caption. " +
+			"In paper mode, prefer passing a verified path or figureId/label from paper_outline or paper_read; mismatched figure labels or decorative images are blocked.",
+		parameters: paperShowImageInput,
+		execute: async (_toolCallId, rawInput, signal) => {
+			const input = rawInput as { path?: string; figureId?: string; caption?: string };
+			return runWithAbortGuard("show_image", async (toolSignal) => {
+				const trimmedPath = input.path?.trim();
+				const trimmedFigureId = input.figureId?.trim();
+				if (!trimmedPath && !trimmedFigureId) {
+					return { content: [{ type: "text", text: "Provide either `path` or `figureId`." }], isError: true, details: null };
+				}
+
+				const artifacts = requireReadyPaperArtifacts(ctx);
+				const doc = await loadPaperDocument(artifacts);
+				const target = figureTargetFor(ctx, artifacts);
+				let figureIndex = await readPaperFigureIndex(target);
+				let lookup = buildFusedFigureLookup(artifacts, doc, figureIndex);
+
+				let resolvedAbsPath: string;
+				let resolvedFigure: ResolvedPaperFigureItem | undefined;
+
+				if (trimmedFigureId) {
+					const matched = resolveByFigureId(trimmedFigureId, lookup);
+					if (!matched) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: `No figure in the Figure Index matched "${trimmedFigureId}". Call paper_outline or paper_read to inspect available figures.`,
+								},
+							],
+							isError: true,
+							details: null,
+						};
+					}
+					resolvedAbsPath = matched.absPath;
+					resolvedFigure = matched;
+				} else {
+					try {
+						resolvedAbsPath = resolvePaperImageAbsolutePath(artifacts, trimmedPath!);
+					} catch {
+						resolvedAbsPath = resolveSourcePath(trimmedPath!);
+					}
+					resolvedFigure = lookup.byAbsPath.get(normalizeFsKey(resolvedAbsPath));
+				}
+
+				const notes: string[] = [];
+				if (resolvedFigure) {
+					await waitForPageCalibration(target, doc, resolvedFigure.item.page, {
+						signal: toolSignal,
+						timeoutMs: FIGURE_CALIBRATION_WAIT_MS,
+						startIfNeeded: false,
+					});
+					toolSignal.throwIfAborted();
+
+					figureIndex = await readPaperFigureIndex(target);
+					lookup = buildFusedFigureLookup(artifacts, doc, figureIndex);
+					resolvedFigure = lookup.byAbsPath.get(normalizeFsKey(resolvedAbsPath)) ?? resolvedFigure;
+
+					if (resolvedFigure.item.category === "decorative") {
+						return {
+							content: [
+								{
+									type: "text",
+									text: `Blocked: "${resolvedFigure.item.path}" is classified as decorative (${resolvedFigure.item.summary || "journal logo or badge"}) and must not be shown as a paper figure.`,
+								},
+							],
+							isError: true,
+							details: null,
+						};
+					}
+
+					const trimmedCaption = input.caption?.trim();
+					if (trimmedCaption && resolvedFigure.item.status === "verified") {
+						const claim = matchFigureClaim(trimmedCaption, resolvedFigure.item);
+						if (claim.kind === "conflict") {
+							const correctMatch =
+								lookup.allMainItems.find(
+									(m) => m.item.status === "verified" && m.item.keys.includes(claim.primaryClaimedKey),
+								) ?? lookup.allMainItems.find((m) => m.item.keys.includes(claim.primaryClaimedKey));
+							const actualLabel =
+								resolvedFigure.item.label ?? resolvedFigure.item.primaryKey ?? "another figure";
+							const actualDesc = resolvedFigure.item.summary ? ` ("${resolvedFigure.item.summary}")` : "";
+							const correction = correctMatch
+								? ` Correct match for "${claim.primaryClaimedLabel}": ${formatPaperFigureLine(correctMatch)}. Re-call show_image with that path or figureId.`
+								: ` No figure matching "${claim.primaryClaimedLabel}" was found in the Figure Index; check paper_outline or paper_read.`;
+							return {
+								content: [
+									{
+										type: "text",
+										text: `Blocked: caption claims "${claim.primaryClaimedLabel}", but "${resolvedAbsPath}" is verified as ${actualLabel}${actualDesc}.${correction}`,
+									},
+								],
+								isError: true,
+								details: null,
+							};
+						}
+						if (claim.kind === "parent_only") {
+							const actualLabel = resolvedFigure.item.label ?? claim.actualLabel ?? "a single subpanel";
+							notes.push(
+								`Note: This image only shows ${actualLabel} (not the full ${trimmedCaption}). Explicitly state the specific subpanel (${actualLabel}) in your explanation.`,
+							);
+						}
+					}
+
+					if (resolvedFigure.item.status !== "verified") {
+						const supportsVision = model ? model.input.includes("image") : false;
+						if (supportsVision) {
+							const inspected = getSessionInspection(ctx.chatId);
+							const seenImage = inspected.imagePaths.has(normalizeFsKey(resolvedAbsPath));
+							const seenPage = inspected.pages.has(resolvedFigure.item.page);
+							if (!seenImage && !seenPage) {
+								const renderHint = doc.hasPdf ? ` or \`paper_render_page\` (page ${resolvedFigure.item.page})` : "";
+								return {
+									content: [
+										{
+											type: "text",
+											text: `Blocked: "${resolvedFigure.item.path}" (Page ${resolvedFigure.item.page}) has status "${resolvedFigure.item.status}" in the Figure Index. Inspect it first using \`read\` (${resolvedAbsPath})${renderHint} before calling \`show_image\`.`,
+										},
+									],
+									isError: true,
+									details: null,
+								};
+							}
+						} else {
+							notes.push(
+								`Note: This figure (Page ${resolvedFigure.item.page}) has status "${resolvedFigure.item.status}" and the current model cannot visually inspect images. Remind the learner to cross-check against Page ${resolvedFigure.item.page} of the archived original PDF.`,
+							);
+						}
+					}
+				}
+
+				const image = await loadLearnerImage(resolvedAbsPath, toolSignal);
+				ctx.chatStore.saveImageSnapshot(ctx.chatId, image.snapshotId, image);
+				const trimmed = input.caption?.trim();
+				const details: ShowImageDetails = {
+					path: image.path,
+					...(trimmed ? { caption: trimmed } : {}),
+					mimeType: image.mimeType,
+					snapshotId: image.snapshotId,
+					width: image.width,
+					height: image.height,
+				};
+				const confirm = `Shown to the learner: ${image.path} (${image.width}×${image.height}).`;
+				return {
+					content: [{ type: "text", text: notes.length > 0 ? `${confirm}\n${notes.join("\n")}` : confirm }],
+					details,
+				};
+			}, signal);
+		},
+	};
+}
+
 function sectionIdProblem(ctx: Pick<PaperToolContext, "chatId" | "chatStore">, sectionId: string): string | null {
 	const record = ctx.chatStore.getChat(ctx.chatId);
 	const known = record?.paper?.outline?.sections.map((s) => s.id) ?? [];
@@ -175,6 +477,8 @@ export function createPaperTools(
 		execute: serverExecute("paper_outline", paperOutlineInput, async () => {
 			const artifacts = requireReadyPaperArtifacts(ctx);
 			const doc = await loadPaperDocument(artifacts);
+			const figureIndex = await readPaperFigureIndex(figureTargetFor(ctx, artifacts));
+			const lookup = buildFusedFigureLookup(artifacts, doc, figureIndex);
 			const lines = [
 				`Title: ${doc.title}`,
 				`Pages: ${doc.pageCount}`,
@@ -189,10 +493,38 @@ export function createPaperTools(
 			} else {
 				for (const sec of doc.sections) {
 					const indent = "  ".repeat(Math.max(0, sec.depth - 1));
-					const imgNote = sec.images.length > 0 ? ` | images: ${sec.images.join(", ")}` : "";
+					const sectionFigures: ResolvedPaperFigureItem[] = [];
+					for (const imgPath of sec.images) {
+						const key = normalizeFsKey(imgPath);
+						if (lookup.decorativeAbsPaths.has(key)) continue;
+						const resolved = lookup.byAbsPath.get(key);
+						if (resolved) {
+							sectionFigures.push(resolved);
+						} else {
+							sectionFigures.push({
+								absPath: imgPath,
+								item: {
+									id: "",
+									page: sec.pageStart,
+									path: imgPath,
+									assetUrl: imgPath,
+									caption: "",
+									summary: "",
+									keys: [],
+									category: "figure",
+									status: "unverified",
+									source: "heuristic",
+								},
+							});
+						}
+					}
+					sectionFigures.sort((a, b) => comparePaperFigures(a.item, b.item));
 					lines.push(
-						`${indent}- [${sec.id}] ${sec.title} (pp. ${sec.pageStart}-${sec.pageEnd}, p${sec.paragraphStart}..p${sec.paragraphEnd}${imgNote})`,
+						`${indent}- [${sec.id}] ${sec.title} (pp. ${sec.pageStart}-${sec.pageEnd}, p${sec.paragraphStart}..p${sec.paragraphEnd})`,
 					);
+					for (const fig of sectionFigures) {
+						lines.push(`${indent}  - Figure: ${formatPaperFigureLine(fig)}`);
+					}
 				}
 			}
 			return { text: lines.join("\n"), details: { title: doc.title, pageCount: doc.pageCount, sectionCount: doc.sections.length } };
@@ -207,7 +539,7 @@ export function createPaperTools(
 			"Returns exact text with [pN | Page M] anchors and image paths suitable for show_image.",
 		parameters: paperReadInput,
 		executionMode: "sequential",
-		execute: serverExecute("paper_read", paperReadInput, async (input) => {
+		execute: serverExecute("paper_read", paperReadInput, async (input, { signal }) => {
 			const artifacts = requireReadyPaperArtifacts(ctx);
 			const doc = await loadPaperDocument(artifacts);
 			let selected = doc.paragraphs;
@@ -235,6 +567,7 @@ export function createPaperTools(
 			const cap = Math.min(input.maxChars ?? DEFAULT_MAX_CHARS, HARD_MAX_CHARS);
 			const chunks: string[] = [];
 			const images = new Set<string>();
+			const imagePages = new Set<number>();
 			let usedChars = 0;
 			let lastIncluded = selected[0]!.index - 1;
 			let truncated = false;
@@ -248,12 +581,61 @@ export function createPaperTools(
 				chunks.push(formatted);
 				usedChars += formatted.length + 2;
 				lastIncluded = p.index;
-				for (const img of p.images) images.add(img);
+				if (p.images.length > 0) {
+					imagePages.add(p.page);
+					for (const img of p.images) images.add(img);
+				}
 			}
 
+			const target = figureTargetFor(ctx, artifacts);
+			for (const page of imagePages) {
+				signal?.throwIfAborted();
+				await waitForPageCalibration(target, doc, page, {
+					signal,
+					timeoutMs: FIGURE_CALIBRATION_WAIT_MS,
+					startIfNeeded: false,
+				});
+				signal?.throwIfAborted();
+			}
+
+			const figureIndex = await readPaperFigureIndex(target);
+			const lookup = buildFusedFigureLookup(artifacts, doc, figureIndex);
+			const nonDecorativeFigures: ResolvedPaperFigureItem[] = [];
+			const nonDecorativePaths: string[] = [];
+			for (const imgPath of images) {
+				const key = normalizeFsKey(imgPath);
+				if (lookup.decorativeAbsPaths.has(key)) continue;
+				nonDecorativePaths.push(imgPath);
+				const resolved = lookup.byAbsPath.get(key);
+				if (resolved) {
+					nonDecorativeFigures.push(resolved);
+				} else {
+					nonDecorativeFigures.push({
+						absPath: imgPath,
+						item: {
+							id: "",
+							page: 1,
+							path: imgPath,
+							assetUrl: imgPath,
+							caption: "",
+							summary: "",
+							keys: [],
+							category: "figure",
+							status: "unverified",
+							source: "heuristic",
+						},
+					});
+				}
+			}
+			nonDecorativeFigures.sort((a, b) => comparePaperFigures(a.item, b.item));
+
 			const footer: string[] = [];
-			if (images.size > 0) {
-				footer.push(`Images in this range (pass to show_image): ${[...images].join(", ")}`);
+			if (nonDecorativeFigures.length > 0) {
+				footer.push(
+					`Figures in this range (pass path or figureId to show_image):\n${nonDecorativeFigures
+						.map((f) => `  - ${formatPaperFigureLine(f)}`)
+						.join("\n")}`,
+				);
 			}
 			if (truncated) {
 				footer.push(`Truncated at p${lastIncluded}; call paper_read with paragraphStart=${lastIncluded + 1} to continue.`);
@@ -266,7 +648,7 @@ export function createPaperTools(
 					firstParagraph: selected[0]!.index,
 					lastParagraph: lastIncluded,
 					truncated,
-					images: [...images],
+					images: nonDecorativePaths,
 				},
 			};
 		}),
@@ -460,6 +842,7 @@ export function createPaperTools(
 								toolSignal.throwIfAborted();
 								if (processed.ok) {
 									images.push({ type: "image", data: processed.data, mimeType: processed.mimeType });
+									getSessionInspection(ctx.chatId).pages.add(page.page);
 									if (processed.hints.length > 0) notes.push(`Page ${page.page}: ${processed.hints.join("; ")}`);
 								} else {
 									notes.push(`Page ${page.page}: ${processed.message}`);
@@ -587,11 +970,13 @@ export function createPaperTools(
 				paper_set_outline,
 				paper_advance_section,
 				ask_user_question: askUserQuestionTool,
-				read: model ? createReadTool(model) : readTool,
+				read: createReadTool(model, {
+					onImageRead: (abs) => getSessionInspection(ctx.chatId).imagePaths.add(normalizeFsKey(abs)),
+				}),
 				ls: lsTool,
 				find: findTool,
 				grep: grepTool,
-				show_image: createShowImageTool(ctx),
+				show_image: createPaperShowImageTool(ctx, model),
 				...paperJobTools,
 			},
 			withoutMechanics(enabled),
