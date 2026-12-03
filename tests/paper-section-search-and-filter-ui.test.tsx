@@ -482,6 +482,23 @@ describe("Paper directory filter & cross-section search UI (Ticket 05)", () => {
 		}
 	});
 
+	it("locates the selected one of identical matches in different messages", async () => {
+		const env = installDom();
+		restoreDom = env.restore;
+		const paperState = makeSectionedPaper("overview");
+		paperState.sections!["method-encoder"]!.messages = [makeMsg("first-identical", "assistant", "Identical attention passage."), makeMsg("second-identical", "assistant", "Identical attention passage.")];
+		installFetchMock(paperState);
+		const container = env.dom.document.getElementById("root")!;
+		const root = await mountChat(container, { chatId: "paper_sec_search", title: "Test Paper", kind: "paper", initialPaper: paperState, initialMessages: paperState.sections!.overview!.messages });
+		try {
+			await act(async () => { (container.querySelector('[data-testid="paper-section-find-trigger"]') as HTMLButtonElement).click(); });
+			await act(async () => { setInputValue(container.querySelector('[data-testid="session-find"] input') as HTMLInputElement, "attention"); });
+			await act(async () => { (container.querySelector('[data-testid="session-find-match-method-encoder-1"]') as HTMLButtonElement).click(); });
+			const range = [...env.highlights.get("lh-session-find-active")!.ranges][0] as Range;
+			assert.equal(range.startContainer.parentElement?.closest("[data-source-message-id]")?.getAttribute("data-source-message-id"), "second-identical");
+		} finally { await act(async () => { root.unmount(); }); }
+	});
+
 	it("locates a result by context when an unrelated question title repeats the query", async () => {
 		const env = installDom();
 		restoreDom = env.restore;

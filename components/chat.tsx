@@ -2225,6 +2225,7 @@ export function Chat({
 										    Rendered WITHOUT the Message wrapper — that is the bubble. */
 											<div
 										data-testid="user-message"
+										data-source-message-id={m.id}
 										data-older-transcript-row={mi < newestTurnFrom ? "" : undefined}
 										/* THE DOCUMENT, ALL-IN (owner rounds two+three, 2026-10-07):
 										    no chat side — the user message is a full-width card-color
@@ -2326,7 +2327,7 @@ export function Chat({
 														// transcript; answered ones render as graded records.
 														if (part.state === "output-available") {
 															return (
-																<AnsweredCard key={pi} answer={part.output as QuestionAnswerData} input={part.input} toolCallId={part.toolCallId} />
+																<div key={pi} data-source-message-id={part.sourceMessageId}><AnsweredCard answer={part.output as QuestionAnswerData} input={part.input} toolCallId={part.toolCallId} /></div>
 															);
 														}
 														return null;
@@ -2334,7 +2335,7 @@ export function Chat({
 													default: {
 														// Built-in presentation stays authoritative; plugin renderers
 														// extend only the generic native-tool fallback slot.
-														if (part.type.startsWith("tool-")) return <ToolPartRenderer key={pi} part={part} />;
+														if (part.type.startsWith("tool-")) return <div key={pi} data-source-message-id={part.sourceMessageId}><ToolPartRenderer part={part} /></div>;
 														return null;
 													}
 												}

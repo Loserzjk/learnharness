@@ -39,6 +39,8 @@ export function stepSessionMatch(index: number, count: number, direction: 1 | -1
 export interface PaperSectionSearchMatch {
 	sectionId: string;
 	matchIndexInSection: number;
+	messageId: string;
+	contextOccurrence: number;
 	snippet: string;
 	matchStart: number;
 	matchEnd: number;
@@ -96,14 +98,19 @@ function extractAnsweredQuestionVisibleSegments(out: string[], result: ToolResul
 /** Extract only learner-visible prose, excerpts, and visible question/answer
  *  text from a section's native messages. Never exposes thinking blocks,
  *  internal tool arguments/results, or unanswered check-question answers. */
-function extractSearchableSectionSegments(messages: readonly LhMessage[]): string[] {
+function extractSearchableSectionSegments(messages: readonly LhMessage[]): Array<{ text: string; messageId: string }> {
 	if (messages.length === 0) return [];
-	const out: string[] = [];
+	const segments: Array<{ text: string; messageId: string }> = [];
+	const callOwners = new Map<string, string>();
+	for (const message of messages) if (message.role === "assistant") {
+		for (const block of message.content) if (block.type === "toolCall") callOwners.set(block.id, message.id);
+	}
 	const failedOutputs = failedOutputCallIds(messages);
 	const openQuestions = new Set(questionCallsOf(messages).filter((c) => c.status === "answerable").map((c) => c.toolCallId));
 
 	for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
 		const m = messages[messageIndex]!;
+		const out: string[] = [];
 		if (m.role === "user") {
 			for (const text of userFacingTextOf(m.content)) pushCleanSegment(out, text);
 		} else if (m.role === "assistant") {
@@ -139,8 +146,9 @@ function extractSearchableSectionSegments(messages: readonly LhMessage[]): strin
 				extractAnsweredQuestionVisibleSegments(out, result);
 			}
 		}
+		for (const text of out) segments.push({ text, messageId: m.role === "toolResult" ? (callOwners.get(m.toolCallId) ?? m.id) : m.id });
 	}
-	return out;
+	return segments;
 }
 
 const SNIPPET_BEFORE = 32;
@@ -180,12 +188,18 @@ export function searchPaperSectionThreads(params: {
 		if (segments.length === 0) continue;
 
 		const matches: PaperSectionSearchMatch[] = [];
+		const occurrences = new Map<string, number>();
 		for (const segment of segments) {
-			for (const m of findSessionTextMatches(segment, query)) {
-				const { snippet, matchStart, matchEnd } = buildSnippet(segment, m.start, m.end);
+			for (const m of findSessionTextMatches(segment.text, query)) {
+				const { snippet, matchStart, matchEnd } = buildSnippet(segment.text, m.start, m.end);
+				const occurrenceKey = JSON.stringify([segment.messageId, snippet, matchStart]);
+				const contextOccurrence = occurrences.get(occurrenceKey) ?? 0;
+				occurrences.set(occurrenceKey, contextOccurrence + 1);
 				matches.push({
 					sectionId: entry.id,
 					matchIndexInSection: matches.length,
+					messageId: segment.messageId,
+					contextOccurrence,
 					snippet,
 					matchStart,
 					matchEnd,

@@ -148,7 +148,7 @@ export function SessionFind({ scopeRef, scrollContextRef, paperSearch }: {
 			let shouldScroll = selectFirst;
 			let scrollBehavior: ScrollBehavior = "instant";
 			if (pending && pending.sectionId === activeSectionId && ranges.length > 0) {
-				index = bestSessionRangeIndex(ranges, pending.match.snippet, pending.match.matchStart, pending.match.matchEnd);
+				index = bestSessionRangeIndex(ranges, pending.match.snippet, pending.match.matchStart, pending.match.matchEnd, pending.match.messageId, pending.match.contextOccurrence);
 				pendingCrossJumpRef.current = null;
 				shouldScroll = true;
 				scrollBehavior = "smooth";
@@ -204,7 +204,7 @@ export function SessionFind({ scopeRef, scrollContextRef, paperSearch }: {
 		if (sectionId === paperSearch.activeSectionId) {
 			const ranges = rangesRef.current;
 			if (!ranges.length) return;
-			const index = bestSessionRangeIndex(ranges, match.snippet, match.matchStart, match.matchEnd);
+			const index = bestSessionRangeIndex(ranges, match.snippet, match.matchStart, match.matchEnd, match.messageId, match.contextOccurrence);
 			indexRef.current = index;
 			identityRef.current = ranges[index] ? sessionRangeIdentity(ranges[index]!) : null;
 			setResult({ index, count: ranges.length });
@@ -307,7 +307,7 @@ export function SessionFind({ scopeRef, scrollContextRef, paperSearch }: {
 										>
 											{match.snippet.slice(0, match.matchStart)}
 											<mark className="rounded bg-primary/25 px-0.5 font-medium text-foreground">
-												{match.snippet.slice(match.matchStart, match.matchEnd)}
+												{match.snippet.slice(match.matchStart, match.matchEnd, match.messageId, match.contextOccurrence)}
 											</mark>
 											{match.snippet.slice(match.matchEnd)}
 										</button>
