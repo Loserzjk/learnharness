@@ -794,3 +794,18 @@ body {
 .lh-pdf-paragraph-pulse {
 	box-shadow: 0 0 0 2px color-mix(in oklab, var(--primary) 42%, transparent);
 }
+
+.lh-pdf-region {
+	position: absolute;
+	border: 2px solid color-mix(in oklab, var(--primary) 70%, transparent);
+	background: color-mix(in oklab, var(--primary) 12%, transparent);
+	border-radius: 2px;
+}
+.lh-pdf-region-pulse { animation: lh-pdf-region-pulse 800ms ease-out 2; }
+@keyframes lh-pdf-region-pulse {
+	from { box-shadow: 0 0 0 5px color-mix(in oklab, var(--primary) 35%, transparent); }
+	to { box-shadow: 0 0 0 0 transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+	.lh-pdf-region-pulse { animation: none; }
+}

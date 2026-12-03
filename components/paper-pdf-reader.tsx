@@ -15,6 +15,7 @@ import {
 	type ParagraphOrderInPage,
 	type ReverseParagraphCandidate,
 } from "@/components/paper-pdf-text-matcher";
+import type { PaperRegion } from "@/src/core";
 import { cn } from "@/lib/utils";
 
 export interface PdfPageSize {
@@ -42,6 +43,7 @@ export interface PdfDocumentHandle {
 export type PdfDocumentLoader = (url: string) => Promise<PdfDocumentHandle> | PdfDocumentHandle;
 
 export interface PdfJumpRequest {
+	regions?: PaperRegion[];
 	page: number;
 	nonce: number;
 	paragraphId?: string;
@@ -55,9 +57,27 @@ const MAX_SCALE = 3.0;
 const SCALE_STEP = 0.2;
 const DEFAULT_PAGE_WIDTH = 612;
 const DEFAULT_PAGE_HEIGHT = 792;
+const AUTO_ZOOM_STORAGE_KEY = "lh-paper-pdf-auto-zoom";
 
 function clampScale(value: number): number {
 	return Math.round(Math.min(MAX_SCALE, Math.max(MIN_SCALE, value)) * 100) / 100;
+}
+
+// Fit the primary region while retaining readable context and avoiding tiny redraws.
+function regionScale(
+	region: PaperRegion,
+	size: PdfPageSize,
+	width: number,
+	height: number,
+	current: number,
+): number {
+	const boxWidth = (region.bbox[2] - region.bbox[0]) * size.width;
+	const boxHeight = (region.bbox[3] - region.bbox[1]) * size.height;
+	if (boxWidth <= 0 || boxHeight <= 0 || width <= 48 || height <= 48) return current;
+	const widthScale = (width - 48) * 0.85 / boxWidth;
+	const heightScale = (height - 48) / boxHeight;
+	const target = Math.round(Math.min(2.8, Math.max(1, Math.min(widthScale, heightScale))) * 100) / 100;
+	return Math.abs(target - current) / current < 0.15 ? current : target;
 }
 
 function clampPage(page: number, total: number): number {
@@ -214,6 +234,8 @@ function PdfPageItem({
 	scale,
 	renderEnabled,
 	isLocated,
+	regions,
+	regionPulse,
 	onTextLayerRendered,
 	onPageBlankClick,
 	onTextLayerClick,
@@ -224,6 +246,8 @@ function PdfPageItem({
 	scale: number;
 	renderEnabled: boolean;
 	isLocated: boolean;
+	regions: PaperRegion[];
+	regionPulse: boolean;
 	onTextLayerRendered?: (pageNumber: number) => void;
 	onPageBlankClick?: (pageNumber: number) => void;
 	onTextLayerClick?: (pageNumber: number, clickedSpanIndex: number, spans: HTMLElement[]) => void;
@@ -348,12 +372,29 @@ function PdfPageItem({
 			</header>
 
 			<div
+				data-testid="paper-pdf-surface"
 				className="relative overflow-hidden rounded-xs bg-white shadow-xs"
 				style={{ width: `${scaledWidth}px`, height: `${scaledHeight}px` }}
 			>
+				{renderEnabled && <canvas ref={canvasRef} data-testid="paper-pdf-canvas" className="block" />}
+				<div className="pointer-events-none absolute inset-0" aria-hidden="true">
+					{regions.map((region, index) => (
+						<div
+							key={`${region.blockIndex}-${index}`}
+							data-testid="paper-pdf-region"
+							data-region-pulse={regionPulse ? "true" : undefined}
+							className={cn("lh-pdf-region", regionPulse && "lh-pdf-region-pulse")}
+							style={{
+								left: `${region.bbox[0] * 100}%`,
+								top: `${region.bbox[1] * 100}%`,
+								width: `${(region.bbox[2] - region.bbox[0]) * 100}%`,
+								height: `${(region.bbox[3] - region.bbox[1]) * 100}%`,
+							}}
+						/>
+					))}
+				</div>
 				{renderEnabled && (
 					<>
-						<canvas ref={canvasRef} data-testid="paper-pdf-canvas" className="block" />
 						<div
 							ref={textLayerRef}
 							data-testid="paper-pdf-text-layer"
@@ -441,18 +482,35 @@ export function PaperPdfReader({
 	const [reloadNonce, setReloadNonce] = useState(0);
 
 	const [scale, setScale] = useState(1);
+	const [autoZoom, setAutoZoom] = useState(() => {
+		try {
+			return localStorage.getItem(AUTO_ZOOM_STORAGE_KEY) !== "false";
+		} catch {
+			return true;
+		}
+	});
+	const autoZoomRef = useRef(autoZoom);
+	const [regionScrollTarget, setRegionScrollTarget] = useState<PdfJumpRequest | null>(null);
+	const regionJumpRevisionRef = useRef(0);
 	const [fitWidthMode, setFitWidthMode] = useState(true);
 	const [currentPage, setCurrentPage] = useState(1);
 	const [visiblePages, setVisiblePages] = useState<ReadonlySet<number>>(() => new Set([1]));
 	const [pageInput, setPageInput] = useState("1");
 	const [locatedPage, setLocatedPage] = useState<number | null>(null);
 	const [activeParagraphTarget, setActiveParagraphTarget] = useState<PdfJumpRequest | null>(null);
+	const [activeRegions, setActiveRegions] = useState<PaperRegion[]>([]);
+	const [regionPulse, setRegionPulse] = useState(false);
 	const [textLayerRevision, setTextLayerRevision] = useState(0);
 	const [fallbackNotice, setFallbackNotice] = useState<{ page: number; message: string } | null>(null);
 	const [pendingReverseTarget, setPendingReverseTarget] = useState<ReverseParagraphCandidate | null>(null);
 	const lastPulsedNonceRef = useRef<number | null>(null);
 	const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const fitWidthRevisionRef = useRef(0);
+
+	const cancelRegionScroll = useCallback(() => {
+		regionJumpRevisionRef.current++;
+		setRegionScrollTarget(null);
+	}, []);
 
 	const clearParagraphHighlights = useCallback(() => {
 		const container = scrollerRef.current;
@@ -594,13 +652,14 @@ export function PaperPdfReader({
 		const onWheel = (event: WheelEvent) => {
 			if (!(event.ctrlKey || event.metaKey) || event.deltaY === 0) return;
 			event.preventDefault();
+			cancelRegionScroll();
 			fitWidthRevisionRef.current++;
 			setFitWidthMode(false);
 			setScale((value) => clampScale(value + (event.deltaY < 0 ? SCALE_STEP : -SCALE_STEP)));
 		};
 		container.addEventListener("wheel", onWheel, { passive: false });
 		return () => container.removeEventListener("wheel", onWheel);
-	}, [handle]);
+	}, [cancelRegionScroll, handle]);
 
 	const scrollToPage = useCallback(
 		(targetPage: number, highlight: boolean) => {
@@ -635,7 +694,40 @@ export function PaperPdfReader({
 
 	useEffect(() => {
 		if (!jumpRequest || !handle) return;
+		const revision = ++regionJumpRevisionRef.current;
 		setPendingReverseTarget(null);
+		setActiveRegions(jumpRequest.regions ?? []);
+		if (jumpRequest.regions?.length) {
+			setActiveParagraphTarget(null);
+			setFallbackNotice(null);
+			clearParagraphHighlights();
+			setRegionPulse(true);
+			if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
+			pulseTimerRef.current = setTimeout(() => setRegionPulse(false), 1600);
+			const primary = jumpRequest.regions[0]!;
+			setCurrentPage(primary.page);
+			setPageInput(String(primary.page));
+			setLocatedPage(primary.page);
+			setVisiblePages(new Set([primary.page]));
+			const prepare = async () => {
+				try {
+					const size = await handle.getPageSize(primary.page);
+					if (revision !== regionJumpRevisionRef.current) return;
+					const container = scrollerRef.current;
+					if (autoZoomRef.current && container) {
+						fitWidthRevisionRef.current++;
+						setFitWidthMode(false);
+						setScale((current) => regionScale(primary, size, container.clientWidth, container.clientHeight, current));
+					}
+					setRegionScrollTarget(jumpRequest);
+				} catch {
+					if (revision === regionJumpRevisionRef.current) scrollToPage(primary.page, true);
+				}
+			};
+			void prepare();
+			return () => { regionJumpRevisionRef.current++; };
+		}
+		setRegionScrollTarget(null);
 		if (jumpRequest.paragraphText) {
 			setActiveParagraphTarget(jumpRequest);
 			setFallbackNotice(null);
@@ -646,6 +738,26 @@ export function PaperPdfReader({
 		clearParagraphHighlights();
 		return scrollToPage(jumpRequest.page, true);
 	}, [clearParagraphHighlights, handle, jumpRequest, scrollToPage]);
+
+	useEffect(() => {
+		const primary = regionScrollTarget?.regions?.[0];
+		if (!primary) return;
+		return scheduleScroll(() => {
+			const container = scrollerRef.current;
+			const surface = container?.querySelector(`[data-testid="paper-pdf-page"][data-page-number="${primary.page}"] [data-testid="paper-pdf-surface"]`) as HTMLElement | null;
+			if (!container || !surface) return;
+			const rect = surface.getBoundingClientRect();
+			const viewport = container.getBoundingClientRect();
+			const [x0, y0, x1, y1] = primary.bbox;
+			const boxHeight = (y1 - y0) * rect.height;
+			const centerY = Math.max(container.clientHeight / 3, boxHeight / 2 + 24);
+			container.scrollTo?.({
+				left: Math.max(0, container.scrollLeft + rect.left - viewport.left + (x0 + x1) / 2 * rect.width - container.clientWidth / 2),
+				top: Math.max(0, container.scrollTop + rect.top - viewport.top + (y0 + y1) / 2 * rect.height - centerY),
+				behavior: "smooth",
+			});
+		});
+	}, [regionScrollTarget, scale]);
 
 	useEffect(() => {
 		if (!syncScrollTarget || !handle) return;
@@ -687,6 +799,10 @@ export function PaperPdfReader({
 	}, []);
 
 	const handlePageBlankClick = useCallback(() => {
+		regionJumpRevisionRef.current++;
+		setRegionScrollTarget(null);
+		setActiveRegions([]);
+		setRegionPulse(false);
 		setActiveParagraphTarget(null);
 		setFallbackNotice(null);
 		setPendingReverseTarget(null);
@@ -872,9 +988,32 @@ export function PaperPdfReader({
 				<div className="flex items-center gap-1">
 					<button
 						type="button"
+						data-testid="paper-pdf-auto-zoom"
+						aria-pressed={autoZoom}
+						onClick={() => {
+							const next = !autoZoom;
+							autoZoomRef.current = next;
+							setAutoZoom(next);
+							try {
+								localStorage.setItem(AUTO_ZOOM_STORAGE_KEY, String(next));
+							} catch {
+								/* storage unavailable */
+							}
+						}}
+						className={cn(
+							"rounded px-2 py-0.5 text-[11px] font-medium",
+							autoZoom ? "bg-primary/10 text-primary" : "text-muted-foreground hover:bg-muted",
+						)}
+					>
+						自动放大
+					</button>
+					<button
+						type="button"
 						data-testid="paper-pdf-zoom-out"
 						disabled={!handle || scale <= MIN_SCALE}
 						onClick={() => {
+							cancelRegionScroll();
+							fitWidthRevisionRef.current++;
 							setFitWidthMode(false);
 							setScale((s) => clampScale(s - SCALE_STEP));
 						}}
@@ -897,6 +1036,8 @@ export function PaperPdfReader({
 						data-testid="paper-pdf-zoom-in"
 						disabled={!handle || scale >= MAX_SCALE}
 						onClick={() => {
+							cancelRegionScroll();
+							fitWidthRevisionRef.current++;
 							setFitWidthMode(false);
 							setScale((s) => clampScale(s + SCALE_STEP));
 						}}
@@ -913,10 +1054,11 @@ export function PaperPdfReader({
 						aria-pressed={fitWidthMode}
 						disabled={!handle}
 						onClick={() => {
+							cancelRegionScroll();
 							setFitWidthMode(true);
 							void computeFitWidthScale();
 						}}
-						title="适合宽度"
+						title={fitWidthMode ? "适合宽度" : "恢复适合页宽"}
 						className={cn(
 							"inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition-colors",
 							fitWidthMode
@@ -925,7 +1067,7 @@ export function PaperPdfReader({
 						)}
 					>
 						<MaximizeIcon className="size-3" />
-						<span>适合宽度</span>
+						<span>{fitWidthMode ? "适合宽度" : "恢复适合页宽"}</span>
 					</button>
 				</div>
 			</div>
@@ -949,7 +1091,7 @@ export function PaperPdfReader({
 			<div
 				ref={setScrollerNode}
 				data-testid="paper-pdf-reader"
-				className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4"
+				className="min-h-0 flex-1 space-y-4 overflow-auto px-4 py-4"
 			>
 				{loading && (
 					<div className="py-12 text-center text-sm text-muted-foreground">正在加载原版 PDF…</div>
@@ -980,6 +1122,8 @@ export function PaperPdfReader({
 							scale={scale}
 							renderEnabled={[...visiblePages].some((visible) => Math.abs(visible - pageNumber) <= 2)}
 							isLocated={locatedPage === pageNumber}
+							regions={activeRegions.filter((region) => region.page === pageNumber)}
+							regionPulse={regionPulse}
 							onTextLayerRendered={handleTextLayerRendered}
 							onPageBlankClick={handlePageBlankClick}
 							onTextLayerClick={handleTextLayerClick}
