@@ -86,7 +86,11 @@ export function PaperInlineAnchorChip(props: AnchorSpanProps) {
 			title={previewText}
 			disabled={!figure}
 			onClick={() => {
-				if (figure) workbench.pinFigure(figure);
+				if (workbench.openFigureByKey && figKey) {
+					workbench.openFigureByKey(figKey);
+				} else if (figure) {
+					workbench.pinFigure(figure);
+				}
 			}}
 			className={cn(
 				"mx-0.5 inline-flex items-center gap-1 rounded border px-1.5 py-0.5 align-baseline font-mono text-[0.78em] font-medium leading-none transition-colors",

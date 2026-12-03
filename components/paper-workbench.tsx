@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeftIcon, LocateFixedIcon, PanelLeftOpenIcon } from "lucide-react";
 import type { LhViewMessage, PaperSessionState, TutorCitation } from "@/src/core";
-import { messageAnchorId } from "@/src/core";
+import { comparePaperFigures, messageAnchorId } from "@/src/core";
 import {
 	PaperWorkbenchContext,
 	extractParagraphTurnMapFromUiMessages,
@@ -111,6 +111,7 @@ interface PaperWorkbenchProps {
 	rightOverlay?: ReactNode;
 	pdfLoader?: PdfDocumentLoader;
 	rightScrollElement?: HTMLElement | null;
+	calibrationPollIntervalMs?: number;
 	onRegisterLeftPane?: (element: HTMLElement | null) => void;
 	onRegisterCitationLocator?: (locator: ((citation: TutorCitation) => boolean) | null) => void;
 }
@@ -123,6 +124,7 @@ export function PaperWorkbench({
 	rightOverlay,
 	pdfLoader,
 	rightScrollElement,
+	calibrationPollIntervalMs = 1500,
 	onRegisterLeftPane,
 	onRegisterCitationLocator,
 }: PaperWorkbenchProps) {
@@ -218,6 +220,29 @@ export function PaperWorkbench({
 			cancelled = true;
 		};
 	}, [chatId, artifactKey, fetchNonce]);
+
+	useEffect(() => {
+		if (doc?.figureCalibration?.status !== "running") return;
+		let cancelled = false;
+		const timer = setTimeout(() => {
+			fetch(`/api/chats/${encodeURIComponent(chatId)}/paper/document`)
+				.then(async (res) => {
+					if (!res.ok) return null;
+					return (await res.json()) as PaperDocumentPayload;
+				})
+				.then((payload) => {
+					if (cancelled || !payload) return;
+					setDoc(payload);
+				})
+				.catch(() => {
+					// Silent background poll: preserve current view on transient errors
+				});
+		}, Math.max(20, calibrationPollIntervalMs));
+		return () => {
+			cancelled = true;
+			clearTimeout(timer);
+		};
+	}, [calibrationPollIntervalMs, chatId, doc?.figureCalibration]);
 
 	useEffect(() => {
 		setSplitPercent(
@@ -407,38 +432,58 @@ export function PaperWorkbench({
 		[splitPercent],
 	);
 
-	const figurePageLookup = useMemo(() => {
-		const byPath = new Map<string, number>();
-		const byBase = new Map<string, number>();
+	const figureDocLookup = useMemo(() => {
+		const byPath = new Map<string, PaperDocumentFigure>();
+		const byBase = new Map<string, PaperDocumentFigure>();
 		for (const group of doc?.figures ?? []) {
 			for (const item of group.items) {
 				const norm = item.path.replace(/\\/g, "/");
-				byPath.set(norm, item.page);
+				byPath.set(norm, item);
 				const base = norm.split("/").pop();
-				if (base && !byBase.has(base)) byBase.set(base, item.page);
+				if (base && !byBase.has(base)) byBase.set(base, item);
 			}
 		}
 		return { byPath, byBase };
 	}, [doc?.figures]);
 
+	const resolveDocFigure = useCallback(
+		(fig: PaperStageFigure): PaperDocumentFigure | undefined => {
+			const norm = fig.path.replace(/\\/g, "/");
+			if (figureDocLookup.byPath.has(norm)) return figureDocLookup.byPath.get(norm);
+			const base = norm.split("/").pop();
+			return base ? figureDocLookup.byBase.get(base) : undefined;
+		},
+		[figureDocLookup],
+	);
+
 	const resolveFigurePage = useCallback(
 		(fig: PaperStageFigure): number | undefined => {
 			if (typeof fig.page === "number" && fig.page > 0) return fig.page;
-			const norm = fig.path.replace(/\\/g, "/");
-			if (figurePageLookup.byPath.has(norm)) return figurePageLookup.byPath.get(norm);
-			const base = norm.split("/").pop();
-			return base ? figurePageLookup.byBase.get(base) : undefined;
+			return resolveDocFigure(fig)?.page;
 		},
-		[figurePageLookup],
+		[resolveDocFigure],
 	);
 
 	const enrichedStageQueue = useMemo(
 		() =>
 			stageQueue.map((fig) => {
-				const page = resolveFigurePage(fig);
-				return page && page !== fig.page ? { ...fig, page } : fig;
+				const docItem = resolveDocFigure(fig);
+				if (!docItem) return fig;
+				return {
+					...fig,
+					page: fig.page && fig.page > 0 ? fig.page : docItem.page,
+					label: docItem.label ?? fig.label,
+					summary: docItem.summary ?? fig.summary,
+					caption: docItem.summary || docItem.caption || fig.caption,
+					status: docItem.status ?? fig.status,
+					source: docItem.source ?? fig.source,
+					category: docItem.category ?? fig.category,
+					primaryKey: docItem.primaryKey ?? fig.primaryKey,
+					parentKey: docItem.parentKey ?? fig.parentKey,
+					keys: docItem.keys ?? fig.keys,
+				};
 			}),
-		[resolveFigurePage, stageQueue],
+		[resolveDocFigure, stageQueue],
 	);
 
 	const jumpToNarrowPaperFromChat = useCallback(() => {
@@ -659,13 +704,39 @@ export function PaperWorkbench({
 		[handleToggleCollapse, jumpToNarrowPaperFromChat, leftCollapsed],
 	);
 
+	const pinFigureGroup = useCallback(
+		(figures: ReadonlyArray<PaperStageFigure>) => {
+			if (figures.length === 0) return;
+			const groupIds = new Set(figures.map((f) => f.id));
+			setStageQueue((prev) => {
+				const remaining = prev.filter((f) => !groupIds.has(f.id));
+				return [...remaining, ...figures];
+			});
+			setActiveFigureId(figures[0]!.id);
+			setStageCollapsed(false);
+			setQueuedNotice(null);
+			if (leftCollapsed) {
+				handleToggleCollapse(false);
+			}
+			jumpToNarrowPaperFromChat();
+		},
+		[handleToggleCollapse, jumpToNarrowPaperFromChat, leftCollapsed],
+	);
+
 	const handlePinCatalogFigure = useCallback(
 		(fig: PaperDocumentFigure) => {
 			pinFigure({
 				id: `catalog:${fig.id}`,
 				path: fig.path,
-				caption: fig.caption,
+				caption: fig.summary || fig.caption,
+				summary: fig.summary,
 				label: fig.label,
+				primaryKey: fig.primaryKey,
+				parentKey: fig.parentKey,
+				keys: fig.keys,
+				category: fig.category,
+				status: fig.status,
+				source: fig.source,
 				page: fig.page,
 				assetUrl: fig.assetUrl,
 			});
@@ -675,43 +746,110 @@ export function PaperWorkbench({
 
 	const shownFigureIndex = useMemo(() => {
 		const map = new Map<string, PaperStageFigure>();
-		for (const fig of showImageTurns.allFigures) {
+		for (const fig of showImageTurns.orderedShowImages) {
 			const page = resolveFigurePage(fig);
 			const enriched = page && page !== fig.page ? { ...fig, page } : fig;
 			for (const key of extractFigureCanonicalKeys(enriched)) {
-				if (!map.has(key)) map.set(key, enriched);
+				// Latest show_image in session overwrites earlier entries
+				map.set(key, enriched);
 			}
 		}
 		return map;
-	}, [resolveFigurePage, showImageTurns.allFigures]);
+	}, [resolveFigurePage, showImageTurns.orderedShowImages]);
 
 	const shownFigureKeys = useMemo(() => Array.from(shownFigureIndex.keys()), [shownFigureIndex]);
 
-	const docFigureIndex = useMemo(() => {
-		const map = new Map<string, PaperStageFigure>();
+	const { verifiedDocFigureIndex, unverifiedDocFigureIndex, parentSubpanelsIndex } = useMemo(() => {
+		const verified = new Map<string, PaperStageFigure>();
+		const unverified = new Map<string, PaperStageFigure>();
+		const subpanelsRaw = new Map<string, Array<{ docItem: PaperDocumentFigure; stageFig: PaperStageFigure }>>();
+
 		for (const group of doc?.figures ?? []) {
 			for (const item of group.items) {
+				if (item.category === "decorative") continue;
 				const stageFig: PaperStageFigure = {
 					id: `catalog:${item.id}`,
 					path: item.path,
-					caption: item.caption,
+					caption: item.summary || item.caption,
+					summary: item.summary,
 					label: item.label,
+					primaryKey: item.primaryKey,
+					parentKey: item.parentKey,
+					keys: item.keys,
+					category: item.category,
+					status: item.status,
+					source: item.source,
 					page: item.page,
 					assetUrl: item.assetUrl,
 				};
-				for (const key of extractFigureCanonicalKeys(stageFig)) {
-					if (!map.has(key)) map.set(key, stageFig);
+				const isVerified = item.source === "manual" || item.status === "verified";
+				const targetMap = isVerified ? verified : unverified;
+				const isSubpanel = Boolean(item.parentKey && item.primaryKey !== item.parentKey);
+				const candidateKeys = new Set<string>([
+					...(item.keys ?? []),
+					...extractFigureCanonicalKeys(stageFig),
+				]);
+
+				for (const key of candidateKeys) {
+					if (isSubpanel && key === item.parentKey) continue;
+					if (!targetMap.has(key)) targetMap.set(key, stageFig);
+				}
+
+				if (isSubpanel && item.parentKey) {
+					const list = subpanelsRaw.get(item.parentKey) ?? [];
+					list.push({ docItem: item, stageFig });
+					subpanelsRaw.set(item.parentKey, list);
 				}
 			}
 		}
-		return map;
+
+		const parentSubpanels = new Map<string, PaperStageFigure[]>();
+		for (const [parentKey, entries] of subpanelsRaw.entries()) {
+			entries.sort((a, b) => comparePaperFigures(a.docItem, b.docItem));
+			parentSubpanels.set(
+				parentKey,
+				entries.map((e) => e.stageFig),
+			);
+		}
+
+		return {
+			verifiedDocFigureIndex: verified,
+			unverifiedDocFigureIndex: unverified,
+			parentSubpanelsIndex: parentSubpanels,
+		};
 	}, [doc?.figures]);
 
 	const findFigureByKey = useCallback(
 		(key: string): PaperStageFigure | null => {
-			return shownFigureIndex.get(key) ?? docFigureIndex.get(key) ?? null;
+			return (
+				verifiedDocFigureIndex.get(key) ??
+				shownFigureIndex.get(key) ??
+				unverifiedDocFigureIndex.get(key) ??
+				parentSubpanelsIndex.get(key)?.[0] ??
+				null
+			);
 		},
-		[docFigureIndex, shownFigureIndex],
+		[parentSubpanelsIndex, shownFigureIndex, unverifiedDocFigureIndex, verifiedDocFigureIndex],
+	);
+
+	const openFigureByKey = useCallback(
+		(key: string) => {
+			const verified = verifiedDocFigureIndex.get(key);
+			if (verified) {
+				pinFigure(verified);
+				return;
+			}
+			const subpanels = parentSubpanelsIndex.get(key);
+			if (subpanels && subpanels.length > 1) {
+				pinFigureGroup(subpanels);
+				return;
+			}
+			const fallback = findFigureByKey(key);
+			if (fallback) {
+				pinFigure(fallback);
+			}
+		},
+		[findFigureByKey, parentSubpanelsIndex, pinFigure, pinFigureGroup, verifiedDocFigureIndex],
 	);
 
 	const getParagraphPreview = useCallback(
@@ -738,6 +876,7 @@ export function PaperWorkbench({
 			locateParagraphRange,
 			activeFigureId: stageCollapsed ? null : activeFigureId,
 			pinFigure,
+			openFigureByKey,
 			shownFigureKeys,
 			getParagraphPreview,
 			findFigureByKey,
@@ -748,6 +887,7 @@ export function PaperWorkbench({
 			findFigureByKey,
 			getParagraphPreview,
 			locateParagraphRange,
+			openFigureByKey,
 			pinFigure,
 			pulsingRange,
 			shownFigureKeys,

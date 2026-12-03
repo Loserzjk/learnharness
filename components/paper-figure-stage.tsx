@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { useImageSnapshot } from "@/components/artifacts/use-image-snapshot";
 import { fitGraphView, fitZoomFor, zoomedGraphView, type Viewport } from "@/components/pan-zoom";
-import type { PaperStageFigure } from "@/components/paper-workbench-context";
+import { getFigureStatusBadge, type PaperStageFigure } from "@/components/paper-workbench-context";
 import { cn } from "@/lib/utils";
 
 const DEFAULT_BOX = { w: 480, h: 320 };
@@ -218,6 +218,8 @@ export function PaperFigureStage({
 	if (!activeFigure) return null;
 
 	const zoomPct = Math.round(view.zoom * 100);
+	const statusBadge =
+		activeFigure.status || activeFigure.source ? getFigureStatusBadge(activeFigure) : null;
 
 	return (
 		<section
@@ -238,6 +240,17 @@ export function PaperFigureStage({
 					<span className="truncate text-xs font-medium text-foreground">
 						{activeFigure.label || activeFigure.caption}
 					</span>
+					{statusBadge && (
+						<span
+							data-testid="paper-figure-stage-status"
+							className={cn(
+								"shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium leading-none",
+								statusBadge.className,
+							)}
+						>
+							{statusBadge.text}
+						</span>
+					)}
 				</div>
 
 				<div className="flex shrink-0 items-center gap-1">
