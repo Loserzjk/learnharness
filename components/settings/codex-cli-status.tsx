@@ -27,6 +27,8 @@ export function CodexCliInstallationStatus() {
 	const [status, setStatus] = useState<CodexCliRuntimeStatus | null>(null);
 	const [busy, setBusy] = useState(false);
 	const request = useRef<AbortController | null>(null);
+	const requestKind = useRef<"GET" | "POST" | null>(null);
+	const mounted = useRef(true);
 	const settingsRead = useRef<AbortController | null>(null);
 	const settingsWrite = useRef<AbortController | null>(null);
 
@@ -50,8 +52,13 @@ export function CodexCliInstallationStatus() {
 		}
 	}, []);
 	useEffect(() => {
+		mounted.current = true;
 		void read();
-		return () => { settingsRead.current?.abort(); settingsWrite.current?.abort(); };
+		return () => {
+			mounted.current = false;
+			settingsRead.current?.abort();
+			settingsWrite.current?.abort();
+		};
 	}, [read]);
 	useSettingsSaved((section) => { if (section === "codexCli") void read(); });
 
@@ -87,6 +94,7 @@ export function CodexCliInstallationStatus() {
 		request.current?.abort();
 		const controller = new AbortController();
 		request.current = controller;
+		requestKind.current = explicit ? "POST" : "GET";
 		setBusy(true);
 		setCheckError(null);
 		if (explicit) setStatus((current) => current ? { ...current, providerConnectivity: "unverified", lastRequestError: null, checking: true } : current);
@@ -107,23 +115,27 @@ export function CodexCliInstallationStatus() {
 				throw new Error("invalid status");
 			}
 			if (!controller.signal.aborted) {
-				setStatus(value);
-				setCheckError(null);
+				if (mounted.current) {
+					setStatus(value);
+					setCheckError(null);
+				}
 				notifyModelCatalogChanged();
 			}
 		} catch {
-			if (!controller.signal.aborted) {
+			if (!controller.signal.aborted && mounted.current) {
 				setStatus(null);
 				setCheckError("Could not check Codex configuration. Check the CLI installation and try again.");
 			}
 		} finally {
-			if (!controller.signal.aborted) setBusy(false);
+			if (!controller.signal.aborted && mounted.current) setBusy(false);
 		}
 	}, [enabled]);
 	useEffect(() => {
 		if (enabled) void refresh();
-		else { request.current?.abort(); setStatus(null); setBusy(false); setCheckError(null); }
-		return () => request.current?.abort();
+		else { request.current?.abort(); requestKind.current = null; setStatus(null); setBusy(false); setCheckError(null); }
+		return () => {
+			if (requestKind.current !== "POST") request.current?.abort();
+		};
 	}, [enabled, refresh]);
 
 	return <div className="space-y-2" data-testid="codex-cli-installation">

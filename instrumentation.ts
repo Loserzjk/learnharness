@@ -4,6 +4,10 @@ export async function register() {
 	if (process.env.NEXT_RUNTIME === "nodejs") {
 		const { initializeModelCatalog } = await import("./src/server/remote-model-catalog.ts");
 		initializeModelCatalog();
+		const { readCodexCliStatus } = await import("./src/server/codex-cli.ts");
+		void readCodexCliStatus().catch((error) => {
+			console.error("[codex-cli] Initial status check failed:", error);
+		});
 		const { initializePlugins } = await import("./src/server/plugins.ts");
 		try { await initializePlugins(); }
 		catch (error) { console.error("[plugins] Initialization failed; plugin management will report the error:", error); }
