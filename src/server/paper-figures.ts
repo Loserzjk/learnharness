@@ -175,16 +175,12 @@ setPaperFigureVisionEngineResolver(resolveProductionPaperVisionEngine);
 
 /** Build the HTTP response for `GET /api/chats/[id]/paper/document`. */
 export async function getPaperDocumentResponse(chatId: string): Promise<Response> {
-	const chat = stores.chatStore.getChat(chatId);
-	if (!chat) {
-		return Response.json({ error: "Chat not found" }, { status: 404 });
-	}
-	if (chat.kind !== "paper" || chat.paper?.status !== "ready" || !chat.paper.artifacts) {
-		return Response.json({ error: "Paper document is not ready for this session" }, { status: 409 });
-	}
+	const ready = getReadyPaperChat(chatId);
+	if (!ready.ok) return ready.error;
+	const { chat, paper, artifacts: rawArtifacts } = ready;
 
 	try {
-		const artifacts = await relocatePaperArtifactsIfStale(chat.paper.artifacts);
+		const artifacts = await relocatePaperArtifactsIfStale(rawArtifacts);
 		const doc = await loadPaperDocument(artifacts);
 		const target: PaperFigureTarget = {
 			chatId,
@@ -208,7 +204,7 @@ export async function getPaperDocumentResponse(chatId: string): Promise<Response
 		});
 		// Formal guided-reading excerpts (`paper_bilingual_excerpt`) override on-demand translations.
 		const translations: Record<string, string> = {
-			...(chat.paper.translations ?? {}),
+			...(paper.translations ?? {}),
 			...excerptStats.translations,
 		};
 
@@ -240,7 +236,7 @@ function getReadyPaperChat(chatId: string) {
 			error: Response.json({ error: "Paper document is not ready for this session" }, { status: 409 }),
 		};
 	}
-	return { ok: true as const, chat, artifacts: chat.paper.artifacts };
+	return { ok: true as const, chat, paper: chat.paper, artifacts: chat.paper.artifacts };
 }
 
 /** Build the HTTP response for `POST /api/chats/[id]/paper/figures/calibrate`. */
@@ -442,11 +438,7 @@ export async function patchPaperFigureResponse(chatId: string, req: Request): Pr
 							? ""
 							: (existing?.label ?? "").trim();
 				const parsed = rawLabel ? parseFigureReference(rawLabel) : null;
-				const category: PaperFigureCategory = parsed
-					? parsed.category
-					: rawLabel
-						? "unnumbered"
-						: "unnumbered";
+				const category: PaperFigureCategory = parsed ? parsed.category : "unnumbered";
 
 				updatedEntry = {
 					id: stableFigureId(normPath),

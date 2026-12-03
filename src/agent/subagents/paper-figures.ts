@@ -39,6 +39,7 @@ import { resolveSourcePath } from "../tools/fs-shared.ts";
 import type { PaperDocumentIndex, PaperParagraph } from "../tools/paper-document.ts";
 import { getHeadless } from "./headless.ts";
 import { resolveMineruArchiveArtifacts } from "./mineru.ts";
+import { createWorkerRequestScope } from "../worker-request-admission.ts";
 
 export const PAPER_FIGURES_FILENAME = "figures.json";
 const DEFAULT_CALIBRATION_CONCURRENCY = 2;
@@ -851,17 +852,23 @@ async function calibrateSinglePage(
 			userParts.push({ type: "image", data: crop.data, mimeType: crop.mimeType });
 		}
 
-		// 4. Invoke single-turn vision model call.
-		const stream = engine.streamFn(
-			engine.model,
-			normalizeContext({
-				systemPrompt: buildPageCalibrationSystemPrompt(usedPdf),
-				messages: [{ role: "user", content: userParts, timestamp: Date.now() }],
-				tools: [],
-			}),
-			{ signal },
-		);
-		const resultMessage = await stream.result();
+		// 4. Invoke single-turn vision model call through the shared worker-request admission gate.
+		const requests = createWorkerRequestScope(engine.streamFn, signal);
+		let resultMessage: AssistantMessage;
+		try {
+			const stream = requests.streamFn(
+				engine.model,
+				normalizeContext({
+					systemPrompt: buildPageCalibrationSystemPrompt(usedPdf),
+					messages: [{ role: "user", content: userParts, timestamp: Date.now() }],
+					tools: [],
+				}),
+				{ signal },
+			);
+			resultMessage = await stream.result();
+		} finally {
+			requests.close();
+		}
 		signal.throwIfAborted();
 
 		if (resultMessage.stopReason === "aborted") return;

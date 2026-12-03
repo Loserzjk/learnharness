@@ -1624,7 +1624,42 @@ describe("Ticket 02: Paper Agent figure grounding & show_image guards", () => {
 		});
 		assert.equal(Boolean(textAllowed.isError), false, "text-only model is not blocked on unverified image");
 		const textHint = textAllowed.content.map((c) => (c.type === "text" ? c.text : "")).join("");
-		assert.ok(textHint.includes("Page 1") || textHint.includes("PDF"), "includes honest PDF page cross-check hint");
+		assert.ok(textHint.includes("Page 1") && textHint.includes("archived original PDF"), "includes honest PDF page cross-check hint when hasPdf=true");
+
+		// External non-PDF paper on text-only session -> does NOT claim an archived original PDF exists
+		const extDir = fs.mkdtempSync(path.join(tempDataDir, "ext-nopdf-"));
+		const extImgDir = path.join(extDir, "images");
+		fs.mkdirSync(extImgDir, { recursive: true });
+		fs.writeFileSync(path.join(extImgDir, "ext1.png"), PNG_1X1);
+		const extMdPath = path.join(extDir, "paper.md");
+		fs.writeFileSync(extMdPath, "# External Paper\n\n![Figure 1](images/ext1.png)\n", "utf8");
+		const extChat = chatStore.createChat("Guard 3 TextOnly NoPDF", "paper", {
+			source: { kind: "mineru-dir", sourcePath: extDir, label: "ext-nopdf" },
+			status: "ready",
+			artifacts: {
+				markdownPath: extMdPath,
+				imagesDir: extImgDir,
+				title: "External Paper",
+			},
+		});
+		const extTools = createPaperTools(
+			{
+				chatId: extChat.id,
+				chatStore,
+				jobStore: { list: () => [], get: () => null, create: () => { throw new Error("unused"); }, update: () => {}, delete: () => false } as never,
+				spawn: () => {},
+			},
+			undefined,
+			textModel,
+		);
+		const extAllowed = await extTools.show_image!.execute!("tc-t2", {
+			path: path.join(extImgDir, "ext1.png"),
+			caption: "Fig. 1",
+		});
+		assert.equal(Boolean(extAllowed.isError), false, "text-only model is not blocked on non-PDF unverified image");
+		const extHint = extAllowed.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+		assert.ok(!extHint.includes("archived original PDF"), "does not claim archived original PDF when !doc.hasPdf");
+		assert.ok(extHint.includes("source paper"), "uses honest non-PDF source paper phrasing when !doc.hasPdf");
 	});
 
 	it("Paper Agent prompt includes Figure Index guidance, agent recovers from Guard 1 mismatch, Markdown export stays compatible, and Teach show_image is unaffected", async () => {

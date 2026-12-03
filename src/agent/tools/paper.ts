@@ -164,6 +164,42 @@ function formatPaperFigureLine(resolved: ResolvedPaperFigureItem): string {
 	return `[${label} | ${item.status} | id:${item.id}${descPart}] ${absPath}`;
 }
 
+function resolveNonDecorativeFigures(
+	imgPaths: Iterable<string>,
+	lookup: ReturnType<typeof buildFusedFigureLookup>,
+	fallbackPage = 1,
+): { figures: ResolvedPaperFigureItem[]; paths: string[] } {
+	const figures: ResolvedPaperFigureItem[] = [];
+	const paths: string[] = [];
+	for (const imgPath of imgPaths) {
+		const key = normalizeFsKey(imgPath);
+		if (lookup.decorativeAbsPaths.has(key)) continue;
+		paths.push(imgPath);
+		const resolved = lookup.byAbsPath.get(key);
+		if (resolved) {
+			figures.push(resolved);
+		} else {
+			figures.push({
+				absPath: imgPath,
+				item: {
+					id: "",
+					page: fallbackPage,
+					path: imgPath,
+					assetUrl: imgPath,
+					caption: "",
+					summary: "",
+					keys: [],
+					category: "figure",
+					status: "unverified",
+					source: "heuristic",
+				},
+			});
+		}
+	}
+	figures.sort((a, b) => comparePaperFigures(a.item, b.item));
+	return { figures, paths };
+}
+
 function requireReadyPaperArtifacts(ctx: PaperToolContext): PaperArtifacts {
 	const record = ctx.chatStore.getChat(ctx.chatId);
 	if (!record || record.kind !== "paper" || !record.paper) {
@@ -393,8 +429,11 @@ function createPaperShowImageTool(
 								};
 							}
 						} else {
+							const sourceRef = doc.hasPdf
+								? `Page ${resolvedFigure.item.page} of the archived original PDF`
+								: `the source paper (Page ${resolvedFigure.item.page})`;
 							notes.push(
-								`Note: This figure (Page ${resolvedFigure.item.page}) has status "${resolvedFigure.item.status}" and the current model cannot visually inspect images. Remind the learner to cross-check against Page ${resolvedFigure.item.page} of the archived original PDF.`,
+								`Note: This figure (Page ${resolvedFigure.item.page}) has status "${resolvedFigure.item.status}" and the current model cannot visually inspect images. Remind the learner to cross-check against ${sourceRef}.`,
 							);
 						}
 					}
@@ -493,32 +532,7 @@ export function createPaperTools(
 			} else {
 				for (const sec of doc.sections) {
 					const indent = "  ".repeat(Math.max(0, sec.depth - 1));
-					const sectionFigures: ResolvedPaperFigureItem[] = [];
-					for (const imgPath of sec.images) {
-						const key = normalizeFsKey(imgPath);
-						if (lookup.decorativeAbsPaths.has(key)) continue;
-						const resolved = lookup.byAbsPath.get(key);
-						if (resolved) {
-							sectionFigures.push(resolved);
-						} else {
-							sectionFigures.push({
-								absPath: imgPath,
-								item: {
-									id: "",
-									page: sec.pageStart,
-									path: imgPath,
-									assetUrl: imgPath,
-									caption: "",
-									summary: "",
-									keys: [],
-									category: "figure",
-									status: "unverified",
-									source: "heuristic",
-								},
-							});
-						}
-					}
-					sectionFigures.sort((a, b) => comparePaperFigures(a.item, b.item));
+					const { figures: sectionFigures } = resolveNonDecorativeFigures(sec.images, lookup, sec.pageStart);
 					lines.push(
 						`${indent}- [${sec.id}] ${sec.title} (pp. ${sec.pageStart}-${sec.pageEnd}, p${sec.paragraphStart}..p${sec.paragraphEnd})`,
 					);
@@ -600,34 +614,7 @@ export function createPaperTools(
 
 			const figureIndex = await readPaperFigureIndex(target);
 			const lookup = buildFusedFigureLookup(artifacts, doc, figureIndex);
-			const nonDecorativeFigures: ResolvedPaperFigureItem[] = [];
-			const nonDecorativePaths: string[] = [];
-			for (const imgPath of images) {
-				const key = normalizeFsKey(imgPath);
-				if (lookup.decorativeAbsPaths.has(key)) continue;
-				nonDecorativePaths.push(imgPath);
-				const resolved = lookup.byAbsPath.get(key);
-				if (resolved) {
-					nonDecorativeFigures.push(resolved);
-				} else {
-					nonDecorativeFigures.push({
-						absPath: imgPath,
-						item: {
-							id: "",
-							page: 1,
-							path: imgPath,
-							assetUrl: imgPath,
-							caption: "",
-							summary: "",
-							keys: [],
-							category: "figure",
-							status: "unverified",
-							source: "heuristic",
-						},
-					});
-				}
-			}
-			nonDecorativeFigures.sort((a, b) => comparePaperFigures(a.item, b.item));
+			const { figures: nonDecorativeFigures, paths: nonDecorativePaths } = resolveNonDecorativeFigures(images, lookup);
 
 			const footer: string[] = [];
 			if (nonDecorativeFigures.length > 0) {

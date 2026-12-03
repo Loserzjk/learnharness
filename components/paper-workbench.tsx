@@ -224,28 +224,29 @@ export function PaperWorkbench({
 		};
 	}, [chatId, artifactKey, fetchNonce]);
 
+	const refreshDocument = useCallback(async () => {
+		const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}/paper/document`);
+		if (!res.ok) return;
+		const payload = (await res.json()) as PaperDocumentPayload;
+		if (mountedRef.current) {
+			setDoc(payload);
+		}
+	}, [chatId]);
+
 	useEffect(() => {
 		if (doc?.figureCalibration?.status !== "running") return;
 		let cancelled = false;
 		const timer = setTimeout(() => {
-			fetch(`/api/chats/${encodeURIComponent(chatId)}/paper/document`)
-				.then(async (res) => {
-					if (!res.ok) return null;
-					return (await res.json()) as PaperDocumentPayload;
-				})
-				.then((payload) => {
-					if (cancelled || !payload) return;
-					setDoc(payload);
-				})
-				.catch(() => {
-					// Silent background poll: preserve current view on transient errors
-				});
+			if (cancelled) return;
+			void refreshDocument().catch(() => {
+				// Silent background poll: preserve current view on transient errors
+			});
 		}, Math.max(20, calibrationPollIntervalMs));
 		return () => {
 			cancelled = true;
 			clearTimeout(timer);
 		};
-	}, [calibrationPollIntervalMs, chatId, doc?.figureCalibration]);
+	}, [calibrationPollIntervalMs, doc?.figureCalibration, refreshDocument]);
 
 	useEffect(() => {
 		setSplitPercent(
@@ -434,15 +435,6 @@ export function PaperWorkbench({
 		},
 		[splitPercent],
 	);
-
-	const refreshDocument = useCallback(async () => {
-		const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}/paper/document`);
-		if (!res.ok) return;
-		const payload = (await res.json()) as PaperDocumentPayload;
-		if (mountedRef.current) {
-			setDoc(payload);
-		}
-	}, [chatId]);
 
 	const handleRecalibrate = useCallback(
 		async (page?: number) => {
