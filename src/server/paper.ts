@@ -17,6 +17,7 @@ import { inspectMineruPathCache, resolveMineruArchiveArtifacts } from "../agent/
 import { abortPreparseJob, getMineruPreparseManager } from "../agent/subagents/mineru-preparse.ts";
 import { resolveSourcePath } from "../agent/tools/fs-shared.ts";
 import { relocatePaperArtifactsIfStale, resolveMarkdownImageCandidates } from "../agent/tools/paper-document.ts";
+import { readPaperLayoutIndex } from "../agent/tools/paper-layout.ts";
 import { effectiveSettings, stores } from "./stores.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
 import { runningSectionId } from "./turn-runs.ts";
@@ -82,6 +83,7 @@ async function resolveCacheKeyCreation(
 			status: "ready",
 			artifacts: {
 				markdownPath,
+				paragraphSource: await readPaperLayoutIndex(path.dirname(markdownPath)) ? "layout" : "pages",
 				pagesJsonPath,
 				...(imagesDir ? { imagesDir } : {}),
 				...(preferredPdfPath ? { pdfPath: preferredPdfPath } : {}),
@@ -178,6 +180,7 @@ async function resolveExternalMarkdownCreation(
 			status: "ready",
 			artifacts: {
 				markdownPath: resolvedMdPath,
+				paragraphSource: await readPaperLayoutIndex(mdDir) ? "layout" : "pages",
 				...(pagesJsonPath ? { pagesJsonPath } : {}),
 				...(imagesDir ? { imagesDir } : {}),
 				...(pdfPath ? { pdfPath } : {}),

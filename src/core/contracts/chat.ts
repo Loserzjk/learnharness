@@ -10,6 +10,7 @@ import type { LhMessage } from "../native-messages.ts";
 import type { Phase3 } from "../phases.ts";
 import type { MineruTier } from "../mineru.ts";
 import type { PaperFigureIndex } from "../paper-figures.ts";
+import type { PaperParagraphSnapshotPage } from "../paper-layout.ts";
 import type { PlanNodeStatus, PlanTree } from "./plan.ts";
 import type { EmissionStats } from "./graph.ts";
 
@@ -36,6 +37,10 @@ export interface PaperSourceSpec {
 
 export interface PaperArtifacts {
 	markdownPath: string;
+	/** Absent on historical records: keep the pages.json paragraph numbering. */
+	paragraphSource?: "layout" | "pages";
+	/** One frozen Markdown entry per original pN, captured before archive replacement. */
+	paragraphSnapshot?: PaperParagraphSnapshotPage[];
 	pagesJsonPath?: string;
 	imagesDir?: string;
 	pdfPath?: string;

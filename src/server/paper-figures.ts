@@ -27,6 +27,8 @@ import {
 import { isSubscriptionProvider } from "../agent/subscription-connections.ts";
 import { setFileAccessPolicy } from "../agent/tools/file-access.ts";
 import { loadPaperDocument, relocatePaperArtifactsIfStale } from "../agent/tools/paper-document.ts";
+import { resolveSourcePath } from "../agent/tools/fs-shared.ts";
+import { inspectMineruLayoutCache, resolveMineruArchiveArtifacts, resolveMineruEnvironment } from "../agent/subagents/mineru.ts";
 import type { ChatSettings } from "../core/contracts.ts";
 import { inferPaperBilingual } from "../core/paper-excerpt.ts";
 import { collectPaperWorkbenchArtifacts } from "../core/paper-workbench-projection.ts";
@@ -45,7 +47,7 @@ import { fileAccessPolicy } from "./file-access.ts";
 import { providerKeyPresent } from "./keys.ts";
 import { refreshConnectionCatalog } from "./model-catalog.ts";
 import { paperErrorResponse } from "./paper-errors.ts";
-import { stores } from "./stores.ts";
+import { effectiveSettings, stores } from "./stores.ts";
 
 /**
  * Resolve a vision-capable model engine for per-page figure calibration:
@@ -208,11 +210,28 @@ export async function getPaperDocumentResponse(chatId: string): Promise<Response
 			...(paper.translations ?? {}),
 			...excerptStats.translations,
 		};
+		let canUpgradeLayoutIndex = false;
+		let canUpgradeLayoutIndexFromCache = false;
+		if (!doc.hasLayoutIndex && artifacts.cacheKey) {
+			const archive = await resolveMineruArchiveArtifacts(artifacts.cacheKey);
+			if (archive?.originalPath) {
+				try {
+					resolveSourcePath(archive.originalPath);
+					const settings = effectiveSettings().agent.mineru;
+					canUpgradeLayoutIndexFromCache = await inspectMineruLayoutCache(artifacts.cacheKey, { settings });
+					canUpgradeLayoutIndex = canUpgradeLayoutIndexFromCache || (settings.enabled !== false && !!resolveMineruEnvironment(settings));
+				} catch { /* Access denial disables upgrade without breaking normal reading. */ }
+			}
+		}
 
 		return Response.json({
 			title: doc.title,
 			pageCount: doc.pageCount,
 			hasPdf: doc.hasPdf,
+			hasLayoutIndex: doc.hasLayoutIndex ?? false,
+			canUpgradeLayoutIndex,
+			canUpgradeLayoutIndexFromCache,
+			layoutPages: doc.layoutPages,
 			bilingual,
 			sections: doc.sections,
 			paragraphs: doc.paragraphs,

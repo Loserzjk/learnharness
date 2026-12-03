@@ -98,6 +98,7 @@ export interface RawPaperDocumentFigure {
 	caption: string;
 	label?: string;
 	paragraphId?: string;
+	regions?: import("./paper-layout.ts").PaperRegion[];
 }
 
 export interface RawPaperFigurePageGroup {
@@ -122,6 +123,7 @@ export interface PaperDocumentFigureItem {
 	status: PaperFigureStatus;
 	source: PaperFigureSource;
 	paragraphId?: string;
+	regions?: import("./paper-layout.ts").PaperRegion[];
 	model?: string;
 	updatedAt?: string;
 }
@@ -558,6 +560,7 @@ export function fusePaperFiguresWithIndex(
 					status: indexed.status,
 					source: indexed.source,
 					...(raw.paragraphId ? { paragraphId: raw.paragraphId } : {}),
+					...(raw.regions ? { regions: raw.regions } : {}),
 					...(indexed.model ? { model: indexed.model } : {}),
 					...(indexed.updatedAt ? { updatedAt: indexed.updatedAt } : {}),
 				};
@@ -581,6 +584,7 @@ export function fusePaperFiguresWithIndex(
 					status: "unverified",
 					source: "heuristic",
 					...(raw.paragraphId ? { paragraphId: raw.paragraphId } : {}),
+					...(raw.regions ? { regions: raw.regions } : {}),
 				});
 			}
 		}

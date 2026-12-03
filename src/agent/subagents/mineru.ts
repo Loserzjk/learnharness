@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { PATHS } from "../../../config.ts";
 import { emit } from "../../core/events.ts";
 import { invalidateArchiveFigureCalibration } from "./paper-figures.ts";
+import { parsePaperLayoutIndex, type PaperLayoutIndex } from "../../core/paper-layout.ts";
 import {
 	DEFAULT_MINERU_SETTINGS,
 	effectiveMineruTierForPath,
@@ -73,6 +74,9 @@ export interface MineruBridgeRequest {
 	preferServer: boolean;
 	autoStartServer: boolean;
 	maxPages?: number | null;
+	mode?: "probe-layout" | "materialize-layout";
+	sha256?: string;
+	expectedPageCount?: number;
 }
 
 export type MineruBridgeResponse =
@@ -83,6 +87,7 @@ export type MineruBridgeResponse =
 			pageCount: number;
 			imageFiles: string[];
 			notices?: string[];
+			layoutAvailable?: boolean;
 	  }
 	| {
 			ok: false;
@@ -711,6 +716,7 @@ export async function readValidMineruCache(
 	imagesDir?: string;
 	markdownFile: string;
 	originalFile?: string;
+	layoutIndex?: PaperLayoutIndex;
 } | null> {
 	try {
 		const metaRaw = await fs.readFile(path.join(cacheDir, "meta.json"), "utf8");
@@ -767,7 +773,10 @@ export async function readValidMineruCache(
 				/* archived original missing */
 			}
 		}
-		return { meta, pages, markdown, imagesDir, markdownFile, ...(originalFile ? { originalFile } : {}) };
+		let layoutIndex: PaperLayoutIndex | null = null;
+		try { layoutIndex = parsePaperLayoutIndex(JSON.parse(await fs.readFile(path.join(cacheDir, "blocks.json"), "utf8"))); }
+		catch { /* An optional missing/invalid index does not invalidate a legacy archive. */ }
+		return { meta, pages, markdown, imagesDir, markdownFile, ...(layoutIndex ? { layoutIndex } : {}), ...(originalFile ? { originalFile } : {}) };
 	} catch {
 		return null;
 	}
@@ -850,6 +859,48 @@ export async function resolveMineruArchiveArtifacts(
 	};
 }
 
+export interface MineruLayoutCacheOptions {
+	cacheDir?: string;
+	settings?: MineruSettings;
+	abortSignal?: AbortSignal;
+}
+
+async function accessMineruLayoutCache(cacheKey: string, materialize: boolean, opts: MineruLayoutCacheOptions): Promise<boolean> {
+	const archive = await resolveMineruArchiveArtifacts(cacheKey, opts.cacheDir);
+	if (!archive?.originalPath || !isMineruPdfPath(archive.originalPath)) return false;
+	const executor = mineruRunnerOverride.current ?? spawnMineruBridge;
+	const env = resolveMineruEnvironment(opts.settings ?? {});
+	if (!env && !mineruRunnerOverride.current) return false;
+	const signal = AbortSignal.any([AbortSignal.timeout(materialize ? 30_000 : 5_000), ...(opts.abortSignal ? [opts.abortSignal] : [])]);
+	try {
+		const result = await executor({
+			sourcePath: archive.originalPath,
+			stagingDir: archive.cacheDir,
+			tier: archive.meta.tier,
+			sha256: archive.meta.sha256,
+			expectedPageCount: archive.meta.pageCount,
+			mode: materialize ? "materialize-layout" : "probe-layout",
+			preferServer: false,
+			autoStartServer: false,
+		}, { pythonPath: env?.pythonPath ?? "test-python", scriptPath: BRIDGE_SCRIPT_PATH, signal });
+		if (!result.ok || !result.layoutAvailable) return false;
+		if (!materialize) return true;
+		const valid = await readValidMineruCache(archive.cacheDir, archive.meta.sha256, archive.meta.tier);
+		if (valid?.layoutIndex) emit("mineru-changed", {});
+		return !!valid?.layoutIndex;
+	} catch { return false; }
+}
+
+/** Bounded, read-only probe; never starts a daemon or runs MinerU models. */
+export function inspectMineruLayoutCache(cacheKey: string, opts: MineruLayoutCacheOptions = {}): Promise<boolean> {
+	return accessMineruLayoutCache(cacheKey, false, opts);
+}
+
+/** Explicit cache-only companion publication, for the authorized upgrade service. */
+export function materializeMineruLayoutFromCache(cacheKey: string, opts: MineruLayoutCacheOptions = {}): Promise<boolean> {
+	return accessMineruLayoutCache(cacheKey, true, opts);
+}
+
 /** List all valid MinerU cache entries under `cacheDir` (newest updated first). */
 export async function listMineruCacheEntries(cacheDir?: string): Promise<MineruCacheEntrySummary[]> {
 	const cacheRoot = path.resolve(cacheDir ?? PATHS.mineruCache);
@@ -893,6 +944,7 @@ export async function listMineruCacheEntries(cacheDir?: string): Promise<MineruC
 			markdownFile: valid.markdownFile,
 			...(valid.originalFile ? { originalFile: valid.originalFile } : {}),
 			hasOriginal: Boolean(valid.originalFile),
+			hasLayoutIndex: Boolean(valid.layoutIndex),
 			...(valid.meta.origin ? { origin: valid.meta.origin } : {}),
 			...(valid.meta.submittedName ? { submittedName: valid.meta.submittedName } : {}),
 		});
