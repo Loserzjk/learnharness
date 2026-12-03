@@ -1,5 +1,6 @@
 import ELKImport from "elkjs/lib/elk.bundled.js";
 import type { ElkVisualEdge, ElkVisualNode, ElkVisualSpec, VisualNodeTone } from "../core/contracts/jobs.ts";
+import { escapeXml } from "./xml.ts";
 
 // elkjs CJS/ESM interop: default export is either the constructor or { default: constructor }.
 type ElkConstructor = new () => { layout: (graph: ElkGraphInput) => Promise<ElkGraphLayout> };
@@ -64,15 +65,6 @@ interface ElkGraphLayout {
 	height?: number;
 	children?: ElkNodeLayout[];
 	edges?: ElkEdgeLayout[];
-}
-
-function escapeXml(value: string): string {
-	return value
-		.replace(/&/g, "&amp;")
-		.replace(/</g, "&lt;")
-		.replace(/>/g, "&gt;")
-		.replace(/"/g, "&quot;")
-		.replace(/'/g, "&#39;");
 }
 
 function estimateTextWidth(text: string, charPx: number): number {

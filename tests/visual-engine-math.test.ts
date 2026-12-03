@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createCanvas } from "@napi-rs/canvas";
 import { createFauxCore, fauxAssistantMessage, fauxToolCall, type FauxResponseStep, type ToolCall } from "@earendil-works/pi-ai";
-import { compileDeclarativeVisual } from "../src/visual-engine/index.ts";
+import { compileDeclarativeVisual, createVisualTools } from "../src/visual-engine/index.ts";
 import { runVisualMaker } from "../src/agent/subagents/visual-maker.ts";
 import type { HeadlessApi } from "../src/agent/subagents/headless.ts";
 import type { PiEngine } from "../src/agent/models.ts";
@@ -169,5 +169,20 @@ describe("Visual Engine — math declarative fast path in runVisualMaker", () =>
 		assert.equal(result.spec?.kind, "math");
 		assert.match(result.svg, /^<svg\b/);
 		assert.equal(result.notes, "Plots y = sin(x) and its tangent line y = x at the origin.");
+	});
+
+	it("advertises all four declarative engines (elk, mermaid, echarts, math) in write_diagram tool metadata", () => {
+		const tools = createVisualTools({ declarative: true });
+		const writeDiagram = tools.write_diagram;
+		assert.ok(writeDiagram, "write_diagram tool should exist in declarative mode");
+		assert.match(writeDiagram.description, /ELK/i);
+		assert.match(writeDiagram.description, /Mermaid/i);
+		assert.match(writeDiagram.description, /ECharts/i);
+		assert.match(writeDiagram.description, /Math/i);
+		const specDesc = String((writeDiagram.parameters as { properties?: { spec?: { description?: string } } })?.properties?.spec?.description ?? "");
+		assert.match(specDesc, /"elk"/);
+		assert.match(specDesc, /"mermaid"/);
+		assert.match(specDesc, /"echarts"/);
+		assert.match(specDesc, /"math"/);
 	});
 });

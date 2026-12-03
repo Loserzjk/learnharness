@@ -75,6 +75,7 @@ import {
 	type CompactionSettings,
 	type GraphSettings,
 	type MineruTier,
+	type ModelCatalogEntry,
 	type ModelSlotName,
 	type ModelsSettings,
 	type SearchEngineId,
@@ -91,8 +92,8 @@ import { NativeSubscriptionBackgroundAccess } from "./subscription-connections";
 /** One slot's display identity — the tier's roster as the row hint rides
  *  with the resolved default (owner: the hint ALWAYS names the default). */
 const SLOT_META: Record<ModelSlotName, { label: string; roster: string }> = {
-	strong: { label: "Strong", roster: "The main model for your sessions" },
-	cheap: { label: "Cheap", roster: "The assistants that research, build demos, and grade your work" },
+	strong: { label: "Strong", roster: "The main model for your sessions and interactive demos" },
+	cheap: { label: "Cheap", roster: "The assistants that research and grade your work" },
 	vision: { label: "Vision", roster: "The assistants that draw and read PDFs" },
 };
 
@@ -749,118 +750,97 @@ export function AgentSection({
 					const chosen = coord ? catalog?.find((m) => m.id === coord.id && m.provider === coord.provider) : undefined;
 					const unavailable = coord?.provider === "codex-cli" && !!catalog && !chosen;
 					const levels = chosen ? chosen.supportedLevels : THINKING_LEVELS;
+					const resolvedThinking = thinking || (chosen ? defaultOrderLevel(levels, chosen?.defaultThinkingLevel) : "");
 					const thisMenuOpen = openMenu?.target === slot ? openMenu.kind : null;
 					return (
-						<SettingsRow
+						<ModelThinkingRow
 							key={slot}
 							label={SLOT_META[slot].label}
 							hint={SLOT_META[slot].roster}
-							testid={`slot-row-${slot}`}
-						>
-							{/* The anchor for the outside-click contract is the
-							    span holding BOTH triggers of the open menu. */}
-							<span
-								ref={thisMenuOpen ? menuAnchorRef : undefined}
-								className={`relative flex items-center gap-2 ${advancedModels ? "shrink-0" : ""}`}
-							>
-								{slot !== "strong" && <><ChatGPTBackgroundAccess provider={coord?.provider} /><NativeSubscriptionBackgroundAccess provider={coord?.provider} /></>}
-								<MenuTrigger
-									value={unavailable ? "Unavailable" : modelId ? prettyModel(modelId) : ""}
-									hint={modelId ? `${provider}:${modelId}` : undefined}
-									emptyLabel="—"
-									ariaLabel={`${SLOT_META[slot].label} model`}
-									testid={`slot-model-${slot}`}
-									open={thisMenuOpen === "model"}
-									onClick={() => setOpenMenu(thisMenuOpen === "model" ? null : { target: slot, kind: "model" })}
-									widthClass="min-w-20"
-								/>
-								<MenuTrigger
-									// Legacy display (chunk 2 item 4): no stored level + a known
-									// model → the RESOLVED level (the ordering's first supported —
-									// what the engine build runs). Display-only until a pick writes.
-									value={thinking || (chosen ? defaultOrderLevel(levels, chosen?.defaultThinkingLevel) : "")}
-									emptyLabel="—"
-									ariaLabel={`${SLOT_META[slot].label} thinking`}
-									testid={`slot-thinking-${slot}`}
-									open={thisMenuOpen === "thinking"}
-									onClick={() => setOpenMenu(thisMenuOpen === "thinking" ? null : { target: slot, kind: "thinking" })}
-									widthClass="w-20"
-								/>
-								{advancedModels && <MenuTrigger
-									value={cacheRetentionLabel(override?.cacheRetention)}
-									emptyLabel="Cache: default"
-									ariaLabel={`${SLOT_META[slot].label} cache retention`}
-									testid={`slot-cache-${slot}`}
-									open={thisMenuOpen === "cache"}
-									disabled={!override?.model}
-									onClick={() => setOpenMenu(thisMenuOpen === "cache" ? null : { target: slot, kind: "cache" })}
-									widthClass="w-40"
-								/>}
-								{advancedModels && thisMenuOpen === "cache" && <MenuShell
-									preferredSide="down"
-									anchorTestid={`slot-cache-${slot}`}
-									testid={`slot-cache-menu-${slot}`}
-									onClose={() => { setOpenMenu(null); return "closed"; }}
-									menuClass="flex w-80 flex-col gap-0.5 rounded-xl border border-border bg-card p-2 text-xs shadow-xl"
-								>
-									<CacheRetentionMenu value={override?.cacheRetention} onPick={(value) => {
-										onModelsChange(composeSlotCacheRetention(models, slot, value));
-										setOpenMenu(null);
-									}} />
-								</MenuShell>}
-								{thisMenuOpen === "model" && (
-									<MenuShell
-										preferredSide="down"
-											anchorTestid={`slot-model-${slot}`}
-										testid={`slot-model-menu-${slot}`}
-										onClose={() => { setOpenMenu(null); return "closed"; }}
-										menuClass="flex w-[22rem] flex-col rounded-xl border border-border bg-card p-2 text-xs shadow-xl"
-									>
-										<ModelMenuList
-											models={catalog ?? undefined}
-											effectiveId={modelId}
-											effectiveProvider={provider}
-											vision={slot === "vision"}
-											onPick={(entry) => {
-												// Auto-populate (chunk 2, owner: "populate everywhere"): the
-												// fresh pick writes a level — the stored one rides as-is
-												// (the write clamps server-side), else the ordering's level.
-												const next = populateLevel(thinking || undefined, entry.supportedLevels, entry.defaultThinkingLevel);
-												onModelsChange(composeSlotModel(models, slot, entry.provider, entry.id, next));
-												setOpenMenu(null);
-											}}
-											footer={
-												unavailable
-													? "Unavailable model. Use Check again in Codex CLI settings, then select an active model."
-													: catalog && catalog.length === 0
-														? "No models — add a provider key in Keys"
-														: "Runs every agent of this tier"
-											}
+							rowTestid={`slot-row-${slot}`}
+							modelTestid={`slot-model-${slot}`}
+							modelMenuTestid={`slot-model-menu-${slot}`}
+							thinkingTestid={`slot-thinking-${slot}`}
+							thinkingMenuTestid={`slot-thinking-menu-${slot}`}
+							modelValue={unavailable ? "Unavailable" : modelId ? prettyModel(modelId) : ""}
+							modelHint={modelId ? `${provider}:${modelId}` : undefined}
+							modelEmptyLabel="—"
+							modelTriggerWidthClass="min-w-20"
+							thinkingValue={resolvedThinking}
+							thinkingEmptyLabel="—"
+							thinkingTriggerWidthClass="w-20"
+							effectiveThinkingLevel={resolvedThinking || undefined}
+							levels={levels}
+							modelId={modelId}
+							provider={provider}
+							vision={slot === "vision"}
+							catalog={catalog}
+							footer={
+								unavailable
+									? "Unavailable model. Use Check again in Codex CLI settings, then select an active model."
+									: catalog && catalog.length === 0
+										? "No models — add a provider key in Keys"
+										: "Runs every agent of this tier"
+							}
+							thisMenuOpen={thisMenuOpen}
+							menuAnchorRef={menuAnchorRef}
+							controlsClassName={advancedModels ? "shrink-0" : undefined}
+							onToggleMenu={(kind) => setOpenMenu(thisMenuOpen === kind ? null : { target: slot, kind })}
+							onCloseMenu={() => setOpenMenu(null)}
+							onPickModel={(entry) => {
+								// Auto-populate (chunk 2, owner: "populate everywhere"): the
+								// fresh pick writes a level — the stored one rides as-is
+								// (the write clamps server-side), else the ordering's level.
+								const next = populateLevel(thinking || undefined, entry.supportedLevels, entry.defaultThinkingLevel);
+								onModelsChange(composeSlotModel(models, slot, entry.provider, entry.id, next));
+								setOpenMenu(null);
+							}}
+							onPickThinking={(level) => {
+								onModelsChange(composeSlotModel(models, slot, provider, modelId, level));
+								setOpenMenu(null);
+							}}
+							leading={
+								slot !== "strong" ? (
+									<>
+										<ChatGPTBackgroundAccess provider={coord?.provider} />
+										<NativeSubscriptionBackgroundAccess provider={coord?.provider} />
+									</>
+								) : undefined
+							}
+							trailing={
+								advancedModels ? (
+									<>
+										<MenuTrigger
+											value={cacheRetentionLabel(override?.cacheRetention)}
+											emptyLabel="Cache: default"
+											ariaLabel={`${SLOT_META[slot].label} cache retention`}
+											testid={`slot-cache-${slot}`}
+											open={thisMenuOpen === "cache"}
+											disabled={!override?.model}
+											onClick={() => setOpenMenu(thisMenuOpen === "cache" ? null : { target: slot, kind: "cache" })}
+											widthClass="w-40"
 										/>
-									</MenuShell>
-								)}
-								{thisMenuOpen === "thinking" && (
-									<MenuShell
-										preferredSide="down"
-											anchorTestid={`slot-thinking-${slot}`}
-										testid={`slot-thinking-menu-${slot}`}
-										onClose={() => { setOpenMenu(null); return "closed"; }}
-										menuClass="flex w-44 flex-col gap-0.5 rounded-xl border border-border bg-card p-2 text-xs shadow-xl"
-									>
-										<ThinkingMenuList
-											levels={levels.map(String)}
-											// The ✓ sits on the RESOLVED level for legacy unset records —
-											// the same one the trigger shows.
-											effectiveLevel={thinking || (chosen ? defaultOrderLevel(levels, chosen?.defaultThinkingLevel) : undefined)}
-											onPick={(level) => {
-												onModelsChange(composeSlotModel(models, slot, provider, modelId, level));
-												setOpenMenu(null);
-											}}
-										/>
-									</MenuShell>
-								)}
-							</span>
-						</SettingsRow>
+										{thisMenuOpen === "cache" && (
+											<MenuShell
+												preferredSide="down"
+												anchorTestid={`slot-cache-${slot}`}
+												testid={`slot-cache-menu-${slot}`}
+												onClose={() => { setOpenMenu(null); return "closed"; }}
+												menuClass="flex w-80 flex-col gap-0.5 rounded-xl border border-border bg-card p-2 text-xs shadow-xl"
+											>
+												<CacheRetentionMenu
+													value={override?.cacheRetention}
+													onPick={(value) => {
+														onModelsChange(composeSlotCacheRetention(models, slot, value));
+														setOpenMenu(null);
+													}}
+												/>
+											</MenuShell>
+										)}
+									</>
+								) : undefined
+							}
+						/>
 					);
 				})}
 				<ModelCatalogRefreshRow />
@@ -914,91 +894,59 @@ export function AgentSection({
 					const levels = chosen ? chosen.supportedLevels : THINKING_LEVELS;
 					const thisMenuOpen = openMenu?.target === role ? openMenu.kind : null;
 					return (
-						<SettingsRow
+						<ModelThinkingRow
 							key={role}
 							label={label}
 							hint={hint}
-							testid={`visual-engine-role-${role}`}
-						>
-							<span ref={thisMenuOpen ? menuAnchorRef : undefined} className="relative flex items-center gap-2">
-								<MenuTrigger
-									value={modelId ? prettyModel(modelId) : ""}
-									hint={modelId ? `${provider}:${modelId}` : undefined}
-									emptyLabel="Follow slot"
-									ariaLabel={`${label} model`}
-									testid={`visual-engine-model-${role}`}
-									open={thisMenuOpen === "model"}
-									onClick={() => setOpenMenu(thisMenuOpen === "model" ? null : { target: role, kind: "model" })}
-									widthClass="min-w-24"
-								/>
-								<MenuTrigger
-									value={thinking}
-									emptyLabel="Slot default"
-									ariaLabel={`${label} thinking`}
-									testid={`visual-engine-thinking-${role}`}
-									open={thisMenuOpen === "thinking"}
-									onClick={() => setOpenMenu(thisMenuOpen === "thinking" ? null : { target: role, kind: "thinking" })}
-									widthClass="w-24"
-								/>
-								{thisMenuOpen === "model" && (
-									<MenuShell
-										preferredSide="down"
-										anchorTestid={`visual-engine-model-${role}`}
-										testid={`visual-engine-model-menu-${role}`}
-										onClose={() => { setOpenMenu(null); return "closed"; }}
-										menuClass="flex w-[22rem] flex-col rounded-xl border border-border bg-card p-2 text-xs shadow-xl"
-									>
-										{modelId && (
-											<button
-												type="button"
-												data-testid={`visual-engine-reset-${role}`}
-												onClick={() => {
-													onSectionChange(composeRoleModel(agent, role, "", "", ""));
-													setOpenMenu(null);
-												}}
-												className="mb-1 flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-muted-foreground transition-colors hover:bg-muted hover:text-card-foreground"
-											>
-												<span>Follow {defaultSlot} slot</span>
-											</button>
-										)}
-										<ModelMenuList
-											models={catalog ?? undefined}
-											effectiveId={modelId || undefined}
-											effectiveProvider={provider || undefined}
-											vision={role === "visualMaker"}
-											onPick={(entry) => {
-												const next = populateLevel(thinking || undefined, entry.supportedLevels, entry.defaultThinkingLevel);
-												onSectionChange(composeRoleModel(agent, role, entry.provider, entry.id, next));
+							rowTestid={`visual-engine-role-${role}`}
+							modelTestid={`visual-engine-model-${role}`}
+							modelMenuTestid={`visual-engine-model-menu-${role}`}
+							thinkingTestid={`visual-engine-thinking-${role}`}
+							thinkingMenuTestid={`visual-engine-thinking-menu-${role}`}
+							modelValue={modelId ? prettyModel(modelId) : ""}
+							modelHint={modelId ? `${provider}:${modelId}` : undefined}
+							modelEmptyLabel="Follow slot"
+							modelTriggerWidthClass="min-w-24"
+							thinkingValue={thinking}
+							thinkingEmptyLabel="Slot default"
+							thinkingTriggerWidthClass="w-24"
+							effectiveThinkingLevel={thinking || undefined}
+							levels={levels}
+							modelId={modelId}
+							provider={provider}
+							vision={role === "visualMaker"}
+							catalog={catalog}
+							footer={
+								catalog && catalog.length === 0
+									? "No models — add a provider key in Keys"
+									: `Overrides ${defaultSlot} slot for ${role}`
+							}
+							thisMenuOpen={thisMenuOpen}
+							menuAnchorRef={menuAnchorRef}
+							onToggleMenu={(kind) => setOpenMenu(thisMenuOpen === kind ? null : { target: role, kind })}
+							onCloseMenu={() => setOpenMenu(null)}
+							onPickModel={(entry) => {
+								const next = populateLevel(thinking || undefined, entry.supportedLevels, entry.defaultThinkingLevel);
+								onSectionChange(composeRoleModel(agent, role, entry.provider, entry.id, next));
+								setOpenMenu(null);
+							}}
+							onPickThinking={(level) => {
+								onSectionChange(composeRoleModel(agent, role, provider, modelId, level));
+								setOpenMenu(null);
+							}}
+							resetButton={
+								modelId
+									? {
+											testid: `visual-engine-reset-${role}`,
+											label: `Follow ${defaultSlot} slot`,
+											onClick: () => {
+												onSectionChange(composeRoleModel(agent, role, "", "", ""));
 												setOpenMenu(null);
-											}}
-											footer={
-												catalog && catalog.length === 0
-													? "No models — add a provider key in Keys"
-													: `Overrides ${defaultSlot} slot for ${role}`
-											}
-										/>
-									</MenuShell>
-								)}
-								{thisMenuOpen === "thinking" && (
-									<MenuShell
-										preferredSide="down"
-										anchorTestid={`visual-engine-thinking-${role}`}
-										testid={`visual-engine-thinking-menu-${role}`}
-										onClose={() => { setOpenMenu(null); return "closed"; }}
-										menuClass="flex w-44 flex-col gap-0.5 rounded-xl border border-border bg-card p-2 text-xs shadow-xl"
-									>
-										<ThinkingMenuList
-											levels={levels.map(String)}
-											effectiveLevel={thinking || undefined}
-											onPick={(level) => {
-												onSectionChange(composeRoleModel(agent, role, provider, modelId, level));
-												setOpenMenu(null);
-											}}
-										/>
-									</MenuShell>
-								)}
-							</span>
-						</SettingsRow>
+											},
+										}
+									: undefined
+							}
+						/>
 					);
 				})}
 				<SettingsRow
@@ -1406,5 +1354,147 @@ export function AgentSection({
 				onClose={() => setOpenSegment(null)}
 			/>}
 		</>
+	);
+}
+
+interface ModelThinkingRowProps {
+	label: string;
+	hint: string;
+	rowTestid: string;
+	modelTestid: string;
+	modelMenuTestid: string;
+	thinkingTestid: string;
+	thinkingMenuTestid: string;
+	modelValue: string;
+	modelHint?: string;
+	modelEmptyLabel: string;
+	modelTriggerWidthClass: string;
+	thinkingValue: string;
+	thinkingEmptyLabel: string;
+	thinkingTriggerWidthClass: string;
+	effectiveThinkingLevel?: string;
+	levels: readonly ThinkingLevel[];
+	modelId: string;
+	provider: string;
+	vision: boolean;
+	catalog: ModelCatalogEntry[] | undefined;
+	footer: string;
+	thisMenuOpen: "model" | "thinking" | "engine" | "cache" | "mineru-tier" | null;
+	menuAnchorRef: React.RefObject<HTMLSpanElement | null>;
+	controlsClassName?: string;
+	onToggleMenu: (kind: "model" | "thinking") => void;
+	onCloseMenu: () => void;
+	onPickModel: (entry: ModelCatalogEntry) => void;
+	onPickThinking: (level: string) => void;
+	resetButton?: { testid: string; label: string; onClick: () => void };
+	leading?: React.ReactNode;
+	trailing?: React.ReactNode;
+}
+
+function ModelThinkingRow({
+	label,
+	hint,
+	rowTestid,
+	modelTestid,
+	modelMenuTestid,
+	thinkingTestid,
+	thinkingMenuTestid,
+	modelValue,
+	modelHint,
+	modelEmptyLabel,
+	modelTriggerWidthClass,
+	thinkingValue,
+	thinkingEmptyLabel,
+	thinkingTriggerWidthClass,
+	effectiveThinkingLevel,
+	levels,
+	modelId,
+	provider,
+	vision,
+	catalog,
+	footer,
+	thisMenuOpen,
+	menuAnchorRef,
+	controlsClassName,
+	onToggleMenu,
+	onCloseMenu,
+	onPickModel,
+	onPickThinking,
+	resetButton,
+	leading,
+	trailing,
+}: ModelThinkingRowProps) {
+	return (
+		<SettingsRow label={label} hint={hint} testid={rowTestid}>
+			<span
+				ref={thisMenuOpen ? menuAnchorRef : undefined}
+				className={cn("relative flex items-center gap-2", controlsClassName)}
+			>
+				{leading}
+				<MenuTrigger
+					value={modelValue}
+					hint={modelHint}
+					emptyLabel={modelEmptyLabel}
+					ariaLabel={`${label} model`}
+					testid={modelTestid}
+					open={thisMenuOpen === "model"}
+					onClick={() => onToggleMenu("model")}
+					widthClass={modelTriggerWidthClass}
+				/>
+				<MenuTrigger
+					value={thinkingValue}
+					emptyLabel={thinkingEmptyLabel}
+					ariaLabel={`${label} thinking`}
+					testid={thinkingTestid}
+					open={thisMenuOpen === "thinking"}
+					onClick={() => onToggleMenu("thinking")}
+					widthClass={thinkingTriggerWidthClass}
+				/>
+				{trailing}
+				{thisMenuOpen === "model" && (
+					<MenuShell
+						preferredSide="down"
+						anchorTestid={modelTestid}
+						testid={modelMenuTestid}
+						onClose={() => { onCloseMenu(); return "closed"; }}
+						menuClass="flex w-[22rem] flex-col rounded-xl border border-border bg-card p-2 text-xs shadow-xl"
+					>
+						{resetButton && (
+							<button
+								type="button"
+								data-testid={resetButton.testid}
+								onClick={resetButton.onClick}
+								className="mb-1 flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-muted-foreground transition-colors hover:bg-muted hover:text-card-foreground"
+							>
+								<span>{resetButton.label}</span>
+							</button>
+						)}
+						<ModelMenuList
+							models={catalog}
+							effectiveId={modelId || undefined}
+							effectiveProvider={provider || undefined}
+							vision={vision}
+							onPick={onPickModel}
+							footer={footer}
+						/>
+					</MenuShell>
+				)}
+				{thisMenuOpen === "thinking" && (
+					<MenuShell
+						preferredSide="down"
+						anchorTestid={thinkingTestid}
+						testid={thinkingMenuTestid}
+						onClose={() => { onCloseMenu(); return "closed"; }}
+						menuClass="flex w-44 flex-col gap-0.5 rounded-xl border border-border bg-card p-2 text-xs shadow-xl"
+					>
+						<ThinkingMenuList
+							levels={levels.map(String)}
+							effectiveLevel={effectiveThinkingLevel}
+							onPick={onPickThinking}
+						/>
+					</MenuShell>
+				)}
+			</span>
+		</SettingsRow>
 	);
 }

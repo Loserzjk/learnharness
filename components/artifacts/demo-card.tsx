@@ -1,19 +1,18 @@
 "use client";
 
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { DownloadIcon, MaximizeIcon, RotateCcwIcon } from "lucide-react";
 import { Toggle } from "@/components/settings/controls";
 import { InvertDiscIcon } from "@/components/artifacts/invert-disc";
 import { ChatActionsContext } from "@/components/chat";
 import { downloadFile, slugFilename } from "@/components/artifacts/download";
 import { DispatchCard } from "@/components/artifacts/dispatch-card";
-import { useAppearance } from "@/components/settings/appearance";
+import { useDemoThemeSync } from "@/components/artifacts/use-demo-theme-sync";
 import { useSessionMermaid } from "@/components/session-overlay";
 import {
 	assembleDemoDocument,
 	DEMO_BRIDGE_SCRIPT,
 	normalizeDemoKits,
-	resolveVisualThemePalette,
 	type ArtifactPartProps,
 	type DemoKitId,
 	type DemoKitPayload,
@@ -156,9 +155,6 @@ function DemoFrame({
 }) {
 	const actions = useContext(ChatActionsContext);
 	const overlay = useSessionMermaid();
-	const { resolvedMode, colors } = useAppearance();
-	const palette = useMemo(() => resolveVisualThemePalette(resolvedMode, colors), [resolvedMode, colors]);
-	const initialThemeRef = useRef({ mode: resolvedMode, palette });
 
 	const iframeRef = useRef<HTMLIFrameElement | null>(null);
 	const [state, setState] = useState<DemoBridgeState>(INITIAL_DEMO_BRIDGE_STATE);
@@ -170,23 +166,27 @@ function DemoFrame({
 	const [kitState, setKitState] = useState<{
 		bundles: Partial<Record<DemoKitId, DemoKitPayload>>;
 		ready: boolean;
+		error: string | null;
 	}>(() => {
 		const { bundles, missing } = readCachedBundles(declaredKits);
-		return { bundles, ready: missing.length === 0 };
+		return { bundles, ready: missing.length === 0, error: null };
 	});
+
+	const { resolvedMode, palette, syncThemeToIframe } = useDemoThemeSync(iframeRef, resetKey, kitState.ready);
+	const initialThemeRef = useRef({ mode: resolvedMode, palette });
 
 	useEffect(() => {
 		const { bundles, missing } = readCachedBundles(declaredKits);
 		if (missing.length === 0) {
-			setKitState({ bundles, ready: true });
+			setKitState({ bundles, ready: true, error: null });
 			return;
 		}
 		if (typeof fetch !== "function") {
-			setKitState({ bundles, ready: true });
+			setKitState({ bundles, ready: true, error: null });
 			return;
 		}
 		let cancelled = false;
-		setKitState({ bundles, ready: false });
+		setKitState({ bundles, ready: false, error: null });
 		fetch(`/api/visual-kits?kits=${encodeURIComponent(missing.join(","))}`)
 			.then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
 			.then((data: { bundles?: Partial<Record<DemoKitId, DemoKitPayload>> }) => {
@@ -197,11 +197,22 @@ function DemoFrame({
 				}
 				if (!cancelled) {
 					const next = readCachedBundles(declaredKits);
-					setKitState({ bundles: next.bundles, ready: true });
+					if (next.missing.length > 0) {
+						setKitState({
+							bundles: next.bundles,
+							ready: false,
+							error: `Missing offline visual kit(s): ${next.missing.join(", ")}`,
+						});
+					} else {
+						setKitState({ bundles: next.bundles, ready: true, error: null });
+					}
 				}
 			})
-			.catch(() => {
-				if (!cancelled) setKitState({ bundles, ready: true });
+			.catch((err: unknown) => {
+				if (!cancelled) {
+					const msg = err instanceof Error && err.message ? err.message : "Failed to load offline visual kits.";
+					setKitState({ bundles, ready: false, error: msg });
+				}
 			});
 		return () => {
 			cancelled = true;
@@ -228,21 +239,6 @@ function DemoFrame({
 			}),
 		[html, declaredKits, kitState.bundles],
 	);
-
-	const syncThemeToIframe = useCallback(() => {
-		try {
-			iframeRef.current?.contentWindow?.postMessage(
-				{ type: "demo-theme", mode: resolvedMode, palette },
-				"*",
-			);
-		} catch {
-			/* ignore */
-		}
-	}, [resolvedMode, palette]);
-
-	useEffect(() => {
-		syncThemeToIframe();
-	}, [syncThemeToIframe, resetKey, kitState.ready]);
 
 	const handleReset = () => {
 		setState(INITIAL_DEMO_BRIDGE_STATE);
@@ -293,9 +289,13 @@ function DemoFrame({
 						type="button"
 						aria-label="Download demo as HTML"
 						title="Download offline HTML"
-						onClick={() => downloadFile(`${slugFilename(title)}.html`, srcDoc, "text/html")}
+						disabled={!kitState.ready}
+						onClick={() => {
+							if (!kitState.ready) return;
+							downloadFile(`${slugFilename(title)}.html`, srcDoc, "text/html");
+						}}
 						data-testid="demo-download"
-						className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+						className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
 					>
 						<DownloadIcon className="size-3.5" />
 					</button>
@@ -304,16 +304,18 @@ function DemoFrame({
 							type="button"
 							aria-label="Open demo fullscreen"
 							title="Open fullscreen"
-							onClick={() =>
+							disabled={!kitState.ready}
+							onClick={() => {
+								if (!kitState.ready) return;
 								overlay.openDemo?.({
 									title,
 									srcDoc,
 									themeAware,
 									inverted: !themeAware && inverted,
-								})
-							}
+								});
+							}}
 							data-testid="demo-open"
-							className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+							className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
 						>
 							<MaximizeIcon className="size-3.5" />
 						</button>
@@ -354,6 +356,13 @@ function DemoFrame({
 					}}
 					data-testid="demo-iframe"
 				/>
+			) : kitState.error ? (
+				<div
+					data-testid="demo-kit-error"
+					className="mt-2 flex h-[360px] items-center justify-center rounded-lg border border-error/40 bg-error/10 px-4 text-center text-xs text-error"
+				>
+					Failed to load offline visual kits: {kitState.error}
+				</div>
 			) : (
 				<div className="mt-2 flex h-[360px] items-center justify-center rounded-lg border bg-background text-xs text-muted-foreground">
 					Loading offline visual kits…

@@ -60,7 +60,7 @@ mark on the wrong corner, a vector pointing the wrong way, a point plotted at th
 failure even if it renders cleanly.
 
 Your tools:
-- write_diagram({ spec, notes? }) — (non-annotation figures) compile an ELK or Mermaid flowchart spec deterministically into a crisp, non-overlapping SVG in one call.
+- write_diagram({ spec, notes? }) — (non-annotation figures) compile a declarative ELK, Mermaid, ECharts, or Math coordinate spec deterministically into a crisp, non-overlapping SVG in one call.
 - write_svg({ svg }) — write the complete <svg>…</svg> source (overwrites the previous version).
 - edit_svg({ old_text, new_text }) — a surgical exact-match replacement in the current SVG:
   old_text must appear EXACTLY ONCE; it is replaced by new_text. Call write_svg first. For anything
@@ -121,11 +121,11 @@ export function createVisualTools(mode: { pdf?: boolean; declarative?: boolean }
 					write_diagram: {
 						name: "write_diagram",
 						description:
-							"Compile a declarative architecture/flowchart spec (ELK.js or Mermaid flowchart) deterministically into a clean, non-overlapping SVG in one call.",
+							"Compile a declarative visual spec (ELK.js, Mermaid, ECharts, or Math coordinate plot) deterministically into a clean, non-overlapping SVG in one call.",
 						parameters: Type.Object({
 							spec: Type.Any({
 								description:
-									'Declarative diagram spec: { kind: "elk", title?, direction?: "DOWN"|"RIGHT"|"UP"|"LEFT", nodes: [{ id, label, sublabel?, tone?, children? }], edges?: [{ from, to, label?, style? }] } or { kind: "mermaid", title?, code }.',
+									'Declarative diagram/chart/plot spec: { kind: "elk", title?, direction?, nodes, edges? }, { kind: "mermaid", title?, code }, { kind: "echarts", title?, chartType?, xAxis?, yAxis?, visualMap?, series }, or { kind: "math", title?, xRange, yRange, curves?, parametricCurves?, tangents?, shadedAreas?, vectors?, points? }.',
 							}),
 							notes: Type.Optional(Type.String({ description: "1-2 sentences of notes for the teacher describing what the figure shows." })),
 						}),

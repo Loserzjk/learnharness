@@ -1,15 +1,7 @@
 import type { MathVisualSpec, VisualNodeTone } from "../core/contracts/jobs.ts";
 import { renderKatexToSvgGroup, validateKatexFormula } from "./katex-svg.ts";
 import { compileMathExpression, type MathEvaluator } from "./math-expr.ts";
-
-function escapeXml(value: string): string {
-	return value
-		.replace(/&/g, "&amp;")
-		.replace(/</g, "&lt;")
-		.replace(/>/g, "&gt;")
-		.replace(/"/g, "&quot;")
-		.replace(/'/g, "&#39;");
-}
+import { escapeXml } from "./xml.ts";
 
 function toneStroke(tone: VisualNodeTone | undefined): string {
 	switch (tone) {

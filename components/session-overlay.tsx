@@ -9,8 +9,9 @@ import { useAppearance } from "@/components/settings/appearance";
 import { MermaidError } from "@/components/mermaid-error";
 import { Hint } from "@/components/ui/hint";
 import { SvgImage } from "@/components/artifacts/svg-image";
+import { useDemoThemeSync } from "@/components/artifacts/use-demo-theme-sync";
 import { EChartsFigure } from "@/components/visual-engine/echarts-figure";
-import { resolveVisualThemePalette, type EChartsVisualSpec } from "@/src/core";
+import type { EChartsVisualSpec } from "@/src/core";
 import { InteractionLayerOwner, useInteractionLayer } from "./interaction-layers";
 
 /**
@@ -381,8 +382,7 @@ export function DemoOverlay({
 	const rootRef = useRef<HTMLDivElement>(null);
 	const iframeRef = useRef<HTMLIFrameElement>(null);
 	const [resetKey, setResetKey] = useState(0);
-	const { resolvedMode, colors } = useAppearance();
-	const palette = useMemo(() => resolveVisualThemePalette(resolvedMode, colors), [resolvedMode, colors]);
+	const { syncThemeToIframe } = useDemoThemeSync(iframeRef, resetKey);
 
 	const layer = useInteractionLayer({
 		kind: "view",
@@ -393,21 +393,6 @@ export function DemoOverlay({
 			return "closed";
 		},
 	});
-
-	const syncTheme = () => {
-		try {
-			iframeRef.current?.contentWindow?.postMessage(
-				{ type: "demo-theme", mode: resolvedMode, palette },
-				"*",
-			);
-		} catch {
-			/* ignore */
-		}
-	};
-
-	useEffect(() => {
-		syncTheme();
-	}, [resolvedMode, palette, resetKey]);
 
 	return (
 		<InteractionLayerOwner.Provider value={layer.id}>
@@ -456,7 +441,7 @@ export function DemoOverlay({
 						title={`${demo.title} (fullscreen)`}
 						sandbox="allow-scripts"
 						srcDoc={demo.srcDoc}
-						onLoad={syncTheme}
+						onLoad={syncThemeToIframe}
 						className="h-full w-full border-0"
 						style={{
 							filter: !demo.themeAware && demo.inverted ? "invert(1) hue-rotate(180deg)" : undefined,
