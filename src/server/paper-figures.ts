@@ -7,6 +7,7 @@
  *   the persisted Figure Index with non-blocking background calibration.
  */
 
+import * as path from "node:path";
 import { codexModelUnavailableError } from "../agent/codex-cli/provider.ts";
 import { piEngineForSpec } from "../agent/models.ts";
 import {
@@ -28,7 +29,16 @@ import { setFileAccessPolicy } from "../agent/tools/file-access.ts";
 import { loadPaperDocument, relocatePaperArtifactsIfStale } from "../agent/tools/paper-document.ts";
 import type { ChatSettings } from "../core/contracts.ts";
 import { collectPaperTranslationsFromMessages, inferPaperBilingual } from "../core/paper-excerpt.ts";
-import { fusePaperFiguresWithIndex } from "../core/paper-figures.ts";
+import {
+	PAPER_FIGURE_INDEX_VERSION,
+	fusePaperFiguresWithIndex,
+	normalizeFigureRelativePath,
+	parseFigureReference,
+	stableFigureId,
+	type PaperFigureCategory,
+	type PaperFigureEntry,
+	type PaperFigureIndex,
+} from "../core/paper-figures.ts";
 import { resolveSlot, type EffectiveModelSpec } from "../core/settings-resolution.ts";
 import { fileAccessPolicy } from "./file-access.ts";
 import { providerKeyPresent } from "./keys.ts";
@@ -213,6 +223,260 @@ export async function getPaperDocumentResponse(chatId: string): Promise<Response
 			ignoredFigures,
 			figureCalibration: calibration.snapshot,
 			translations,
+		});
+	} catch (err) {
+		return paperErrorResponse(err, "Paper markdown file not found");
+	}
+}
+
+function getReadyPaperChat(chatId: string) {
+	const chat = stores.chatStore.getChat(chatId);
+	if (!chat) {
+		return { ok: false as const, error: Response.json({ error: "Chat not found" }, { status: 404 }) };
+	}
+	if (chat.kind !== "paper" || chat.paper?.status !== "ready" || !chat.paper.artifacts) {
+		return {
+			ok: false as const,
+			error: Response.json({ error: "Paper document is not ready for this session" }, { status: 409 }),
+		};
+	}
+	return { ok: true as const, chat, artifacts: chat.paper.artifacts };
+}
+
+/** Build the HTTP response for `POST /api/chats/[id]/paper/figures/calibrate`. */
+export async function calibratePaperFiguresResponse(chatId: string, req: Request): Promise<Response> {
+	const ready = getReadyPaperChat(chatId);
+	if (!ready.ok) return ready.error;
+
+	let body: { page?: unknown; force?: unknown } = {};
+	const rawText = await req.text().catch(() => "");
+	if (rawText.trim()) {
+		try {
+			const parsed = JSON.parse(rawText);
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+				return Response.json({ error: "Request body must be a JSON object" }, { status: 400 });
+			}
+			body = parsed as { page?: unknown; force?: unknown };
+		} catch {
+			return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+		}
+	}
+
+	let page: number | undefined;
+	if (body.page !== undefined) {
+		if (typeof body.page !== "number" || !Number.isInteger(body.page) || body.page < 1) {
+			return Response.json({ error: "Invalid page number" }, { status: 400 });
+		}
+		page = body.page;
+	}
+
+	const force = typeof body.force === "boolean" ? body.force : true;
+
+	try {
+		const artifacts = await relocatePaperArtifactsIfStale(ready.artifacts);
+		const doc = await loadPaperDocument(artifacts);
+		if (page !== undefined && page > doc.pageCount) {
+			return Response.json({ error: `Page ${page} exceeds document pageCount (${doc.pageCount})` }, { status: 400 });
+		}
+
+		const target: PaperFigureTarget = {
+			chatId,
+			artifacts,
+			chatSettings: ready.chat.settings,
+			chatStore: stores.chatStore,
+		};
+
+		const calibration = await startPaperFigureCalibration(
+			target,
+			doc,
+			page !== undefined
+				? { pages: [page], priorityPages: [page], force, preserveManual: false }
+				: { force, preserveManual: true },
+		);
+
+		if (calibration.snapshot.status === "unavailable" || calibration.snapshot.unavailableCode) {
+			return Response.json(
+				{
+					error: calibration.snapshot.unavailableReason || "当前没有可用的视觉校准模型。",
+					code: calibration.snapshot.unavailableCode ?? "model_unavailable",
+					calibration: calibration.snapshot,
+				},
+				{ status: 503 },
+			);
+		}
+
+		return Response.json({
+			started: calibration.started,
+			calibration: calibration.snapshot,
+		});
+	} catch (err) {
+		return paperErrorResponse(err, "Paper markdown file not found");
+	}
+}
+
+function hasUnsafeRelativePath(rawPath: string): boolean {
+	const normalized = rawPath.replace(/\\/g, "/");
+	if (normalized.includes("\0")) return true;
+	if (path.isAbsolute(rawPath) || path.win32.isAbsolute(rawPath) || normalized.startsWith("/")) return true;
+	return normalized.split("/").some((seg) => seg === "..");
+}
+
+/** Build the HTTP response for `PATCH /api/chats/[id]/paper/figures`. */
+export async function patchPaperFigureResponse(chatId: string, req: Request): Promise<Response> {
+	const ready = getReadyPaperChat(chatId);
+	if (!ready.ok) return ready.error;
+
+	let body: {
+		path?: unknown;
+		label?: unknown;
+		summary?: unknown;
+		decorative?: unknown;
+		reset?: unknown;
+	};
+	try {
+		const parsed = await req.json();
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+			return Response.json({ error: "Request body must be a JSON object" }, { status: 400 });
+		}
+		body = parsed as typeof body;
+	} catch {
+		return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+	}
+
+	if (typeof body.path !== "string" || !body.path.trim()) {
+		return Response.json({ error: "Figure path is required" }, { status: 400 });
+	}
+	if (hasUnsafeRelativePath(body.path)) {
+		return Response.json({ error: "Invalid figure path" }, { status: 400 });
+	}
+	const normPath = normalizeFigureRelativePath(body.path);
+	if (!normPath) {
+		return Response.json({ error: "Invalid figure path" }, { status: 400 });
+	}
+
+	if (body.label !== undefined && typeof body.label !== "string") {
+		return Response.json({ error: "label must be a string" }, { status: 400 });
+	}
+	if (body.summary !== undefined && typeof body.summary !== "string") {
+		return Response.json({ error: "summary must be a string" }, { status: 400 });
+	}
+	if (body.decorative !== undefined && typeof body.decorative !== "boolean") {
+		return Response.json({ error: "decorative must be a boolean" }, { status: 400 });
+	}
+	if (body.reset !== undefined && typeof body.reset !== "boolean") {
+		return Response.json({ error: "reset must be a boolean" }, { status: 400 });
+	}
+	const labelInput = typeof body.label === "string" ? body.label : undefined;
+	const summaryInput = typeof body.summary === "string" ? body.summary : undefined;
+	const decorativeInput = typeof body.decorative === "boolean" ? body.decorative : undefined;
+	const isReset = body.reset === true;
+
+	try {
+		const artifacts = await relocatePaperArtifactsIfStale(ready.artifacts);
+		const doc = await loadPaperDocument(artifacts);
+		const rawFig = doc.figures
+			.flatMap((g) => g.items)
+			.find((item) => normalizeFigureRelativePath(item.path) === normPath);
+		if (!rawFig) {
+			return Response.json({ error: "Figure not found in this paper document" }, { status: 404 });
+		}
+
+		const target: PaperFigureTarget = {
+			chatId,
+			artifacts,
+			chatSettings: ready.chat.settings,
+			chatStore: stores.chatStore,
+		};
+
+		const nowIso = new Date().toISOString();
+		let updatedEntry: PaperFigureEntry | null = null;
+
+		await mutatePaperFigureIndex(target, (current) => {
+			const base: PaperFigureIndex = current ?? {
+				version: PAPER_FIGURE_INDEX_VERSION,
+				updatedAt: nowIso,
+				entries: {},
+				pages: {},
+			};
+			const nextEntries = { ...base.entries };
+			const nextPages = { ...base.pages };
+
+			if (isReset) {
+				delete nextEntries[normPath];
+				delete nextPages[String(rawFig.page)];
+				updatedEntry = null;
+				return {
+					version: PAPER_FIGURE_INDEX_VERSION,
+					updatedAt: nowIso,
+					entries: nextEntries,
+					pages: nextPages,
+				};
+			}
+
+			const existing = nextEntries[normPath];
+			const nextSummary =
+				summaryInput !== undefined
+					? summaryInput.trim().slice(0, 280)
+					: (existing?.summary ?? rawFig.caption ?? "").trim().slice(0, 280);
+
+			const isDecorative =
+				decorativeInput !== undefined ? decorativeInput : existing?.category === "decorative";
+
+			if (isDecorative) {
+				updatedEntry = {
+					id: stableFigureId(normPath),
+					page: rawFig.page,
+					path: normPath,
+					category: "decorative",
+					keys: [],
+					summary: nextSummary,
+					status: "verified",
+					source: "manual",
+					updatedAt: nowIso,
+				};
+			} else {
+				const rawLabel =
+					labelInput !== undefined
+						? labelInput.trim()
+						: existing?.category === "decorative"
+							? ""
+							: (existing?.label ?? "").trim();
+				const parsed = rawLabel ? parseFigureReference(rawLabel) : null;
+				const category: PaperFigureCategory = parsed
+					? parsed.category
+					: rawLabel
+						? "unnumbered"
+						: "unnumbered";
+
+				updatedEntry = {
+					id: stableFigureId(normPath),
+					page: rawFig.page,
+					path: normPath,
+					category,
+					...(parsed ? { label: parsed.canonicalLabel } : rawLabel ? { label: rawLabel } : {}),
+					...(parsed?.primaryKey ? { primaryKey: parsed.primaryKey } : {}),
+					...(parsed?.parentKey ? { parentKey: parsed.parentKey } : {}),
+					keys: parsed ? parsed.keys : [],
+					summary: nextSummary,
+					status: "verified",
+					source: "manual",
+					updatedAt: nowIso,
+				};
+			}
+
+			nextEntries[normPath] = updatedEntry;
+			return {
+				version: PAPER_FIGURE_INDEX_VERSION,
+				updatedAt: nowIso,
+				entries: nextEntries,
+				pages: nextPages,
+			};
+		});
+
+		return Response.json({
+			ok: true,
+			reset: isReset,
+			entry: updatedEntry,
 		});
 	} catch (err) {
 		return paperErrorResponse(err, "Paper markdown file not found");

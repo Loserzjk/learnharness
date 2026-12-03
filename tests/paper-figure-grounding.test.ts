@@ -1129,3 +1129,335 @@ describe("Single-flight dedup, bounded concurrency, per-page priority wait & cro
 		assert.equal(fs.existsSync(path.join(archDir, "figures.json")), false);
 	});
 });
+
+describe("Manual figure override and recalibration controls (Ticket 04)", () => {
+	it("POST /api/chats/:id/paper/figures/calibrate recalibrates full doc preserving manual entries, overrides single page when page is given, and returns 503 without destroying index when no vision model is available", async () => {
+		const { POST: postCalibrate } = await import("../app/api/chats/[id]/paper/figures/calibrate/route.ts");
+		const archive = seedArchiveWithImages({
+			title: "Recalibrate Paper",
+			pages: [
+				{ page: 1, imageFiles: ["p1.png"], markdown: "![](images/p1.png)\n\nFig. 1: First." },
+				{ page: 2, imageFiles: ["p2.png"], markdown: "![](images/p2.png)\n\nFig. 2: Second." },
+			],
+		});
+		const artifacts = {
+			markdownPath: archive.markdownPath,
+			pagesJsonPath: archive.pagesJsonPath,
+			imagesDir: archive.imagesDir,
+			cacheKey: archive.cacheKey,
+			pageCount: 2,
+		};
+		const chat = chatStore.createChat("Recalibrate Paper", "paper", {
+			source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "recal.pdf" },
+			status: "ready",
+			artifacts,
+		});
+
+		// Seed initial figures.json with a manual entry on page 1 and an auto entry on page 2
+		const archDir = path.dirname(archive.markdownPath);
+		fs.writeFileSync(
+			path.join(archDir, "figures.json"),
+			JSON.stringify({
+				version: 1,
+				updatedAt: "2026-12-03T00:00:00.000Z",
+				entries: {
+					"images/p1.png": {
+						id: stableFigureId("images/p1.png"),
+						page: 1,
+						path: "images/p1.png",
+						category: "figure",
+						label: "Fig. 1a",
+						primaryKey: "fig:1a",
+						parentKey: "fig:1",
+						keys: ["fig:1a"],
+						summary: "Manual summary on page 1",
+						status: "verified",
+						source: "manual",
+					},
+					"images/p2.png": {
+						id: stableFigureId("images/p2.png"),
+						page: 2,
+						path: "images/p2.png",
+						category: "figure",
+						label: "Fig. 2a",
+						primaryKey: "fig:2a",
+						parentKey: "fig:2",
+						keys: ["fig:2a"],
+						summary: "Old auto summary on page 2",
+						status: "verified",
+						source: "vision",
+					},
+				},
+				pages: {
+					"1": { page: 1, status: "completed", model: "old:model", updatedAt: "2026-12-03T00:00:00.000Z" },
+					"2": { page: 2, status: "completed", model: "old:model", updatedAt: "2026-12-03T00:00:00.000Z" },
+				},
+			}),
+		);
+
+		// 1. Unavailable vision model returns 503 with clear error and does not destroy existing figures.json
+		paperFigureVisionEngineOverride.current = async () => ({
+			ok: false,
+			code: "no_vision_model",
+			reason: "未配置支持图像输入的视觉模型。",
+		});
+		const unavailRes = await postCalibrate(
+			new Request("http://localhost/api/chats/x/paper/figures/calibrate", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({}),
+			}),
+			{ params: Promise.resolve({ id: chat.id }) },
+		);
+		assert.equal(unavailRes.status, 503);
+		const unavailBody = await unavailRes.json();
+		assert.match(unavailBody.error, /视觉模型/);
+		const preservedRaw = JSON.parse(fs.readFileSync(path.join(archDir, "figures.json"), "utf8"));
+		assert.equal(preservedRaw.entries["images/p1.png"].summary, "Manual summary on page 1");
+
+		// 2. Full-doc recalibration preserves manual entry on page 1, updates auto entry on page 2
+		const faux = createFauxCore({});
+		const respondByPage = (ctx: TranscriptContext) => {
+			const promptText = JSON.stringify(ctx.messages);
+			if (promptText.includes("Target page: 1 of")) {
+				return fauxAssistantMessage([
+					fauxText(
+						JSON.stringify({
+							figures: [{ path: "images/p1.png", category: "figure", label: "Fig. 1b", summary: "Model tried overwrite", status: "verified" }],
+						}),
+					),
+				]);
+			}
+			return fauxAssistantMessage([
+				fauxText(
+					JSON.stringify({
+						figures: [{ path: "images/p2.png", category: "figure", label: "Fig. 2b", summary: "Updated auto summary on page 2", status: "verified" }],
+					}),
+				),
+			]);
+		};
+		faux.setResponses([respondByPage, respondByPage]);
+		paperFigureVisionEngineOverride.current = async () => ({
+			ok: true,
+			engine: { model: faux.getModel(), streamFn: faux.streamSimple, level: "off" },
+			modelId: "faux:recal",
+			tier: "vision",
+		});
+
+		const fullRes = await postCalibrate(
+			new Request("http://localhost/api/chats/x/paper/figures/calibrate", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({}),
+			}),
+			{ params: Promise.resolve({ id: chat.id }) },
+		);
+		assert.equal(fullRes.status, 200);
+		await waitForPaperFigureCalibrationIdle({ chatId: chat.id, artifacts });
+
+		const afterFull = JSON.parse(fs.readFileSync(path.join(archDir, "figures.json"), "utf8"));
+		assert.equal(afterFull.entries["images/p1.png"].source, "manual");
+		assert.equal(afterFull.entries["images/p1.png"].label, "Fig. 1a");
+		assert.equal(afterFull.entries["images/p1.png"].summary, "Manual summary on page 1");
+		assert.equal(afterFull.entries["images/p2.png"].source, "vision");
+		assert.equal(afterFull.entries["images/p2.png"].label, "Fig. 2b");
+
+		// 3. Single-page recalibration for page 1 explicitly overrides the manual entry on page 1
+		faux.setResponses([
+			() =>
+				fauxAssistantMessage([
+					fauxText(
+						JSON.stringify({
+							figures: [{ path: "images/p1.png", category: "figure", label: "Fig. 1c", summary: "Single-page override", status: "verified" }],
+						}),
+					),
+				]),
+		]);
+		const pageRes = await postCalibrate(
+			new Request("http://localhost/api/chats/x/paper/figures/calibrate", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ page: 1 }),
+			}),
+			{ params: Promise.resolve({ id: chat.id }) },
+		);
+		assert.equal(pageRes.status, 200);
+		await waitForPaperFigureCalibrationIdle({ chatId: chat.id, artifacts });
+
+		const afterPage1 = JSON.parse(fs.readFileSync(path.join(archDir, "figures.json"), "utf8"));
+		assert.equal(afterPage1.entries["images/p1.png"].source, "vision");
+		assert.equal(afterPage1.entries["images/p1.png"].label, "Fig. 1c");
+		assert.equal(afterPage1.entries["images/p1.png"].summary, "Single-page override");
+	});
+
+	it("PATCH /api/chats/:id/paper/figures validates path boundaries, persists manual label/summary/decorative/reset to figures.json, and reflects immediately in GET /document", async () => {
+		const { PATCH: patchFigure } = await import("../app/api/chats/[id]/paper/figures/route.ts");
+		const archive = seedArchiveWithImages({
+			title: "Patch Archive Paper",
+			pages: [
+				{ page: 1, imageFiles: ["imgA.png", "imgB.png"], markdown: "![](images/imgA.png)\n\n![](images/imgB.png)\n\nFig. 1: Pair." },
+			],
+		});
+		const artifacts = {
+			markdownPath: archive.markdownPath,
+			pagesJsonPath: archive.pagesJsonPath,
+			imagesDir: archive.imagesDir,
+			cacheKey: archive.cacheKey,
+			pageCount: 1,
+		};
+		const chat = chatStore.createChat("Patch Archive Paper", "paper", {
+			source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "patch.pdf" },
+			status: "ready",
+			artifacts,
+		});
+
+		// Reject path traversal
+		const traversalRes = await patchFigure(
+			new Request("http://localhost/api/chats/x/paper/figures", {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ path: "../outside.png", label: "Fig. 1a" }),
+			}),
+			{ params: Promise.resolve({ id: chat.id }) },
+		);
+		assert.equal(traversalRes.status, 400);
+
+		// Reject unknown figure path not in document
+		const missingFigRes = await patchFigure(
+			new Request("http://localhost/api/chats/x/paper/figures", {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ path: "images/does-not-exist.png", label: "Fig. 1a" }),
+			}),
+			{ params: Promise.resolve({ id: chat.id }) },
+		);
+		assert.equal(missingFigRes.status, 404);
+
+		// Manual edit label (range) + summary
+		const editRes = await patchFigure(
+			new Request("http://localhost/api/chats/x/paper/figures", {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					path: "images/imgA.png",
+					label: "Fig. 5d–f",
+					summary: "Manual range summary",
+				}),
+			}),
+			{ params: Promise.resolve({ id: chat.id }) },
+		);
+		assert.equal(editRes.status, 200);
+		const editBody = await editRes.json();
+		assert.equal(editBody.entry.source, "manual");
+		assert.equal(editBody.entry.status, "verified");
+		assert.equal(editBody.entry.label, "Fig. 5d–f");
+		assert.equal(editBody.entry.parentKey, "fig:5");
+		assert.deepEqual(editBody.entry.keys, ["fig:5d-f", "fig:5d", "fig:5e", "fig:5f"]);
+
+		// Verify GET /document reflects it immediately without needing recalibration
+		paperFigureVisionEngineOverride.current = async () => ({
+			ok: false,
+			code: "no_vision_model",
+			reason: "none",
+		});
+		const docRes1 = await getPaperDocument(new Request("http://localhost/api/chats/x/paper/document"), {
+			params: Promise.resolve({ id: chat.id }),
+		});
+		const docBody1 = await docRes1.json();
+		const figA1 = docBody1.figures[0].items.find((i: { path: string }) => i.path === "images/imgA.png");
+		assert.equal(figA1.label, "Fig. 5d–f");
+		assert.equal(figA1.summary, "Manual range summary");
+		assert.equal(figA1.source, "manual");
+		assert.equal(figA1.status, "verified");
+
+		// Mark imgB as decorative -> moves to ignoredFigures
+		const decoRes = await patchFigure(
+			new Request("http://localhost/api/chats/x/paper/figures", {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ path: "images/imgB.png", decorative: true }),
+			}),
+			{ params: Promise.resolve({ id: chat.id }) },
+		);
+		assert.equal(decoRes.status, 200);
+		const docRes2 = await getPaperDocument(new Request("http://localhost/api/chats/x/paper/document"), {
+			params: Promise.resolve({ id: chat.id }),
+		});
+		const docBody2 = await docRes2.json();
+		assert.equal(docBody2.figures[0].items.length, 1);
+		assert.equal(docBody2.ignoredFigures.length, 1);
+		assert.equal(docBody2.ignoredFigures[0].path, "images/imgB.png");
+		assert.equal(docBody2.ignoredFigures[0].source, "manual");
+
+		// Restore imgB from decorative -> returns to main figures
+		const restoreRes = await patchFigure(
+			new Request("http://localhost/api/chats/x/paper/figures", {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ path: "images/imgB.png", decorative: false }),
+			}),
+			{ params: Promise.resolve({ id: chat.id }) },
+		);
+		assert.equal(restoreRes.status, 200);
+		const docRes3 = await getPaperDocument(new Request("http://localhost/api/chats/x/paper/document"), {
+			params: Promise.resolve({ id: chat.id }),
+		});
+		const docBody3 = await docRes3.json();
+		assert.equal(docBody3.figures[0].items.length, 2);
+		assert.equal(docBody3.ignoredFigures.length, 0);
+
+		// Reset imgA -> returns to heuristic/unverified
+		const resetRes = await patchFigure(
+			new Request("http://localhost/api/chats/x/paper/figures", {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ path: "images/imgA.png", reset: true }),
+			}),
+			{ params: Promise.resolve({ id: chat.id }) },
+		);
+		assert.equal(resetRes.status, 200);
+		const docRes4 = await getPaperDocument(new Request("http://localhost/api/chats/x/paper/document"), {
+			params: Promise.resolve({ id: chat.id }),
+		});
+		const docBody4 = await docRes4.json();
+		const figA4 = docBody4.figures[0].items.find((i: { path: string }) => i.path === "images/imgA.png");
+		assert.equal(figA4.source, "heuristic");
+		assert.equal(figA4.status, "unverified");
+	});
+
+	it("PATCH /api/chats/:id/paper/figures persists external paper edits to ChatRecord.paper.figureIndex without touching external folder", async () => {
+		const { PATCH: patchFigure } = await import("../app/api/chats/[id]/paper/figures/route.ts");
+		const extDir = fs.mkdtempSync(path.join(tempDataDir, "ext-patch-"));
+		const imagesDir = path.join(extDir, "images");
+		fs.mkdirSync(imagesDir, { recursive: true });
+		fs.writeFileSync(path.join(imagesDir, "ext1.png"), PNG_1X1);
+		const mdPath = path.join(extDir, "paper.md");
+		fs.writeFileSync(mdPath, "# Ext Paper\n\n![](images/ext1.png)\n\nFig. 1: External.\n", "utf8");
+
+		const artifacts = {
+			markdownPath: mdPath,
+			imagesDir,
+			pageCount: 1,
+		};
+		const chat = chatStore.createChat("Ext Patch Paper", "paper", {
+			source: { kind: "mineru-dir", sourcePath: extDir, label: "paper.md" },
+			status: "ready",
+			artifacts,
+		});
+
+		const res = await patchFigure(
+			new Request("http://localhost/api/chats/x/paper/figures", {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ path: "images/ext1.png", label: "Table 2", summary: "External table" }),
+			}),
+			{ params: Promise.resolve({ id: chat.id }) },
+		);
+		assert.equal(res.status, 200);
+		assert.equal(fs.existsSync(path.join(extDir, "figures.json")), false, "must never write into external dir");
+		const updatedChat = chatStore.getChat(chat.id);
+		assert.equal(updatedChat?.paper?.figureIndex?.entries["images/ext1.png"]?.label, "Table 2");
+		assert.equal(updatedChat?.paper?.figureIndex?.entries["images/ext1.png"]?.primaryKey, "table:2");
+		assert.equal(updatedChat?.paper?.figureIndex?.entries["images/ext1.png"]?.source, "manual");
+	});
+});

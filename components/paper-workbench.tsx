@@ -15,6 +15,7 @@ import {
 	type PaperStageFigure,
 } from "@/components/paper-workbench-context";
 import { PaperFigureStage } from "@/components/paper-figure-stage";
+import type { PaperFigurePatchPayload } from "@/components/paper-figure-edit-form";
 import { extractFigureCanonicalKeys } from "@/components/paper-inline-anchors";
 import { PaperPdfReader, type PdfDocumentLoader, type PdfJumpRequest } from "@/components/paper-pdf-reader";
 import { PaperReaderToolbar, type PaperReaderViewMode } from "@/components/paper-reader-toolbar";
@@ -172,6 +173,8 @@ export function PaperWorkbench({
 	const [bilingualDisplayMode, setBilingualDisplayMode] = useState<BilingualDisplayMode>("bilingual");
 	const [pdfJumpRequest, setPdfJumpRequest] = useState<PdfJumpRequest | null>(null);
 	const pdfJumpNonceRef = useRef(0);
+	const [recalibrating, setRecalibrating] = useState(false);
+	const [calibrationError, setCalibrationError] = useState<string | null>(null);
 
 	const artifactKey = paperState.artifacts?.markdownPath ?? "";
 
@@ -432,6 +435,63 @@ export function PaperWorkbench({
 		[splitPercent],
 	);
 
+	const refreshDocument = useCallback(async () => {
+		const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}/paper/document`);
+		if (!res.ok) return;
+		const payload = (await res.json()) as PaperDocumentPayload;
+		if (mountedRef.current) {
+			setDoc(payload);
+		}
+	}, [chatId]);
+
+	const handleRecalibrate = useCallback(
+		async (page?: number) => {
+			if (recalibrating) return;
+			setRecalibrating(true);
+			setCalibrationError(null);
+			try {
+				const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}/paper/figures/calibrate`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(page !== undefined ? { page } : {}),
+				});
+				const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+				if (!res.ok) {
+					if (mountedRef.current) {
+						setCalibrationError(payload?.error || `校准请求失败 (${res.status})`);
+					}
+					return;
+				}
+				await refreshDocument();
+			} catch (err) {
+				if (mountedRef.current) {
+					setCalibrationError(err instanceof Error ? err.message : "校准请求失败");
+				}
+			} finally {
+				if (mountedRef.current) {
+					setRecalibrating(false);
+				}
+			}
+		},
+		[chatId, recalibrating, refreshDocument],
+	);
+
+	const handleEditFigure = useCallback(
+		async (patch: PaperFigurePatchPayload) => {
+			const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}/paper/figures`, {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(patch),
+			});
+			const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+			if (!res.ok) {
+				throw new Error(payload?.error || `保存失败 (${res.status})`);
+			}
+			await refreshDocument();
+		},
+		[chatId, refreshDocument],
+	);
+
 	const figureDocLookup = useMemo(() => {
 		const byPath = new Map<string, PaperDocumentFigure>();
 		const byBase = new Map<string, PaperDocumentFigure>();
@@ -443,8 +503,14 @@ export function PaperWorkbench({
 				if (base && !byBase.has(base)) byBase.set(base, item);
 			}
 		}
+		for (const item of doc?.ignoredFigures ?? []) {
+			const norm = item.path.replace(/\\/g, "/");
+			if (!byPath.has(norm)) byPath.set(norm, item);
+			const base = norm.split("/").pop();
+			if (base && !byBase.has(base)) byBase.set(base, item);
+		}
 		return { byPath, byBase };
-	}, [doc?.figures]);
+	}, [doc?.figures, doc?.ignoredFigures]);
 
 	const resolveDocFigure = useCallback(
 		(fig: PaperStageFigure): PaperDocumentFigure | undefined => {
@@ -956,6 +1022,11 @@ export function PaperWorkbench({
 				onReopenStage={() => setStageCollapsed(false)}
 				onPinCatalogFigure={handlePinCatalogFigure}
 				onViewPdfPage={jumpToPdfPage}
+				onRecalibrateAll={() => void handleRecalibrate()}
+				onRecalibratePage={(page) => void handleRecalibrate(page)}
+				recalibrating={recalibrating}
+				calibrationError={calibrationError}
+				onEditFigure={handleEditFigure}
 			/>
 			{effectiveViewMode === "pdf" ? (
 				<PaperPdfReader
@@ -1021,6 +1092,7 @@ export function PaperWorkbench({
 					heightPercent={stageHeightPercent}
 					hasPdf={Boolean(doc?.hasPdf)}
 					onViewPdfPage={jumpToPdfPage}
+					onEditFigure={handleEditFigure}
 				/>
 			)}
 			{showStage && !stageFullPane && (

@@ -749,3 +749,383 @@ describe("PaperWorkbench Figure Grounding UI (Ticket 03)", () => {
 		}
 	});
 });
+
+describe("PaperWorkbench Manual Override & Recalibration UI (Ticket 04)", () => {
+	it("triggers full-doc and per-page recalibration from All Figures, displays errors on failure, and refreshes on success", async () => {
+		const env = installDom({ innerWidth: 1280 });
+		const calibrateCalls: Array<{ page?: number }> = [];
+		let failNextCalibrate = true;
+		let docVersion = 1;
+
+		const makeDoc = (v: number) => ({
+			title: "Recalibrate UI Paper",
+			pageCount: 2,
+			hasPdf: true,
+			bilingual: true,
+			sections: [],
+			paragraphs: [{ index: 1, id: "p1", page: 1, sectionId: null, sectionTitle: null, text: "Text.", images: [] }],
+			translations: {},
+			figures: [
+				{
+					page: 1,
+					items: [
+						{
+							id: "fig_a",
+							page: 1,
+							path: "images/a.png",
+							assetUrl: "/api/chats/c1/paper/asset?kind=image&path=images%2Fa.png",
+							caption: "Cap A",
+							summary: v === 1 ? "Old A" : "Recalibrated A",
+							label: "Fig. 1a",
+							primaryKey: "fig:1a",
+							parentKey: "fig:1",
+							keys: ["fig:1a"],
+							category: "figure",
+							status: "verified",
+							source: "vision",
+						},
+					],
+				},
+			],
+			ignoredFigures: [],
+			figureCalibration: {
+				status: "completed",
+				totalPages: 1,
+				completedPages: 1,
+				failedPages: 0,
+				inFlightPages: 0,
+				pages: [{ page: 1, status: "completed" }],
+			},
+		});
+
+		globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("/paper/figures/calibrate")) {
+				const body = init?.body ? JSON.parse(String(init.body)) : {};
+				calibrateCalls.push(body);
+				if (failNextCalibrate) {
+					return new Response(JSON.stringify({ error: "未配置支持图像输入的视觉模型。" }), { status: 503 });
+				}
+				docVersion = 2;
+				return new Response(JSON.stringify({ started: true, calibration: makeDoc(2).figureCalibration }), { status: 200 });
+			}
+			if (url.includes("/paper/document")) {
+				return new Response(JSON.stringify(makeDoc(docVersion)), { status: 200 });
+			}
+			return new Response(JSON.stringify({}), { status: 200 });
+		}) as typeof fetch;
+
+		const { PaperWorkbench } = await import("../components/paper-workbench.tsx");
+		const rootEl = env.dom.document.getElementById("root")!;
+		const root = createRoot(rootEl);
+
+		try {
+			await act(async () => {
+				root.render(
+					<PaperWorkbench
+						chatId="chat-recal-ui"
+						paperState={{
+							source: { kind: "mineru-cache", cacheKey: "r".repeat(64) + "_standard", label: "paper" },
+							status: "ready",
+							artifacts: { markdownPath: "/tmp/md.md", pageCount: 2 },
+						}}
+						messages={[]}
+					>
+						<div />
+					</PaperWorkbench>,
+				);
+			});
+			await flush();
+
+			const allBtn = rootEl.querySelector('[data-testid="paper-all-figures-button"]') as HTMLButtonElement;
+			await act(async () => {
+				allBtn.click();
+			});
+
+			const recalAllBtn = rootEl.querySelector('[data-testid="paper-recalibrate-all-button"]') as HTMLButtonElement | null;
+			assert.ok(recalAllBtn, "Should render 重新校准整篇 button");
+
+			// 1. Trigger failing recalibrate -> shows clear error
+			await act(async () => {
+				recalAllBtn.click();
+			});
+			await flush();
+
+			const errEl = rootEl.querySelector('[data-testid="paper-calibration-error"]');
+			assert.ok(errEl, "Should show calibration error message on 503");
+			assert.match(errEl.textContent || "", /视觉模型/);
+
+			// 2. Trigger per-page recalibrate on page 1 -> succeeds and refreshes document
+			failNextCalibrate = false;
+			const recalPageBtn = rootEl.querySelector(
+				'[data-testid="paper-recalibrate-page-button"][data-page="1"]',
+			) as HTMLButtonElement | null;
+			assert.ok(recalPageBtn, "Should render 重校此页 button for page 1");
+			await act(async () => {
+				recalPageBtn.click();
+			});
+			await flush();
+
+			assert.equal(calibrateCalls.length, 2);
+			assert.deepEqual(calibrateCalls[1], { page: 1 });
+			assert.match(rootEl.textContent || "", /Recalibrated A/);
+			assert.equal(rootEl.querySelector('[data-testid="paper-calibration-error"]'), null);
+		} finally {
+			await act(async () => {
+				root.unmount();
+			});
+			env.restore();
+		}
+	});
+
+	it("supports inline editing in All Figures & Stage, restoring ignored decorative figures, and immediately updates anchor resolution", async () => {
+		const env = installDom({ innerWidth: 1280 });
+		const patchCalls: Array<Record<string, unknown>> = [];
+
+		let currentDoc: Record<string, unknown> = {
+			title: "Manual Edit UI Paper",
+			pageCount: 1,
+			hasPdf: false,
+			bilingual: false,
+			sections: [],
+			paragraphs: [{ index: 1, id: "p1", page: 1, sectionId: null, sectionTitle: null, text: "Text.", images: [] }],
+			translations: {},
+			figures: [
+				{
+					page: 1,
+					items: [
+						{
+							id: "fig_a",
+							page: 1,
+							path: "images/a.png",
+							assetUrl: "/api/chats/c2/paper/asset?kind=image&path=images%2Fa.png",
+							caption: "Cap A",
+							summary: "Wrong summary",
+							label: "Fig. 1b",
+							primaryKey: "fig:1b",
+							parentKey: "fig:1",
+							keys: ["fig:1b"],
+							category: "figure",
+							status: "verified",
+							source: "vision",
+						},
+					],
+				},
+			],
+			ignoredFigures: [
+				{
+					id: "fig_deco",
+					page: 1,
+					path: "images/deco.png",
+					assetUrl: "/api/chats/c2/paper/asset?kind=image&path=images%2Fdeco.png",
+					caption: "Logo",
+					summary: "Journal logo",
+					keys: [],
+					category: "decorative",
+					status: "verified",
+					source: "vision",
+				},
+			],
+			figureCalibration: {
+				status: "completed",
+				totalPages: 1,
+				completedPages: 1,
+				failedPages: 0,
+				inFlightPages: 0,
+				pages: [{ page: 1, status: "completed" }],
+			},
+		};
+
+		globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("/paper/figures") && init?.method === "PATCH") {
+				const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+				patchCalls.push(body);
+				if (body.path === "images/a.png" && body.label === "Fig. 1d") {
+					currentDoc = {
+						...currentDoc,
+						figures: [
+							{
+								page: 1,
+								items: [
+									{
+										id: "fig_a",
+										page: 1,
+										path: "images/a.png",
+										assetUrl: "/api/chats/c2/paper/asset?kind=image&path=images%2Fa.png",
+										caption: "Edited summary",
+										summary: String(body.summary ?? "Edited summary"),
+										label: "Fig. 1d",
+										primaryKey: "fig:1d",
+										parentKey: "fig:1",
+										keys: ["fig:1d"],
+										category: "figure",
+										status: "verified",
+										source: "manual",
+									},
+								],
+							},
+						],
+					};
+				} else if (body.path === "images/deco.png" && body.decorative === false) {
+					const figs = (currentDoc.figures as Array<{ page: number; items: Array<Record<string, unknown>> }>)[0]!.items;
+					currentDoc = {
+						...currentDoc,
+						figures: [
+							{
+								page: 1,
+								items: [
+									...figs,
+									{
+										id: "fig_deco",
+										page: 1,
+										path: "images/deco.png",
+										assetUrl: "/api/chats/c2/paper/asset?kind=image&path=images%2Fdeco.png",
+										caption: "Journal logo",
+										summary: "Journal logo",
+										keys: [],
+										category: "unnumbered",
+										status: "verified",
+										source: "manual",
+									},
+								],
+							},
+						],
+						ignoredFigures: [],
+					};
+				}
+				return new Response(JSON.stringify({ ok: true }), { status: 200 });
+			}
+			if (url.includes("/paper/document")) {
+				return new Response(JSON.stringify(currentDoc), { status: 200 });
+			}
+			return new Response(JSON.stringify({}), { status: 200 });
+		}) as typeof fetch;
+
+		const { PaperWorkbench } = await import("../components/paper-workbench.tsx");
+		const { PaperInlineAnchorChip } = await import("../components/paper-inline-anchor-chip.tsx");
+		const rootEl = env.dom.document.getElementById("root")!;
+		const root = createRoot(rootEl);
+
+		const setInputValue = (el: HTMLInputElement, value: string) => {
+			const proto = Object.getPrototypeOf(el);
+			const setter =
+				Object.getOwnPropertyDescriptor(proto, "value")?.set ??
+				Object.getOwnPropertyDescriptor(env.dom.HTMLInputElement.prototype, "value")?.set;
+			if (setter) {
+				setter.call(el, value);
+			} else {
+				el.value = value;
+			}
+			el.dispatchEvent(new env.dom.Event("input", { bubbles: true }));
+			el.dispatchEvent(new env.dom.Event("change", { bubbles: true }));
+		};
+
+		try {
+			await act(async () => {
+				root.render(
+					<PaperWorkbench
+						chatId="chat-edit-ui"
+						paperState={{
+							source: { kind: "mineru-cache", cacheKey: "e".repeat(64) + "_standard", label: "paper" },
+							status: "ready",
+							artifacts: { markdownPath: "/tmp/md.md", pageCount: 1 },
+						}}
+						messages={[]}
+					>
+						<div>
+							<PaperInlineAnchorChip data-paper-anchor="figure" data-anchor-key="fig:1d" data-anchor-label="Fig. 1d">
+								Fig. 1d
+							</PaperInlineAnchorChip>
+						</div>
+					</PaperWorkbench>,
+				);
+			});
+			await flush();
+
+			// Initially Fig. 1d anchor is disabled because only Fig. 1b exists
+			const anchorBefore = rootEl.querySelector(
+				'[data-testid="paper-inline-anchor"][data-anchor-key="fig:1d"]',
+			) as HTMLButtonElement;
+			assert.equal(anchorBefore.disabled, true);
+
+			// Open All Figures -> edit fig_a to Fig. 1d
+			const allBtn = rootEl.querySelector('[data-testid="paper-all-figures-button"]') as HTMLButtonElement;
+			await act(async () => {
+				allBtn.click();
+			});
+
+			const editBtn = rootEl.querySelector('[data-testid="paper-catalog-edit-figure-button"]') as HTMLButtonElement | null;
+			assert.ok(editBtn, "Should render 编辑编号 button in All Figures");
+			await act(async () => {
+				editBtn.click();
+			});
+
+			const labelInput = rootEl.querySelector('[data-testid="paper-figure-edit-label"]') as HTMLInputElement | null;
+			const summaryInput = rootEl.querySelector('[data-testid="paper-figure-edit-summary"]') as HTMLInputElement | null;
+			const saveBtn = rootEl.querySelector('[data-testid="paper-figure-edit-save"]') as HTMLButtonElement | null;
+			assert.ok(labelInput && summaryInput && saveBtn);
+
+			await act(async () => {
+				setInputValue(labelInput, "Fig. 1d");
+				setInputValue(summaryInput, "Edited summary");
+			});
+			await act(async () => {
+				saveBtn.click();
+			});
+			await flush();
+
+			assert.equal(patchCalls[0]?.path, "images/a.png");
+			assert.equal(patchCalls[0]?.label, "Fig. 1d");
+			assert.equal(patchCalls[0]?.summary, "Edited summary");
+
+			// Anchor [Fig. 1d] should now be enabled and open the edited figure in Stage!
+			const anchorAfter = rootEl.querySelector(
+				'[data-testid="paper-inline-anchor"][data-anchor-key="fig:1d"]',
+			) as HTMLButtonElement;
+			assert.equal(anchorAfter.disabled, false, "Anchor [Fig. 1d] must enable immediately after manual edit");
+
+			await act(async () => {
+				anchorAfter.click();
+			});
+			const stage = rootEl.querySelector('[data-testid="paper-figure-stage"]');
+			assert.ok(stage, "Stage should open");
+			assert.equal(
+				stage.querySelector('[data-testid="paper-figure-stage-status"]')?.textContent?.trim(),
+				"人工确认",
+			);
+			assert.ok(
+				stage.querySelector('[data-testid="paper-figure-stage-edit-button"]'),
+				"Stage header should provide 编辑编号 button",
+			);
+
+			// Also test restoring decorative figure in 已忽略装饰图
+			if (allBtn.getAttribute("aria-expanded") !== "true") {
+				await act(async () => {
+					allBtn.click();
+				});
+			}
+			const ignoredToggle = rootEl.querySelector('[data-testid="paper-catalog-ignored-toggle"]') as HTMLButtonElement;
+			await act(async () => {
+				ignoredToggle.click();
+			});
+			const restoreBtn = rootEl.querySelector(
+				'[data-testid="paper-catalog-restore-figure-button"]',
+			) as HTMLButtonElement | null;
+			assert.ok(restoreBtn, "Should render 恢复为正文图表 button");
+			await act(async () => {
+				restoreBtn.click();
+			});
+			await flush();
+
+			assert.equal(patchCalls[1]?.path, "images/deco.png");
+			assert.equal(patchCalls[1]?.decorative, false);
+			assert.equal(rootEl.querySelector('[data-testid="paper-catalog-ignored-toggle"]'), null);
+		} finally {
+			await act(async () => {
+				root.unmount();
+			});
+			env.restore();
+		}
+	});
+});
