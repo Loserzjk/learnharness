@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
 import {
 	ChevronLeftIcon,
 	ChevronRightIcon,
@@ -150,6 +150,8 @@ export async function loadPdfDocumentWithPdfjs(url: string): Promise<PdfDocument
 					if (aborted || signal?.aborted) return;
 
 					const viewport = page.getViewport({ scale });
+					textLayer.style.setProperty("--user-unit", String(page.userUnit));
+					textLayer.style.setProperty("--total-scale-factor", String(scale * page.userUnit));
 					const outputScale = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
 
 					canvas.width = Math.floor(viewport.width * outputScale);
@@ -210,6 +212,7 @@ function PdfPageItem({
 	handle,
 	pageNumber,
 	scale,
+	renderEnabled,
 	isLocated,
 	onTextLayerRendered,
 	onPageBlankClick,
@@ -219,6 +222,7 @@ function PdfPageItem({
 	handle: PdfDocumentHandle;
 	pageNumber: number;
 	scale: number;
+	renderEnabled: boolean;
 	isLocated: boolean;
 	onTextLayerRendered?: (pageNumber: number) => void;
 	onPageBlankClick?: (pageNumber: number) => void;
@@ -252,6 +256,7 @@ function PdfPageItem({
 	}, [handle, pageNumber]);
 
 	useEffect(() => {
+		if (!renderEnabled) return;
 		const canvas = canvasRef.current;
 		const textLayer = textLayerRef.current;
 		if (!canvas || !textLayer) return;
@@ -283,11 +288,14 @@ function PdfPageItem({
 		return () => {
 			controller.abort();
 			cleanup?.();
+			canvas.width = 0;
+			canvas.height = 0;
+			textLayer.replaceChildren();
 		};
-	}, [handle, onTextLayerRendered, pageNumber, scale]);
+	}, [handle, onTextLayerRendered, pageNumber, renderEnabled, scale]);
 
-	const scaledWidth = Math.round(size.width * scale);
-	const scaledHeight = Math.round(size.height * scale);
+	const scaledWidth = Math.floor(size.width * scale);
+	const scaledHeight = Math.floor(size.height * scale);
 
 	const resolveClickedSpan = (e: React.MouseEvent<HTMLDivElement>) => {
 		if (hasNonEmptyTextSelection()) return null;
@@ -343,21 +351,32 @@ function PdfPageItem({
 				className="relative overflow-hidden rounded-xs bg-white shadow-xs"
 				style={{ width: `${scaledWidth}px`, height: `${scaledHeight}px` }}
 			>
-				<canvas ref={canvasRef} data-testid="paper-pdf-canvas" className="block" />
-				<div
-					ref={textLayerRef}
-					data-testid="paper-pdf-text-layer"
-					data-page-number={pageNumber}
-					onClick={(e) => {
-						const hit = resolveClickedSpan(e);
-						if (hit) onTextLayerClick?.(pageNumber, hit.idx, hit.spans);
-					}}
-					onDoubleClick={(e) => {
-						const hit = resolveClickedSpan(e);
-						if (hit) onTextLayerDoubleClick?.(pageNumber, hit.idx, hit.spans);
-					}}
-					className="lh-source-passage absolute inset-0 select-text overflow-hidden text-transparent selection:bg-primary/25"
-				/>
+				{renderEnabled && (
+					<>
+						<canvas ref={canvasRef} data-testid="paper-pdf-canvas" className="block" />
+						<div
+							ref={textLayerRef}
+							data-testid="paper-pdf-text-layer"
+							data-page-number={pageNumber}
+							onClick={(e) => {
+								const hit = resolveClickedSpan(e);
+								if (hit) onTextLayerClick?.(pageNumber, hit.idx, hit.spans);
+							}}
+							onDoubleClick={(e) => {
+								const hit = resolveClickedSpan(e);
+								if (hit) onTextLayerDoubleClick?.(pageNumber, hit.idx, hit.spans);
+							}}
+							className="textLayer lh-pdf-text-layer lh-source-passage select-text"
+							style={{
+								"--scale-factor": String(scale),
+								"--user-unit": "1",
+								"--total-scale-factor": String(scale),
+								"--scale-round-x": "1px",
+								"--scale-round-y": "1px",
+							} as CSSProperties}
+						/>
+					</>
+				)}
 			</div>
 		</section>
 	);
@@ -424,6 +443,7 @@ export function PaperPdfReader({
 	const [scale, setScale] = useState(1);
 	const [fitWidthMode, setFitWidthMode] = useState(true);
 	const [currentPage, setCurrentPage] = useState(1);
+	const [visiblePages, setVisiblePages] = useState<ReadonlySet<number>>(() => new Set([1]));
 	const [pageInput, setPageInput] = useState("1");
 	const [locatedPage, setLocatedPage] = useState<number | null>(null);
 	const [activeParagraphTarget, setActiveParagraphTarget] = useState<PdfJumpRequest | null>(null);
@@ -432,6 +452,7 @@ export function PaperPdfReader({
 	const [pendingReverseTarget, setPendingReverseTarget] = useState<ReverseParagraphCandidate | null>(null);
 	const lastPulsedNonceRef = useRef<number | null>(null);
 	const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const fitWidthRevisionRef = useRef(0);
 
 	const clearParagraphHighlights = useCallback(() => {
 		const container = scrollerRef.current;
@@ -487,6 +508,7 @@ export function PaperPdfReader({
 		setLoading(true);
 		setError(null);
 		setHandle(null);
+		setVisiblePages(new Set([1]));
 
 		const load = async () => {
 			try {
@@ -515,15 +537,36 @@ export function PaperPdfReader({
 		};
 	}, [pdfLoader, pdfUrl, reloadNonce]);
 
+	useEffect(() => {
+		const container = scrollerRef.current;
+		if (!handle || !container || typeof IntersectionObserver === "undefined") return;
+		// Observe the permanent page shells, never the windowed canvases. Measuring
+		// every page at scale 1 keeps mixed page sizes and jump offsets stable.
+		const visible = new Set<number>();
+		const observer = new IntersectionObserver((entries) => {
+			for (const entry of entries) {
+				const page = Number(entry.target.getAttribute("data-page-number"));
+				if (entry.isIntersecting) visible.add(page);
+				else visible.delete(page);
+			}
+			if (visible.size > 0) setVisiblePages(new Set(visible));
+		}, { root: container });
+		for (const page of container.querySelectorAll('[data-testid="paper-pdf-page"]')) {
+			observer.observe(page);
+		}
+		return () => observer.disconnect();
+	}, [handle]);
+
 	const computeFitWidthScale = useCallback(async () => {
 		if (!handle) return;
+		const revision = ++fitWidthRevisionRef.current;
 		const clientWidth = scrollerRef.current?.clientWidth;
 		if (typeof clientWidth !== "number" || !Number.isFinite(clientWidth)) return;
 		const availableWidth = clientWidth - 48;
 		if (availableWidth <= 0) return;
 		try {
 			const pageSize = await handle.getPageSize(1);
-			if (pageSize.width > 0) {
+			if (pageSize.width > 0 && revision === fitWidthRevisionRef.current) {
 				setScale(clampScale(availableWidth / pageSize.width));
 			}
 		} catch {
@@ -534,13 +577,37 @@ export function PaperPdfReader({
 	useEffect(() => {
 		if (!fitWidthMode || !handle) return;
 		void computeFitWidthScale();
+		const container = scrollerRef.current;
+		const observer = container && typeof ResizeObserver !== "undefined"
+			? new ResizeObserver(() => { void computeFitWidthScale(); })
+			: null;
+		if (container) observer?.observe(container);
+		return () => {
+			fitWidthRevisionRef.current++;
+			observer?.disconnect();
+		};
 	}, [computeFitWidthScale, fitWidthMode, handle]);
+
+	useEffect(() => {
+		const container = scrollerRef.current;
+		if (!container || !handle) return;
+		const onWheel = (event: WheelEvent) => {
+			if (!(event.ctrlKey || event.metaKey) || event.deltaY === 0) return;
+			event.preventDefault();
+			fitWidthRevisionRef.current++;
+			setFitWidthMode(false);
+			setScale((value) => clampScale(value + (event.deltaY < 0 ? SCALE_STEP : -SCALE_STEP)));
+		};
+		container.addEventListener("wheel", onWheel, { passive: false });
+		return () => container.removeEventListener("wheel", onWheel);
+	}, [handle]);
 
 	const scrollToPage = useCallback(
 		(targetPage: number, highlight: boolean) => {
 			const total = handle?.pageCount ?? 1;
 			const clamped = clampPage(targetPage, total);
 			setCurrentPage(clamped);
+			setVisiblePages(new Set([clamped]));
 			setPageInput(String(clamped));
 			if (highlight) {
 				setLocatedPage(clamped);
@@ -585,6 +652,7 @@ export function PaperPdfReader({
 		const total = handle.pageCount || 1;
 		const targetPage = clampPage(syncScrollTarget.page, total);
 		setCurrentPage(targetPage);
+		setVisiblePages(new Set([targetPage]));
 		setPageInput(String(targetPage));
 
 		return scheduleScroll(() => {
@@ -910,6 +978,7 @@ export function PaperPdfReader({
 							handle={handle}
 							pageNumber={pageNumber}
 							scale={scale}
+							renderEnabled={[...visiblePages].some((visible) => Math.abs(visible - pageNumber) <= 2)}
 							isLocated={locatedPage === pageNumber}
 							onTextLayerRendered={handleTextLayerRendered}
 							onPageBlankClick={handlePageBlankClick}
