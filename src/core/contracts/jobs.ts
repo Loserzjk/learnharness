@@ -249,11 +249,60 @@ export interface VisualToolInput {
 	pdf?: { path: string; page: number };
 }
 
+export type VisualNodeTone = "neutral" | "accent" | "muted" | "success" | "warn";
+
+export interface ElkVisualNode {
+	id: string;
+	label: string;
+	sublabel?: string;
+	tone?: VisualNodeTone;
+	children?: ElkVisualNode[];
+	width?: number;
+	height?: number;
+}
+
+export interface ElkVisualEdge {
+	id?: string;
+	from: string;
+	to: string;
+	label?: string;
+	style?: "solid" | "dashed";
+}
+
+export interface ElkVisualSpec {
+	kind: "elk";
+	title?: string;
+	direction?: "DOWN" | "RIGHT" | "UP" | "LEFT";
+	nodes: ElkVisualNode[];
+	edges?: ElkVisualEdge[];
+}
+
+export interface MermaidVisualSpec {
+	kind: "mermaid";
+	title?: string;
+	code: string;
+}
+
+export type VisualDeclarativeSpec = ElkVisualSpec | MermaidVisualSpec;
+
+export interface VisualRenderMeta {
+	engine: "elk" | "mermaid" | "svg" | "annotation";
+	themeAware?: boolean;
+	width?: number;
+	height?: number;
+}
+
 export interface VisualResult {
-	/** Complete SVG markup (verified by the maker looking at the render).
+	/** Complete SVG markup (verified by the maker looking at the render, or compiled by the visual engine).
 	 *  Annotation SVGs retain a learner-image placeholder; image identifies the session snapshot. */
 	svg: string;
 	notes?: string;
+	/** Optional declarative spec for figures compiled deterministically by the visual engine. */
+	spec?: VisualDeclarativeSpec;
+	/** Optional rendering metadata (engine, theme awareness, intrinsic dimensions). */
+	renderMeta?: VisualRenderMeta;
+	/** Persisted card UI preferences for inline-delivered visual results. */
+	ui?: { inverted?: boolean };
 	/** Present when the figure annotates a learner image: its absolute
 	 *  path. Photos never invert, so the card hides the switch. From a PDF,
 	 *  path is the PDF, page is 1-based, and crop (page fractions from the
@@ -355,6 +404,10 @@ export function setSteerUiInverted(
 ): LhMessage[] {
 	return messages.map((m) => {
 		if (m.id !== messageId) return m;
+		if (m.role === "toolResult" && m.toolName === "visual" && m.details && typeof m.details === "object") {
+			const d = m.details as unknown as VisualResult;
+			return { ...m, details: { ...d, ui: { ...d.ui, inverted } } } as unknown as LhMessage;
+		}
 		const d = (m as LhMarkerMessage).details as Partial<SteerDetails> | undefined;
 		if (!d || (d.kind !== "demo" && d.kind !== "visual")) return m;
 		return { ...m, details: { ...d, ui: { ...d.ui, inverted } } } as LhMessage;

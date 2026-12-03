@@ -401,6 +401,9 @@ function applyResultTo(part: LhViewPart | undefined, result: ToolResultMessage):
 			return;
 		}
 		applyResult(part, result);
+		if (part.type === "tool-visual" && !part.sourceMessageId && "id" in result && typeof (result as { id?: unknown }).id === "string") {
+			part.sourceMessageId = (result as { id: string }).id;
+		}
 	}
 	// A result with no visible part (e.g. a call whose assistant message
 	// rendered nothing) is dropped from the view — the record keeps it.
