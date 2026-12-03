@@ -732,6 +732,59 @@ body {
 	border-radius: 0.25rem;
 }
 
+/* TextLayer geometry from pdfjs-dist 6.x web/pdf_viewer.css (Apache-2.0,
+ * Copyright Mozilla Foundation). Scoped to our reader; the full viewer sheet
+ * also styles global buttons and dialogs. Keep in sync with TextLayer's CSS
+ * variables when upgrading pdfjs-dist. */
+.lh-pdf-text-layer {
+	color-scheme: only light;
+	position: absolute;
+	inset: 0;
+	overflow: clip;
+	text-align: initial;
+	opacity: 1;
+	line-height: 1;
+	letter-spacing: normal;
+	word-spacing: normal;
+	-webkit-text-size-adjust: none;
+	text-size-adjust: none;
+	forced-color-adjust: none;
+	transform-origin: 0 0;
+	caret-color: CanvasText;
+	z-index: 0;
+	--min-font-size: 1;
+	--text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+	--min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.lh-pdf-text-layer :is(span, br) {
+	color: transparent;
+	position: absolute;
+	white-space: pre;
+	cursor: text;
+	transform-origin: 0% 0%;
+	-webkit-user-select: text;
+	user-select: text;
+}
+
+.lh-pdf-text-layer > :not(.markedContent),
+.lh-pdf-text-layer .markedContent span:not(.markedContent) {
+	z-index: 1;
+	--font-height: 0;
+	font-size: calc(var(--text-scale-factor) * var(--font-height));
+	--scale-x: 1;
+	--rotate: 0deg;
+	transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+
+.lh-pdf-text-layer .markedContent { display: contents; }
+.lh-pdf-text-layer span[role="img"] { user-select: none; cursor: default; }
+.lh-pdf-text-layer ::selection { background: color-mix(in oklab, var(--primary) 25%, transparent); color: transparent; }
+.lh-pdf-text-layer br::selection { background: transparent; }
+.lh-pdf-text-layer[data-main-rotation="90"] { transform: rotate(90deg) translateY(-100%); }
+.lh-pdf-text-layer[data-main-rotation="180"] { transform: rotate(180deg) translate(-100%, -100%); }
+.lh-pdf-text-layer[data-main-rotation="270"] { transform: rotate(270deg) translateX(-100%); }
+
 .lh-pdf-paragraph-highlight {
 	background-color: color-mix(in oklab, var(--primary) 18%, transparent);
 	border-radius: 0.15rem;
