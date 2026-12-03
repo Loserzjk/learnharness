@@ -1,6 +1,5 @@
 import { isPaperSectionThreadsEnabled, isValidPaperSectionId } from "@/src/core";
-import { getChat, stores } from "@/src/server";
-import { cancelPaperPreparse, replacePaperSource, retryPaperPreparse } from "@/src/server/paper.ts";
+import { getChat, stores, cancelPaperPreparse, replacePaperSource, resetPaperSection, retryPaperPreparse } from "@/src/server";
 
 export async function PATCH(req: Request, { params }: { params: Promise<{ id: string }> }) {
 	const { id } = await params;
@@ -25,7 +24,7 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
 
 export async function POST(req: Request, { params }: { params: Promise<{ id: string }> }) {
 	const { id } = await params;
-	const body = (await req.json().catch(() => null)) as { action?: unknown; paper?: unknown } | null;
+	const body = (await req.json().catch(() => null)) as { action?: unknown; paper?: unknown; sectionId?: unknown } | null;
 	if (!body || typeof body.action !== "string") {
 		return Response.json({ error: "action is required" }, { status: 400 });
 	}
@@ -37,6 +36,9 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
 		result = await retryPaperPreparse(id);
 	} else if (body.action === "replace") {
 		result = await replacePaperSource(id, body.paper);
+	} else if (body.action === "reset-section") {
+		const sectionId = typeof body.sectionId === "string" ? body.sectionId.trim() : "";
+		result = resetPaperSection(id, sectionId);
 	} else {
 		return Response.json({ error: `Unknown paper action: ${body.action}` }, { status: 400 });
 	}

@@ -26,14 +26,25 @@ export interface UseChatSessionOptions {
 	initialError?: string;
 	/** Reattach on mount: a turn is running server-side with no live view. */
 	initiallyInFlight?: boolean;
+	initialRunningSectionId?: string | null;
+	initialActiveSectionId?: string;
 }
 
-export function useChatSession({ chatId, initialMessages, initialError, initiallyInFlight }: UseChatSessionOptions) {
+export function useChatSession({
+	chatId,
+	initialMessages,
+	initialError,
+	initiallyInFlight,
+	initialRunningSectionId,
+	initialActiveSectionId,
+}: UseChatSessionOptions) {
 	// The model is per-mount (chatId-keyed component); onChange forces the
 	// re-render. The ref pattern keeps it stable across renders.
 	const modelRef = useRef<SessionModel | null>(null);
 	if (modelRef.current === null) {
 		modelRef.current = new SessionModel({ chatId, initialMessages, initialError });
+		if (initialActiveSectionId) modelRef.current.setActiveSectionId(initialActiveSectionId);
+		if (initialRunningSectionId) modelRef.current.setRunningSectionId(initialRunningSectionId);
 	}
 	const model = modelRef.current;
 	// The render VERSION — bumped by every model change, so the state memo
@@ -67,11 +78,16 @@ export function useChatSession({ chatId, initialMessages, initialError, initiall
 	// RSC fetches included) — the multi-session navigation freeze. Aborting
 	// costs nothing: navigating back replays the compacted log + live tail.
 	useEffect(() => {
-		if (initiallyInFlight) void model.resumeStream(false);
+		if (
+			initiallyInFlight &&
+			(!initialRunningSectionId || !initialActiveSectionId || initialRunningSectionId === initialActiveSectionId)
+		) {
+			void model.resumeStream(false);
+		}
 		return () => {
 			model.stop();
 		};
-	}, [initiallyInFlight, model]);
+	}, [initiallyInFlight, initialRunningSectionId, initialActiveSectionId, model]);
 
 	// The view + state, derived per model change from the model.
 	const state = useMemo<SessionState>(() => model.getState(), [model, version] as const);
@@ -133,6 +149,7 @@ export function useChatSession({ chatId, initialMessages, initialError, initiall
 	const resumeStream = useCallback(() => void model.resumeStream(), [model]);
 	const setActiveSectionId = useCallback((sectionId: string | undefined) => model.setActiveSectionId(sectionId), [model]);
 	const switchSectionMessages = useCallback((sectionId: string, messages: LhMessage[]) => model.switchSectionMessages(sectionId, messages), [model]);
+	const clearSectionConflict = useCallback(() => model.clearSectionConflict(), [model]);
 
 	return {
 		messages: state.messages,
@@ -152,6 +169,8 @@ export function useChatSession({ chatId, initialMessages, initialError, initiall
 		status: state.status,
 		evaluating: state.evaluating,
 		error: state.error,
+		runningSectionId: state.runningSectionId,
+		sectionConflict: state.sectionConflict,
 		steerQueue: state.steerQueue,
 		send,
 		continueIfOwed,
@@ -169,5 +188,6 @@ export function useChatSession({ chatId, initialMessages, initialError, initiall
 		setReattachSettled,
 		setActiveSectionId,
 		switchSectionMessages,
+		clearSectionConflict,
 	};
 }

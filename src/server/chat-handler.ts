@@ -57,7 +57,7 @@ import { applyParkedDismissal } from "./dismissal-park.ts";
 import { sideConversationEntries } from "../core/side-chat.ts";
 import { sideChats, type SideChatService } from "./side-chat.ts";
 import { SIDE_CONTEXT_BUDGET_ERROR, sideBudgetRetryDrops, sideContextWindow } from "./side-context-budget.ts";
-import { registerTurn, rememberTurnFailure, unregisterTurn } from "./turn-runs.ts";
+import { registerTurn, rememberTurnFailure, runningSectionId, setRunningSection, unregisterTurn } from "./turn-runs.ts";
 import { persistTurn, triggerExtraction, TurnPersistenceError } from "./turn-service.ts";
 import { hasProbeDone, hasUnresolvedQuestion, pendingPluginQuestionOf, pluginQuestionCallsOf, questionCallsOf } from "../core/native-messages.ts";
 import { samePluginQuestionOccurrence } from "../core/plugin-questions.ts";
@@ -87,6 +87,7 @@ import {
 	isPaperSectionThreadsEnabled,
 	isWritablePaperSectionId,
 	resolveActivePaperSectionId,
+	resolveNextPaperSectionId,
 } from "../core/paper-outline.ts";
 
 /**
@@ -255,14 +256,23 @@ export async function handleChatInput(
 	requestedSectionId?: string,
 ): Promise<Response> {
 	await reconcilePluginQuestionCompatibility(stores.chatStore, chatId);
-	const initialRecord = stores.chatStore.getChat(chatId);
+	let initialRecord = stores.chatStore.getChat(chatId);
 	if (!initialRecord) {
 		return Response.json({ error: "Unknown chat" }, { status: 404 });
 	}
-	const targetSectionId =
+	let targetSectionId =
 		initialRecord.kind === "paper" && isPaperSectionThreadsEnabled(initialRecord.paper)
 			? (requestedSectionId || (input.type === "paper-jump" ? input.sectionId : resolveActivePaperSectionId(initialRecord.paper)))
 			: undefined;
+	if (targetSectionId && initialRecord.paper && input.type === "paper-continue") {
+		const originMessages = initialRecord.paper.sections?.[targetSectionId]?.messages ?? [];
+		if (targetSectionId === "overview" || originMessages.length > 0) {
+			const nextSectionId = resolveNextPaperSectionId(initialRecord.paper, targetSectionId);
+			if (nextSectionId && nextSectionId !== targetSectionId) {
+				targetSectionId = nextSectionId;
+			}
+		}
+	}
 	if (targetSectionId && !isWritablePaperSectionId(initialRecord.paper, targetSectionId)) {
 		return Response.json(
 			{ error: `Invalid or read-only paper sectionId: ${targetSectionId}` },
@@ -296,8 +306,15 @@ export async function handleChatInput(
 		if (err instanceof ChatInputError) return Response.json({ error: err.message }, { status: 400 });
 		throw err;
 	}
+	const conflictResponse = () => {
+		const activeRunning = runningSectionId(chatId);
+		return Response.json(
+			{ error: "A turn is already running for this session", ...(activeRunning ? { runningSectionId: activeRunning } : {}) },
+			{ status: 409 },
+		);
+	};
 	if ((input.type === "plugin-question-answer" || input.type === "plugin-problem-submission") && isTurnRunning(chatId))
-		return Response.json({ error: "A turn is already running for this session" }, { status: 409 });
+		return conflictResponse();
 	let questionResolver: QuestionTypeResolver | undefined;
 	let problemResolver: ProblemTypeResolver | undefined;
 	if (input.type === "plugin-problem-submission") {
@@ -583,9 +600,9 @@ export async function handleChatInput(
 		// await above. No await separates this structural check from ownership
 		// or the save-only sibling branch below.
 		if (compactionInFlight(chatId))
-			return Response.json({ error: "A turn is already running for this session" }, { status: 409 });
+			return conflictResponse();
 		if ((input.type === "plugin-question-answer" || input.type === "plugin-problem-submission") && isTurnRunning(chatId))
-			return Response.json({ error: "A turn is already running for this session" }, { status: 409 });
+			return conflictResponse();
 		if (input.type === "plugin-question-answer" || input.type === "plugin-problem-submission") {
 			const questionSubmission = input.type === "plugin-question-answer" ? preparePluginQuestionSubmission({ id: chatId, messages: record.messages }, input, questionResolver!) : undefined;
 			const problemSubmission = input.type === "plugin-problem-submission" ? preparePluginProblemSubmission(record, input, problemResolver!) : undefined;
@@ -593,9 +610,10 @@ export async function handleChatInput(
 			const work = questionSubmission?.grade ?? problemSubmission?.process;
 			if (work) {
 				const claim = claimPreparingTurn(chatId);
-				if (!claim) return Response.json({ error: "A turn is already running for this session" }, { status: 409 });
+				if (!claim) return conflictResponse();
 				preparation = claim;
 				turnClaimed = true;
+				setRunningSection(chatId, targetSectionId);
 				const outcome = await work(preparation.signal);
 				// No captured history may be written after asynchronous plugin processing.
 				const current = stores.chatStore.getChat(chatId);
@@ -643,10 +661,15 @@ export async function handleChatInput(
 	// double-run the teacher and clobber the first turn's persist.
 	if (!preparation && !beginTurn(chatId)) {
 		console.info(`[chat ${chatId}] turn already in flight — request rejected`);
-		return Response.json({ error: "A turn is already running for this session" }, { status: 409 });
+		return conflictResponse();
 	}
 
 	turnClaimed = true;
+	setRunningSection(chatId, targetSectionId);
+	if (input.type === "paper-continue" && targetSectionId) {
+		const currentPaper = stores.chatStore.getChat(chatId)?.paper;
+		if (currentPaper) stores.chatStore.savePaperState(chatId, { ...currentPaper, activeSectionId: targetSectionId });
+	}
 
 	// Write-ahead persistence: the input's native appends go on disk BEFORE
 	// the turn starts - the learner's answer is durable the instant the
@@ -908,6 +931,7 @@ export async function handleChatInput(
 		// LH_PROVIDER_EVENTS=1.
 		providerEventNote(chatId, "turn", `run start (base: ${agentMessages.length} messages)`);
 		const handle = runPiTurn({
+			...(targetSectionId ? { sectionId: targetSectionId } : {}),
 			agent: constructed,
 			requestCycle,
 			// The next-turn SDK hook covers internal calls. The steering poll
@@ -1071,14 +1095,14 @@ export async function handleChatInput(
 		// turn itself is a server-side process (ruling 2026-09-25) — it never
 		// needed this connection, only a view did.
 		if (stagedAutomatic && requestCycle && !(await requestCycle.admission)) return Response.json({ error: "Automatic follow-up remains deferred in its queue." }, { status: 403 });
-		return Response.json({ ok: true });
+		return Response.json({ ok: true, ...(targetSectionId ? { sectionId: targetSectionId } : {}) });
 	} catch (err) {
 		console.error(`[chat ${chatId}] turn failed to start:`, err);
 		if (preparation && inputSaved) {
 			// The answer and outcome are already durable. Report the later
 			// teacher failure through the existing retained stream notice.
 			rememberTurnFailure(chatId, "Failed to start the turn");
-			return Response.json({ ok: true });
+			return Response.json({ ok: true, ...(targetSectionId ? { sectionId: targetSectionId } : {}) });
 		}
 		return Response.json({ error: "Failed to start the turn" }, { status: 500 });
 	}
@@ -1086,7 +1110,7 @@ export async function handleChatInput(
 		if (preparation && inputSaved) {
 			console.error(`[chat ${chatId}] accepted answer continuation failed:`, err);
 			rememberTurnFailure(chatId, "Failed to start the turn");
-			return Response.json({ ok: true });
+			return Response.json({ ok: true, ...(targetSectionId ? { sectionId: targetSectionId } : {}) });
 		}
 		if (err instanceof ChatInputError) return Response.json({ error: err.message }, { status: 400 });
 		if (preparation?.signal.aborted) {

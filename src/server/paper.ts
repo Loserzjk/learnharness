@@ -5,7 +5,9 @@ import {
 	PAPER_OVERVIEW_SECTION_ID,
 	initPaperSectionThreads,
 	isMineruPdfPath,
+	isPaperSectionThreadsEnabled,
 	isValidMineruCacheKey,
+	isValidPaperSectionId,
 	type ChatRecord,
 	type PaperSessionState,
 	type PaperSourceSpec,
@@ -15,6 +17,8 @@ import { abortPreparseJob, getMineruPreparseManager } from "../agent/subagents/m
 import { resolveSourcePath } from "../agent/tools/fs-shared.ts";
 import { relocatePaperArtifactsIfStale, resolveMarkdownImageCandidates } from "../agent/tools/paper-document.ts";
 import { effectiveSettings, stores } from "./stores.ts";
+import { isTurnRunning } from "./turn-liveness.ts";
+import { runningSectionId } from "./turn-runs.ts";
 
 export type PaperCreationResolution =
 	| { ok: true; paper: PaperSessionState; defaultTitle: string }
@@ -518,5 +522,61 @@ export async function replacePaperSource(chatId: string, rawPaper: unknown): Pro
 	stores.chatStore.savePaperState(chatId, resolved.paper);
 	stores.chatStore.renameChat(chatId, resolved.defaultTitle);
 	return { ok: true, paper: resolved.paper, title: resolved.defaultTitle };
+}
+
+export function resetPaperSection(chatId: string, sectionId: string): PaperActionResult {
+	const record = stores.chatStore.getChat(chatId);
+	if (!record || record.kind !== "paper" || !record.paper) {
+		return { ok: false, status: 404, error: "Paper session not found." };
+	}
+	if (!isPaperSectionThreadsEnabled(record.paper)) {
+		return { ok: false, status: 400, error: "Section threads are not enabled on this session." };
+	}
+	if (!sectionId || !isValidPaperSectionId(record.paper, sectionId)) {
+		return { ok: false, status: 400, error: `Invalid paper sectionId: ${sectionId || "(empty)"}` };
+	}
+	const existingThread = record.paper.sections?.[sectionId];
+	if (existingThread?.archived) {
+		return { ok: false, status: 400, error: "Archived sections are read-only and cannot be reset." };
+	}
+	const activeRunning = runningSectionId(chatId);
+	if (isTurnRunning(chatId) && activeRunning === sectionId) {
+		return {
+			ok: false,
+			status: 409,
+			code: "section_running",
+			error: "Cannot reset a section while it is generating.",
+		};
+	}
+
+	const clearedMessageIds = new Set((existingThread?.messages ?? []).map((m) => m.id));
+	const now = new Date().toISOString();
+	const nextThread = existingThread
+		? (() => {
+				const { digest: _digest, ...rest } = existingThread;
+				return { ...rest, messages: [], updatedAt: now };
+			})()
+		: { sectionId, messages: [], updatedAt: now };
+
+	const nextPaper: PaperSessionState = {
+		...record.paper,
+		sections: {
+			...(record.paper.sections ?? {}),
+			[sectionId]: nextThread,
+		},
+	};
+	stores.chatStore.savePaperState(chatId, nextPaper);
+
+	if (record.sideChats?.length) {
+		stores.chatStore.updateSideChats(chatId, (threads) =>
+			threads.filter(
+				(t) =>
+					t.anchor.sourceType === "paper" ||
+					!clearedMessageIds.has(t.anchor.messageId),
+			),
+		);
+	}
+
+	return { ok: true, paper: nextPaper };
 }
 

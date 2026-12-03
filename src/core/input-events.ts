@@ -55,7 +55,7 @@ import {
 	pluginQuestionCallsOf,
 	pendingProblemDismissalOf,
 } from "./native-messages.ts";
-import { derivePaperOutlineStatusesLh, isPaperOutlineComplete } from "./paper-outline.ts";
+import { derivePaperOutlineStatusesLh, isPaperOutlineComplete, isPaperSectionThreadsEnabled, resolveNextPaperSectionId } from "./paper-outline.ts";
 import { QUESTION_TOOLS, toolQuestionKind } from "./pending.ts";
 import { isPluginQuestionJson, type JsonValue, type PluginQuestionOccurrence } from "./plugin-questions.ts";
 import { preparePluginProblemSubmissionImages, type PluginProblemSubmissionImages } from "./plugin-submissions.ts";
@@ -93,7 +93,10 @@ export type ChatInput =
 	/** Paper deep-reading one-click continue (Ticket 05): advances to the
 	 *  next logical block or section when idle, main paper is ready, no check
 	 *  is pending, and reading is not yet finished. */
-	| { type: "paper-continue" };
+	| { type: "paper-continue" }
+	/** Paper section re-explain (Ticket 03): appends a fresh re-explanation
+	 *  request to the active section without deleting prior follow-ups. */
+	| { type: "paper-reread" };
 
 /** A wake-pipeline steer delivery — same turn composition, server-origin.
  *  Wave C (2026-09-26): the idle wake carries EVERY queued marker as its
@@ -307,6 +310,8 @@ export function parseChatInput(input: unknown): ChatInput {
 		}
 		case "paper-continue":
 			return { type: "paper-continue" };
+		case "paper-reread":
+			return { type: "paper-reread" };
 		default:
 			throw new ChatInputError(`unknown input type: ${String(i.type)}`);
 	}
@@ -402,13 +407,32 @@ export function inputAppends(
 			if (danglingQuestionOf(record.messages)) {
 				throw new ChatInputError("Answer or dismiss the pending question before continuing");
 			}
-			if (record.paper.outline) {
+			if (isPaperSectionThreadsEnabled(record.paper)) {
+				if (record.messages.length > 0 && resolveNextPaperSectionId(record.paper) === null) {
+					throw new ChatInputError("Paper reading is already finished");
+				}
+			} else if (record.paper.outline) {
 				const statuses = derivePaperOutlineStatusesLh(record.paper.outline, record.messages);
 				if (isPaperOutlineComplete(record.paper.outline, statuses)) {
 					throw new ChatInputError("Paper reading is already finished");
 				}
 			}
 			return [...dismissalConclusion(record), newPaperContinueMessage()];
+		}
+		case "paper-reread": {
+			if (record.kind !== "paper" || !isPaperSectionThreadsEnabled(record.paper)) {
+				throw new ChatInputError("paper-reread input is only supported in section-threaded paper sessions");
+			}
+			if (record.paper?.status !== "ready") {
+				throw new ChatInputError("Main paper is not ready yet");
+			}
+			if (danglingQuestionOf(record.messages)) {
+				throw new ChatInputError("Answer or dismiss the pending question before re-explaining");
+			}
+			return [
+				...dismissalConclusion(record),
+				newUserMessage("请结合我此前的追问与笔记，换个角度重新讲解本节。"),
+			];
 		}
 	}
 }

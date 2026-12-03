@@ -21,7 +21,7 @@ import {
 	type PaperSessionState,
 	type PaperSessionStatus,
 } from "./contracts/chat.ts";
-import type { LhMessage } from "./native-messages.ts";
+import { danglingQuestionOf, pendingPluginQuestionOf, type LhMessage } from "./native-messages.ts";
 
 export type PaperSectionStatus = "current" | "visited" | "upcoming";
 
@@ -166,6 +166,37 @@ export function isPaperOutlineComplete(
 	return outline.sections.every((s) => statuses.visited.has(s.id));
 }
 
+export function resolveNextPaperSectionId(
+	paper?: PaperSessionState | null,
+	fromSectionId?: string,
+): string | null {
+	if (!paper || !isPaperSectionThreadsEnabled(paper)) return null;
+	const currentId = fromSectionId ?? resolveActivePaperSectionId(paper);
+	if (paper.sections?.[currentId]?.archived) return null;
+	const leaves = derivePaperLeafSections(paper.outline);
+	const isUpcoming = (sectionId: string) =>
+		deriveSectionThreadStatus(sectionId, paper.sections?.[sectionId]) === "upcoming";
+	const synthesisEmpty = (paper.sections?.[PAPER_SYNTHESIS_SECTION_ID]?.messages.length ?? 0) === 0;
+
+	if (currentId === PAPER_OVERVIEW_SECTION_ID) {
+		if (leaves.length === 0) return null;
+		const firstUnread = leaves.find((s) => isUpcoming(s.id));
+		if (firstUnread) return firstUnread.id;
+		return synthesisEmpty ? PAPER_SYNTHESIS_SECTION_ID : null;
+	}
+
+	if (currentId === PAPER_SYNTHESIS_SECTION_ID) {
+		return synthesisEmpty ? PAPER_SYNTHESIS_SECTION_ID : null;
+	}
+
+	const currentIndex = leaves.findIndex((s) => s.id === currentId);
+	const after = currentIndex >= 0 ? leaves.slice(currentIndex + 1) : leaves;
+	const before = currentIndex > 0 ? leaves.slice(0, currentIndex) : [];
+	const nextUnread = after.find((s) => isUpcoming(s.id)) ?? before.find((s) => isUpcoming(s.id));
+	if (nextUnread) return nextUnread.id;
+	return synthesisEmpty ? PAPER_SYNTHESIS_SECTION_ID : null;
+}
+
 export function isPaperContinueReady(state: {
 	kind?: ChatKind;
 	paperStatus?: PaperSessionStatus;
@@ -175,9 +206,14 @@ export function isPaperContinueReady(state: {
 	hasAssistantTurn: boolean;
 	outline?: PaperOutline;
 	statuses?: DerivedPaperOutlineStatuses;
+	paper?: PaperSessionState;
+	activeSectionId?: string;
 }): boolean {
 	if (state.kind !== "paper" || state.paperStatus !== "ready") return false;
 	if (state.hasPendingQuestion || state.busy || state.compacting || !state.hasAssistantTurn) return false;
+	if (isPaperSectionThreadsEnabled(state.paper)) {
+		return resolveNextPaperSectionId(state.paper, state.activeSectionId) !== null;
+	}
 	if (state.outline && state.statuses && isPaperOutlineComplete(state.outline, state.statuses)) {
 		return false;
 	}
@@ -482,10 +518,17 @@ export interface PaperDirectoryEntry {
 	kind: "overview" | "section" | "group" | "synthesis" | "archived";
 	clickable: boolean;
 	status: PaperSectionStatus;
+	hasPendingCheck?: boolean;
 	pageStart?: number;
 	pageEnd?: number;
 	source?: "body" | "appendix";
+	parentId?: string;
 	parentTitle?: string;
+}
+
+function hasSectionPendingCheck(thread?: PaperSectionThread): boolean {
+	if (!thread || thread.messages.length === 0) return false;
+	return danglingQuestionOf(thread.messages) !== null || pendingPluginQuestionOf(thread.messages) !== null;
 }
 
 export function derivePaperDirectoryEntries(
@@ -501,6 +544,7 @@ export function derivePaperDirectoryEntries(
 			kind: "overview",
 			clickable: true,
 			status: deriveSectionThreadStatus(PAPER_OVERVIEW_SECTION_ID, sections?.[PAPER_OVERVIEW_SECTION_ID]),
+			hasPendingCheck: hasSectionPendingCheck(sections?.[PAPER_OVERVIEW_SECTION_ID]),
 		},
 	];
 
@@ -509,17 +553,19 @@ export function derivePaperDirectoryEntries(
 		const byId = new Map(outline.sections.map((s) => [s.id, s]));
 		for (const sec of outline.sections) {
 			const isGroup = parents.has(sec.id);
+			const thread = sections?.[sec.id];
 			entries.push({
 				id: sec.id,
 				title: sec.title,
 				depth: sec.depth,
 				kind: isGroup ? "group" : "section",
 				clickable: !isGroup,
-				status: isGroup ? "upcoming" : deriveSectionThreadStatus(sec.id, sections?.[sec.id]),
+				status: isGroup ? "upcoming" : deriveSectionThreadStatus(sec.id, thread),
+				hasPendingCheck: !isGroup && hasSectionPendingCheck(thread),
 				pageStart: sec.pageStart,
 				pageEnd: sec.pageEnd,
 				source: sec.source,
-				...(sec.parentId ? { parentTitle: byId.get(sec.parentId)?.title } : {}),
+				...(sec.parentId ? { parentId: sec.parentId, parentTitle: byId.get(sec.parentId)?.title } : {}),
 			});
 		}
 	}
@@ -531,6 +577,7 @@ export function derivePaperDirectoryEntries(
 		kind: "synthesis",
 		clickable: true,
 		status: deriveSectionThreadStatus(PAPER_SYNTHESIS_SECTION_ID, sections?.[PAPER_SYNTHESIS_SECTION_ID]),
+		hasPendingCheck: hasSectionPendingCheck(sections?.[PAPER_SYNTHESIS_SECTION_ID]),
 	});
 
 	if (sections) {
@@ -543,6 +590,7 @@ export function derivePaperDirectoryEntries(
 				kind: "archived",
 				clickable: true,
 				status: deriveSectionThreadStatus(thread.sectionId, thread),
+				hasPendingCheck: hasSectionPendingCheck(thread),
 				pageStart: thread.pageStart,
 				pageEnd: thread.pageEnd,
 				source: thread.source,
@@ -551,6 +599,63 @@ export function derivePaperDirectoryEntries(
 	}
 
 	return entries;
+}
+
+function filterHierarchicalSections<T extends { id: string; title: string; parentId?: string }>(
+	items: readonly T[],
+	query: string,
+): T[] {
+	const needle = query.trim().toLowerCase();
+	if (!needle) return [...items];
+
+	const byId = new Map(items.map((item) => [item.id, item]));
+	const childrenByParent = new Map<string, T[]>();
+	for (const item of items) {
+		if (!item.parentId) continue;
+		const list = childrenByParent.get(item.parentId) ?? [];
+		list.push(item);
+		childrenByParent.set(item.parentId, list);
+	}
+
+	const keep = new Set<string>();
+	const addAncestors = (item: T) => {
+		let parentId = item.parentId;
+		while (parentId) {
+			if (keep.has(parentId)) break;
+			keep.add(parentId);
+			parentId = byId.get(parentId)?.parentId;
+		}
+	};
+	const addDescendants = (id: string) => {
+		for (const child of childrenByParent.get(id) ?? []) {
+			if (keep.has(child.id)) continue;
+			keep.add(child.id);
+			addDescendants(child.id);
+		}
+	};
+
+	for (const item of items) {
+		if (!item.title.toLowerCase().includes(needle)) continue;
+		keep.add(item.id);
+		addAncestors(item);
+		addDescendants(item.id);
+	}
+
+	return items.filter((item) => keep.has(item.id));
+}
+
+export function filterPaperDirectoryEntries(
+	entries: readonly PaperDirectoryEntry[],
+	query: string,
+): PaperDirectoryEntry[] {
+	return filterHierarchicalSections(entries, query);
+}
+
+export function filterPaperOutlineSections(
+	sections: readonly PaperOutlineSection[],
+	query: string,
+): PaperOutlineSection[] {
+	return filterHierarchicalSections(sections, query);
 }
 
 const DEFAULT_FALLBACK_DIGEST_MAX_CHARS = 480;
