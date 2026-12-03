@@ -69,6 +69,7 @@ import {
 	latestPaperOutline,
 	messageAnchorId,
 	resolveActivePaperSectionId,
+	resolveNextPaperSectionId,
 	sideEntryPoints,
 	sideSegmentId,
 	textPartMessageId,
@@ -294,6 +295,7 @@ export function Chat({
 	initialError,
 	initialPrompt,
 	initiallyInFlight,
+	initialRunningSectionId = null,
 	initiallyCompacting = false,
 	initialConfigured = false,
 	kind = "teach",
@@ -313,6 +315,7 @@ export function Chat({
 	/** A teacher turn is running server-side but attached to no client
 	 * (navigated away mid-turn, returned while in flight). */
 	initiallyInFlight?: boolean;
+	initialRunningSectionId?: string | null;
 	/** A compaction holds the chat's model gate at mount (navigated away
 	 * mid-compaction — the registry is live server state, the
 	 * compaction-changed event already fired). The transcript spinner
@@ -384,8 +387,19 @@ export function Chat({
 	// (core/view.ts projectView); sends are ONE explicit input event each
 	// ({chatId, input} — the stash indirection died with the SDK), and the
 	// turn stream is the VERBATIM AgentEvent passthrough the server emits.
-	const { canonicalMessages, reconciliation, reconcile, pluginQuestionAvailability, pluginQuestionDraft, pluginProblemAvailability, pluginProblemDraft, dismissPluginQuestion, readRecord, readStats, messages, nativeMessages, hasConfirmedConversation, contextTokens, send, continueIfOwed, steer, steerQueue, submitAnswer, dismissQuestion, dismissProblem, questionDraft, saveQuestionDraft, status, evaluating, error, stop, clearError, resumeStream, setReattachSettled, setActiveSectionId, switchSectionMessages } =
-		useChatSession({ chatId, initialMessages, initialError, initiallyInFlight });
+	const initialActiveSectionId =
+		kind === "paper" && isPaperSectionThreadsEnabled(initialPaper)
+			? resolveActivePaperSectionId(initialPaper)
+			: undefined;
+	const { canonicalMessages, reconciliation, reconcile, pluginQuestionAvailability, pluginQuestionDraft, pluginProblemAvailability, pluginProblemDraft, dismissPluginQuestion, readRecord, readStats, messages, nativeMessages, hasConfirmedConversation, contextTokens, send, continueIfOwed, steer, steerQueue, submitAnswer, dismissQuestion, dismissProblem, questionDraft, saveQuestionDraft, status, evaluating, error, runningSectionId, sectionConflict, stop, clearError, resumeStream, setReattachSettled, setActiveSectionId, switchSectionMessages, clearSectionConflict } =
+		useChatSession({
+			chatId,
+			initialMessages,
+			initialError,
+			initiallyInFlight,
+			initialRunningSectionId,
+			initialActiveSectionId,
+		});
 
 	const controller = useOptionalInteractionLayers();
 	const sessionFindScopeRef = useRef<HTMLDivElement | null>(null);
@@ -664,7 +678,12 @@ export function Chat({
 	activeProblemRef.current = activeProblem;
 
 	const localStream = status === "submitted" || status === "streaming";
-	const busy = localStream || turnInFlight || reconciliation !== "ready";
+	const backgroundSectionRunning =
+		kind === "paper" &&
+		isPaperSectionThreadsEnabled(paperState) &&
+		!!runningSectionId &&
+		runningSectionId !== resolveActivePaperSectionId(paperState);
+	const busy = (backgroundSectionRunning ? false : localStream || turnInFlight) || reconciliation !== "ready";
 	const busyRef = useRef(busy);
 	busyRef.current = busy;
 	// The attach handoff (stream-reattach wave): the moment a resumed
@@ -686,9 +705,17 @@ export function Chat({
 	const turnInFlightRef = useRef(turnInFlight);
 	turnInFlightRef.current = turnInFlight;
 	const attachToRunningTurn = useCallback(() => {
+		if (
+			kind === "paper" &&
+			isPaperSectionThreadsEnabled(paperState) &&
+			runningSectionId &&
+			runningSectionId !== resolveActivePaperSectionId(paperState)
+		) {
+			return;
+		}
 		setTurnInFlight(true);
 		void resumeStream();
-	}, [resumeStream]);
+	}, [kind, paperState, runningSectionId, resumeStream]);
 
 	// The practice dock's send (ONE lane, owner 2026-10-05): POSTs the
 	// thinking against the ACTIVE problem — whether it claims an answer is
@@ -1193,7 +1220,11 @@ export function Chat({
 	// recovers from it. Later compaction requires new input instead.
 	const retryable = !pluginOwnsDock && (status === "ready" || status === "error") && !busy && !compacting && endsInFailedTurn(nativeMessages);
 	const retryFailedTurn = () => retryFailedResponse(send, draftRef);
-	const sendAllowed = !pluginOwnsDock && reconciliation === "ready" && !pending && !activeProblem && !compacting && !submissionRunner.occupied;
+	const isArchivedPaperSection =
+		kind === "paper" &&
+		isPaperSectionThreadsEnabled(paperState) &&
+		Boolean(paperState?.sections?.[resolveActivePaperSectionId(paperState)]?.archived);
+	const sendAllowed = !pluginOwnsDock && !isArchivedPaperSection && reconciliation === "ready" && !pending && !activeProblem && !compacting && !submissionRunner.occupied;
 	const pendingTextTarget = textTarget();
 	const pendingTextInput = !!pendingTextTarget && !!pluginManager?.hasPendingSubmissionInput(pendingTextTarget);
 	const pendingThinkingTarget = thinkingTarget();
@@ -1393,13 +1424,23 @@ export function Chat({
 		hasAssistantTurn: nativeMessages.some((m) => m.role === "assistant"),
 		outline: paperOutline ?? undefined,
 		statuses: paperOutlineStatuses ?? undefined,
+		paper: paperState ?? undefined,
+		activeSectionId: activePaperSectionId,
 	});
 	const continueReady = nextReady || paperContinueReady;
 	const sendNext = useCallback(() => {
 		if (!continueReady || submissionRunner.occupied) return;
 		if (pendingTextInput) { void prepareText(); return; }
+		if (sectionThreadsEnabled && paperContinueReady && paperState) {
+			const nextSectionId = resolveNextPaperSectionId(paperState, activePaperSectionId);
+			if (nextSectionId && nextSectionId !== activePaperSectionId) {
+				const nextMessages = paperState.sections?.[nextSectionId]?.messages ?? [];
+				setPaperState((prev) => (prev ? { ...prev, activeSectionId: nextSectionId } : prev));
+				switchSectionMessages(nextSectionId, nextMessages);
+			}
+		}
 		void send({ type: paperContinueReady ? "paper-continue" : "next" });
-	}, [continueReady, paperContinueReady, send, submissionRunner, pendingTextInput]);
+	}, [continueReady, paperContinueReady, sectionThreadsEnabled, paperState, activePaperSectionId, switchSectionMessages, send, submissionRunner, pendingTextInput]);
 
 	/* ENTER FROM ANYWHERE (owner round 16 refinement, 2026-10-06 —
 	 * keyboard-first): the move-on must not require composer focus. The
@@ -1976,7 +2017,26 @@ export function Chat({
 						<PaperSectionSwitcher
 							entries={paperDirectoryEntries}
 							activeSectionId={activePaperSectionId}
+							runningSectionId={runningSectionId}
+							canReread={!busy && !pending && !pluginOwnsDock && !isArchivedPaperSection && messages.length > 0}
+							canReset={!isArchivedPaperSection && runningSectionId !== activePaperSectionId && messages.length > 0}
 							onSelectSection={selectPaperSection}
+							onRereadSection={() => void send({ type: "paper-reread" })}
+							onResetSection={() => {
+								const targetId = activePaperSectionId;
+								void fetch(`/api/chats/${encodeURIComponent(chatId)}/paper`, {
+									method: "POST",
+									headers: { "Content-Type": "application/json" },
+									body: JSON.stringify({ action: "reset-section", sectionId: targetId }),
+								})
+									.then(async (res) => {
+										if (!res.ok) return;
+										const data = (await res.json().catch(() => null)) as { paper?: PaperSessionState } | null;
+										if (data?.paper) setPaperState(data.paper);
+										switchSectionMessages(targetId, []);
+									})
+									.catch(() => {});
+							}}
 						/>
 					)}
 					<SessionMessageNavigation />
@@ -2392,6 +2452,44 @@ export function Chat({
 						)
 					}
 					composer={
+						<>
+						{isArchivedPaperSection && (
+							<div
+								data-testid="paper-section-archived-banner"
+								className="pointer-events-auto mb-2 rounded-md border border-border bg-muted/60 px-3 py-2 text-xs text-muted-foreground"
+							>
+								该分节已归档（只读），可随时查阅历史讲解，不支持发起新对话。
+							</div>
+						)}
+						{sectionConflict && (
+							<div
+								data-testid="paper-section-conflict-banner"
+								className="pointer-events-auto mb-2 flex items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-foreground"
+							>
+								<span>{sectionConflict.message}</span>
+								<div className="flex shrink-0 items-center gap-1.5">
+									<button
+										type="button"
+										data-testid="paper-section-conflict-jump"
+										onClick={() => {
+											const target = sectionConflict.runningSectionId;
+											clearSectionConflict();
+											selectPaperSection(target);
+										}}
+										className="cursor-pointer rounded bg-primary px-2 py-1 text-[11px] font-medium text-primary-foreground hover:bg-primary/90"
+									>
+										跳回正在生成的分节
+									</button>
+									<button
+										type="button"
+										onClick={clearSectionConflict}
+										className="cursor-pointer rounded px-1.5 py-1 text-[11px] text-muted-foreground hover:bg-muted"
+									>
+										知道了
+									</button>
+								</div>
+							</div>
+						)}
 						<ChatSessionComposer
 							// Stop aborts ANY in-flight turn (stream-reattach wave): the
 							// square renders while a reattached/wake turn runs too — the
@@ -2423,6 +2521,7 @@ export function Chat({
 										: undefined
 							}
 						/>
+						</>
 					}
 					onSubmitAnswer={(output) => {
 						if (!pending) return;

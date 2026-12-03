@@ -1,4 +1,4 @@
-import { compactionInFlight, deleteChatSession, getChat, getMineruPreparseManager, isTurnRunning, sessionCoverage, sessionCost, stores, syncPaperSessionState, turnFailure, type ChatDeleteMode, pluginQuestionAvailabilityOf, reconcilePluginQuestionCompatibility, type QuestionTypeResolver, getPluginQuestionTypeResolver, getPluginHost, pluginProblemAvailabilityOf, type ProblemTypeResolver } from "@/src/server";
+import { compactionInFlight, deleteChatSession, getChat, getMineruPreparseManager, isTurnRunning, runningSectionId, sessionCoverage, sessionCost, stores, syncPaperSessionState, turnFailure, type ChatDeleteMode, pluginQuestionAvailabilityOf, reconcilePluginQuestionCompatibility, type QuestionTypeResolver, getPluginQuestionTypeResolver, getPluginHost, pluginProblemAvailabilityOf, type ProblemTypeResolver } from "@/src/server";
 import {
 	pendingPluginQuestionOf,
 	activeProblemOf,
@@ -66,6 +66,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
 		pluginProblemAvailability: pluginProblemAvailabilityOf(chat, problemResolver),
 		pricing: sessionCost(chat),
 		turnInFlight: isTurnRunning(id),
+		runningSectionId: runningSectionId(id) ?? null,
 		// Also reaches idle views that missed the failing turn's stream.
 		turnError: turnFailure(id),
 		compacting: compactionInFlight(id),

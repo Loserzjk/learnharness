@@ -33,12 +33,18 @@ import type { PiTurnHandle } from "./pi/ui-stream.ts";
 
 interface LhTurnRunsGlobal {
 	__lhTurnRuns?: Map<string, PiTurnHandle>;
+	__lhTurnSections?: Map<string, string>;
 	__lhTurnFailures?: Map<string, string>;
 }
 
 function runs(): Map<string, PiTurnHandle> {
 	const g = globalThis as typeof globalThis & LhTurnRunsGlobal;
 	return (g.__lhTurnRuns ??= new Map<string, PiTurnHandle>());
+}
+
+function sections(): Map<string, string> {
+	const g = globalThis as typeof globalThis & LhTurnRunsGlobal;
+	return (g.__lhTurnSections ??= new Map<string, string>());
 }
 
 /** One small, transient notice per failed session. Never stores messages.
@@ -60,6 +66,19 @@ export function clearTurnFailure(chatId: string): void {
 	failures().delete(chatId);
 }
 
+export function setRunningSection(chatId: string, sectionId?: string): void {
+	if (sectionId) sections().set(chatId, sectionId);
+	else sections().delete(chatId);
+}
+
+export function clearRunningSection(chatId: string): void {
+	sections().delete(chatId);
+}
+
+export function runningSectionId(chatId: string): string | undefined {
+	return sections().get(chatId);
+}
+
 /** Register the chat's running turn (chat-handler, right after the turn
  *  starts). One per chat by construction — the 409 guard. */
 export function registerTurn(chatId: string, handle: PiTurnHandle): void {
@@ -67,10 +86,11 @@ export function registerTurn(chatId: string, handle: PiTurnHandle): void {
 }
 
 /** Unregister at settle — LAST (after endTurn). Preparation passes its
- * stable outer handle as a fence; ordinary callers retain the default. */
+ *  stable outer handle as a fence; ordinary callers retain the default. */
 export function unregisterTurn(chatId: string, ownerHandle?: PiTurnHandle): void {
 	if (ownerHandle && runs().get(chatId) !== ownerHandle) return;
 	runs().delete(chatId);
+	sections().delete(chatId);
 }
 
 /** The live turn handle for a chat, or undefined — the subscribe endpoint's
