@@ -175,6 +175,9 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 		if (sectioned && !sourceIsPaper && (!sectionId || !record.paper?.sections?.[sectionId] || (target && (!target.sectionId || (input.sectionId && input.sectionId !== sectionId))))) {
 			return Response.json({ error: "Unknown paper section" }, { status: 400 });
 		}
+		if (sectionId && record.paper?.sections?.[sectionId]?.archived) {
+			return Response.json({ error: "Archived paper sections are read-only" }, { status: 400 });
+		}
 		const lessonMessages = sectionId ? record.paper!.sections![sectionId]!.messages : record.messages;
 		let cachedPaperDoc: PaperDocumentIndex | null = null;
 		const getPaperDoc = async () => {

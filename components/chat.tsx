@@ -1381,6 +1381,8 @@ export function Chat({
 		() => (sectionThreadsEnabled ? resolveActivePaperSectionId(paperState) : undefined),
 		[sectionThreadsEnabled, paperState],
 	);
+	const activePaperSectionRef = useRef(activePaperSectionId);
+	activePaperSectionRef.current = activePaperSectionId;
 	useEffect(() => {
 		setActiveSectionId(activePaperSectionId);
 	}, [activePaperSectionId, setActiveSectionId]);
@@ -1396,6 +1398,7 @@ export function Chat({
 		(sectionId: string) => {
 			if (!sectionThreadsEnabled || !paperState) return;
 			const prevSectionId = activePaperSectionId;
+			activePaperSectionRef.current = sectionId;
 			const nextMessages =
 				sectionId === prevSectionId
 					? nativeMessages
@@ -2062,8 +2065,14 @@ export function Chat({
 									.then(async (res) => {
 										if (!res.ok) return;
 										const data = (await res.json().catch(() => null)) as { paper?: PaperSessionState } | null;
-										if (data?.paper) setPaperState(data.paper);
-										switchSectionMessages(targetId, []);
+										const resetSection = data?.paper?.sections?.[targetId];
+										if (resetSection) {
+											setPaperState((prev) => prev ? {
+												...prev,
+												sections: { ...prev.sections, [targetId]: resetSection },
+											} : prev);
+										}
+										if (activePaperSectionRef.current === targetId) switchSectionMessages(targetId, []);
 									})
 									.catch(() => {});
 							}}

@@ -231,6 +231,8 @@ describe("Paper section-threads lifecycle UI (Ticket 03)", () => {
 		const paperPosts: Array<{ url: string; body: Record<string, unknown> }> = [];
 		const streamCalls: string[] = [];
 		let simulate409RunningSection: string | null = null;
+		let resolveReset: ((response: Response) => void) | undefined;
+		let delayReset = false;
 
 		globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -254,7 +256,9 @@ describe("Paper section-threads lifecycle UI (Ticket 03)", () => {
 							},
 						};
 					}
-					return new Response(JSON.stringify({ ok: true, paper: paperState }), { status: 200 });
+					const response = new Response(JSON.stringify({ ok: true, paper: paperState }), { status: 200 });
+					if (delayReset) return await new Promise<Response>((resolve) => { resolveReset = () => resolve(response); });
+					return response;
 				}
 				return new Response(JSON.stringify({ ok: true, paper: paperState }), { status: 200 });
 			}
@@ -547,12 +551,20 @@ describe("Paper section-threads lifecycle UI (Ticket 03)", () => {
 			await act(async () => {
 				(container.querySelector('[data-testid="paper-section-reset-button"]') as HTMLButtonElement).click();
 			});
+			delayReset = true;
 			await act(async () => {
 				(container.querySelector('[data-testid="paper-section-reset-confirm"]') as HTMLButtonElement).click();
 			});
 			assert.equal(paperPosts.at(-1)?.body.action, "reset-section");
 			assert.equal(paperPosts.at(-1)?.body.sectionId, "abstract");
-			assert.ok(container.querySelector('[data-testid="paper-section-empty-state"]'), "Confirmed reset should restore empty-state preview");
+			await act(async () => { (container.querySelector('[data-testid="paper-section-directory-toggle"]') as HTMLButtonElement).click(); });
+			await act(async () => { (container.querySelector('[data-section-item="overview"]') as HTMLButtonElement).click(); });
+			await act(async () => { resolveReset!(new Response()); });
+			assert.ok(container.querySelector('[data-testid="paper-section-switcher"]')?.textContent?.includes("\u5168\u7bc7\u9e1f\u77b0"), "Late reset must preserve the selected section");
+			assert.ok(container.textContent?.includes("\u5168\u7bc7\u9e1f\u77b0\u8bb2\u89e3"), "Late reset must preserve the selected section messages");
+			await act(async () => { (container.querySelector('[data-testid="paper-section-directory-toggle"]') as HTMLButtonElement).click(); });
+			await act(async () => { (container.querySelector('[data-section-item="abstract"]') as HTMLButtonElement).click(); });
+			assert.ok(container.querySelector('[data-testid="paper-section-empty-state"]'), "Returning to the reset section should show its empty state");
 
 			// 7. Non-blocking switch during background generation + 409 conflict jump-back + stream reattach
 			simulate409RunningSection = "abstract";

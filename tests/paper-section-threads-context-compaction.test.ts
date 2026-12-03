@@ -281,6 +281,25 @@ describe("Paper section-threads cross-section context & compaction (Ticket 02)",
 		assert.ok(!sec21WireText.includes("SEC1_FALLBACK_SENTINEL"));
 	});
 
+	it("carries recent learner background into a later section before the overview is completed", async () => {
+		const { cacheKey } = seedFakeMineruCache("f".repeat(64));
+		const chatId = await createPaperChat(cacheKey);
+		await runScriptedTurn(chatId, { type: "text", text: "Start", images: [] }, [
+			fauxAssistantMessage([fauxToolCall("paper_set_outline", { sections: [
+				{ id: "intro", title: "Introduction", depth: 1, pageStart: 1, pageEnd: 1 },
+			] })]),
+			fauxAssistantMessage([fauxText("What is your background?")]),
+		], "overview");
+		await runScriptedTurn(chatId, { type: "text", text: "I know statistics and care about causal inference.", images: [] }, [
+			fauxAssistantMessage([fauxText("We can focus on that.")]),
+		], "overview");
+		const contexts: TranscriptContext[] = [];
+		await runScriptedTurn(chatId, { type: "paper-jump", sectionId: "intro" }, [
+			fauxAssistantMessage([fauxText("Introduction")]),
+		], "intro", contexts);
+		assert.match(systemTextOf(contexts[0]!), /I know statistics and care about causal inference/);
+	});
+
 	it("compacts only the target section thread without affecting other sections or top-level messages, and subsequent turns load post-compaction history only", async () => {
 		const { cacheKey } = seedFakeMineruCache("e".repeat(64));
 		const chatId = await createPaperChat(cacheKey, "Compaction Section Paper");
