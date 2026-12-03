@@ -482,6 +482,21 @@ describe("Paper directory filter & cross-section search UI (Ticket 05)", () => {
 		}
 	});
 
+	it("locates a result by context when an unrelated question title repeats the query", async () => {
+		const env = installDom();
+		restoreDom = env.restore;
+		const { sessionFindRanges, bestSessionRangeIndex } = await import("../components/session-find-dom.ts");
+		const root = env.dom.document.getElementById("root")!;
+		root.innerHTML = '<div data-session-find-root><div>Question about attention</div><p>Encoder uses stacked self-attention layers.</p></div>';
+		const ranges = sessionFindRanges(root as unknown as HTMLElement, "attention");
+		assert.equal(ranges.length, 2);
+		const text = "Encoder uses stacked self-attention layers.";
+		const start = text.indexOf("attention");
+		const index = bestSessionRangeIndex(ranges, text, start, start + "attention".length);
+		assert.equal(index, 1);
+		assert.match(ranges[index]!.startContainer.textContent ?? "", /Encoder uses/);
+	});
+
 	it("preserves legacy single-stream paper, teach, and practice find with zero regression", async () => {
 		const env = installDom();
 		restoreDom = env.restore;

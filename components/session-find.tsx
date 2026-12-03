@@ -11,7 +11,8 @@ import {
 	type PaperSectionThread,
 } from "@/src/core";
 import {
-	sameSessionRange, sessionFindRanges, sessionRangeIdentity, type SessionRangeIdentity,
+	sameSessionRange, sessionFindRanges,
+	bestSessionRangeIndex, sessionRangeIdentity, type SessionRangeIdentity,
 } from "@/components/session-find-dom";
 import { scrollSessionTarget, type SessionScrollContext } from "@/components/session-navigation";
 import { useOptionalInteractionLayers } from "./interaction-layers";
@@ -60,6 +61,8 @@ export function sessionFindHasForegroundLayer(doc: Document, scope?: HTMLElement
 	return hasLegacyInteractionForeground(doc, scope);
 }
 
+type PaperSectionSearchMatch = import("@/src/core").PaperSectionSearchMatch;
+
 export interface PaperCrossSectionFindProps {
 	activeSectionId: string;
 	entries: readonly PaperDirectoryEntry[];
@@ -87,7 +90,7 @@ export function SessionFind({ scopeRef, scrollContextRef, paperSearch }: {
 	const indexRef = useRef(-1);
 	const identityRef = useRef<SessionRangeIdentity | null>(null);
 	const lastQueryRef = useRef<string | null>(null);
-	const pendingCrossJumpRef = useRef<{ sectionId: string; matchIndex: number } | null>(null);
+	const pendingCrossJumpRef = useRef<{ sectionId: string; match: PaperSectionSearchMatch } | null>(null);
 	const activeSectionId = paperSearch?.activeSectionId;
 
 	const crossResults = useMemo(() => {
@@ -145,7 +148,7 @@ export function SessionFind({ scopeRef, scrollContextRef, paperSearch }: {
 			let shouldScroll = selectFirst;
 			let scrollBehavior: ScrollBehavior = "instant";
 			if (pending && pending.sectionId === activeSectionId && ranges.length > 0) {
-				index = Math.max(0, Math.min(pending.matchIndex, ranges.length - 1));
+				index = bestSessionRangeIndex(ranges, pending.match.snippet, pending.match.matchStart, pending.match.matchEnd);
 				pendingCrossJumpRef.current = null;
 				shouldScroll = true;
 				scrollBehavior = "smooth";
@@ -196,12 +199,12 @@ export function SessionFind({ scopeRef, scrollContextRef, paperSearch }: {
 		if (ranges[index] && scopeRef.current) scrollSessionTarget(ranges[index]!, scopeRef.current, scrollContextRef.current);
 	};
 
-	const handleSelectCrossMatch = (sectionId: string, matchIndexInSection: number) => {
+	const handleSelectCrossMatch = (sectionId: string, match: PaperSectionSearchMatch) => {
 		if (!paperSearch) return;
 		if (sectionId === paperSearch.activeSectionId) {
 			const ranges = rangesRef.current;
 			if (!ranges.length) return;
-			const index = Math.max(0, Math.min(matchIndexInSection, ranges.length - 1));
+			const index = bestSessionRangeIndex(ranges, match.snippet, match.matchStart, match.matchEnd);
 			indexRef.current = index;
 			identityRef.current = ranges[index] ? sessionRangeIdentity(ranges[index]!) : null;
 			setResult({ index, count: ranges.length });
@@ -211,7 +214,7 @@ export function SessionFind({ scopeRef, scrollContextRef, paperSearch }: {
 			}
 			return;
 		}
-		pendingCrossJumpRef.current = { sectionId, matchIndex: matchIndexInSection };
+		pendingCrossJumpRef.current = { sectionId, match };
 		paperSearch.onSelectSection(sectionId);
 	};
 
@@ -299,7 +302,7 @@ export function SessionFind({ scopeRef, scrollContextRef, paperSearch }: {
 											key={`${group.sectionId}-${match.matchIndexInSection}`}
 											type="button"
 											data-testid={`session-find-match-${group.sectionId}-${match.matchIndexInSection}`}
-											onClick={() => handleSelectCrossMatch(group.sectionId, match.matchIndexInSection)}
+											onClick={() => handleSelectCrossMatch(group.sectionId, match)}
 											className="block w-full cursor-pointer truncate rounded px-2 py-1 text-left text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
 										>
 											{match.snippet.slice(0, match.matchStart)}
