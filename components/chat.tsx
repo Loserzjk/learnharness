@@ -2031,7 +2031,7 @@ export function Chat({
 					<PluginSessionTopBarActions readContext={actionContext} captureContext={captureActionContext} refreshRef={refreshPluginActions} />
 				</TopBar>
 
-				<SessionFind scopeRef={sessionFindScopeRef} scrollContextRef={scrollContextRef} />
+				<SessionFind scopeRef={sessionFindScopeRef} scrollContextRef={scrollContextRef} paperSearch={sectionThreadsEnabled && activePaperSectionId ? { activeSectionId: activePaperSectionId, entries: paperDirectoryEntries, sections: paperState?.sections, activeMessages: nativeMessages, onSelectSection: selectPaperSection } : undefined} />
 				<div ref={sessionFindScopeRef} className="relative flex min-h-0 flex-1">
 				{(() => {
 					const conversationNode = (
@@ -2044,6 +2044,7 @@ export function Chat({
 							canReread={!busy && !pending && !pluginOwnsDock && !isArchivedPaperSection && messages.length > 0}
 							canReset={!isArchivedPaperSection && runningSectionId !== activePaperSectionId && messages.length > 0}
 							onSelectSection={selectPaperSection}
+							onOpenFind={() => window.dispatchEvent(new CustomEvent(kbdEventForChat("find")))}
 							onRereadSection={() => void send({ type: "paper-reread" })}
 							onResetSection={() => {
 								const targetId = activePaperSectionId;
