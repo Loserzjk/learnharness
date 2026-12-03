@@ -283,10 +283,135 @@ export interface MermaidVisualSpec {
 	code: string;
 }
 
-export type VisualDeclarativeSpec = ElkVisualSpec | MermaidVisualSpec;
+export type EChartsChartKind = "bar" | "line" | "scatter" | "heatmap" | "errorbar" | "pie" | "radar";
+
+export interface EChartsVisualSeries {
+	name?: string;
+	type: "bar" | "line" | "scatter" | "heatmap" | "custom" | "pie" | "radar";
+	data: unknown[];
+	smooth?: boolean;
+	stack?: string;
+	areaStyle?: boolean;
+	/** Optional error intervals: [categoryIndexOrX, low, high] or symmetric +/- delta per datum. */
+	errorData?: Array<[number, number, number] | number>;
+}
+
+export interface EChartsAxisSpec {
+	name?: string;
+	type?: "category" | "value" | "log" | "time";
+	data?: Array<string | number>;
+	min?: number | "dataMin";
+	max?: number | "dataMax";
+}
+
+export interface EChartsVisualSpec {
+	kind: "echarts";
+	title?: string;
+	subtitle?: string;
+	chartType?: EChartsChartKind;
+	width?: number;
+	height?: number;
+	xAxis?: EChartsAxisSpec;
+	yAxis?: EChartsAxisSpec;
+	legend?: boolean;
+	tooltip?: boolean;
+	visualMap?: { min: number; max: number; text?: [string, string] };
+	series: EChartsVisualSeries[];
+	/** Optional advanced ECharts option fields (plain JSON only; no functions or external URLs). */
+	option?: Record<string, unknown>;
+}
+
+export interface MathExplicitCurve {
+	id?: string;
+	expr: string;
+	domain?: [number, number];
+	label?: string;
+	mathLabel?: string;
+	tone?: VisualNodeTone;
+	style?: "solid" | "dashed";
+}
+
+export interface MathParametricCurve {
+	id?: string;
+	xExpr: string;
+	yExpr: string;
+	tRange: [number, number];
+	label?: string;
+	mathLabel?: string;
+	tone?: VisualNodeTone;
+	style?: "solid" | "dashed";
+}
+
+export interface MathTangentSpec {
+	curveIndex?: number;
+	x0: number;
+	y0?: number;
+	slope?: number;
+	length?: number;
+	label?: string;
+	mathLabel?: string;
+	tone?: VisualNodeTone;
+}
+
+export interface MathShadedAreaSpec {
+	curveIndex?: number;
+	lowerCurveIndex?: number;
+	xRange: [number, number];
+	label?: string;
+	mathLabel?: string;
+	tone?: VisualNodeTone;
+}
+
+export interface MathVectorSpec {
+	from: [number, number];
+	to: [number, number];
+	label?: string;
+	mathLabel?: string;
+	tone?: VisualNodeTone;
+}
+
+export interface MathPointSpec {
+	x: number;
+	y: number;
+	label?: string;
+	mathLabel?: string;
+	tone?: VisualNodeTone;
+}
+
+export interface MathLabelSpec {
+	x: number;
+	y: number;
+	text?: string;
+	math?: string;
+	tone?: VisualNodeTone;
+}
+
+export interface MathVisualSpec {
+	kind: "math";
+	title?: string;
+	xRange: [number, number];
+	yRange: [number, number];
+	xLabel?: string;
+	yLabel?: string;
+	xMathLabel?: string;
+	yMathLabel?: string;
+	grid?: boolean;
+	equalAspect?: boolean;
+	width?: number;
+	height?: number;
+	curves?: MathExplicitCurve[];
+	parametricCurves?: MathParametricCurve[];
+	tangents?: MathTangentSpec[];
+	shadedAreas?: MathShadedAreaSpec[];
+	vectors?: MathVectorSpec[];
+	points?: MathPointSpec[];
+	labels?: MathLabelSpec[];
+}
+
+export type VisualDeclarativeSpec = ElkVisualSpec | MermaidVisualSpec | EChartsVisualSpec | MathVisualSpec;
 
 export interface VisualRenderMeta {
-	engine: "elk" | "mermaid" | "svg" | "annotation";
+	engine: "elk" | "mermaid" | "echarts" | "math" | "svg" | "annotation";
 	themeAware?: boolean;
 	width?: number;
 	height?: number;

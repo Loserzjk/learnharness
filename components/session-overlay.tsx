@@ -9,6 +9,8 @@ import { useAppearance } from "@/components/settings/appearance";
 import { MermaidError } from "@/components/mermaid-error";
 import { Hint } from "@/components/ui/hint";
 import { SvgImage } from "@/components/artifacts/svg-image";
+import { EChartsFigure } from "@/components/visual-engine/echarts-figure";
+import type { EChartsVisualSpec } from "@/src/core";
 import { InteractionLayerOwner, useInteractionLayer } from "./interaction-layers";
 
 /**
@@ -42,7 +44,7 @@ export interface SessionImage {
 
 export const SessionMermaidContext = createContext<{
 	openMermaid: (chart: string) => void;
-	openFigure: (svg: string, inverted: boolean) => void;
+	openFigure: (svg: string, inverted: boolean, echartsSpec?: EChartsVisualSpec) => void;
 	openImage?: (image: SessionImage) => void;
 } | null>(null);
 
@@ -85,12 +87,14 @@ export function chartSize(svg: string): { w: number; h: number } {
 export function MermaidOverlay({
 	chart,
 	svg: rawSvg,
+	echartsSpec,
 	image,
 	inverted = false,
 	onClose,
 }: {
 	chart?: string;
 	svg?: string;
+	echartsSpec?: EChartsVisualSpec;
 	image?: SessionImage;
 	inverted?: boolean;
 	onClose: () => void;
@@ -99,7 +103,7 @@ export function MermaidOverlay({
 	const [svg, setSvg] = useState<string | null>(rawSvg ?? null);
 	const [error, setError] = useState<string | null>(null);
 	const [attempt, setAttempt] = useState(0);
-	const { resolvedMode } = useAppearance();
+	const { resolvedMode, colors } = useAppearance();
 	useEffect(() => {
 		if (image) {
 			setSvg(null);
@@ -260,7 +264,11 @@ export function MermaidOverlay({
 				onPointerUp={endDrag}
 				onPointerCancel={endDrag}
 			>
-				{error ? (
+				{echartsSpec ? (
+					<div className="h-full w-full p-2">
+						<EChartsFigure spec={echartsSpec} fallbackSvg={svg ?? ""} mode={resolvedMode} colors={colors} fullscreen />
+					</div>
+				) : error ? (
 					<div className="flex h-full items-center justify-center p-4">
 						<MermaidError chart={chart ?? ""} error={error} retry={() => setAttempt((a) => a + 1)} />
 					</div>
