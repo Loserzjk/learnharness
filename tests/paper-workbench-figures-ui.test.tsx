@@ -35,6 +35,9 @@ function installDom(opts?: { innerWidth?: number }) {
 		HTMLElement: globalThis.HTMLElement,
 		localStorage: globalThis.localStorage,
 		ResizeObserver: globalThis.ResizeObserver,
+		MutationObserver: globalThis.MutationObserver,
+		requestAnimationFrame: globalThis.requestAnimationFrame,
+		cancelAnimationFrame: globalThis.cancelAnimationFrame,
 		fetch: globalThis.fetch,
 		getComputedStyle: globalThis.getComputedStyle,
 	};
@@ -44,8 +47,22 @@ function installDom(opts?: { innerWidth?: number }) {
 		unobserve() {}
 		disconnect() {}
 	}
+	class MockMutationObserver {
+		observe() {}
+		disconnect() {}
+		takeRecords() { return []; }
+	}
 
-	(dom.HTMLElement.prototype as unknown as { getAnimations?: () => unknown[] }).getAnimations = () => [];
+	let focused: HTMLElement = dom.document.body;
+	Object.defineProperty(dom.document, "activeElement", { configurable: true, get: () => focused });
+	const proto = dom.HTMLElement.prototype as unknown as {
+		getAnimations?: () => unknown[];
+		focus: () => void;
+		blur: () => void;
+	};
+	proto.getAnimations = () => [];
+	proto.focus = function (this: HTMLElement) { focused = this; };
+	proto.blur = function () { focused = dom.document.body; };
 	const mockLocation = { hash: "", pathname: "/c/test", search: "", href: "http://localhost/c/test" };
 	(globalThis as Record<string, unknown>).location = mockLocation;
 	Object.assign(dom.window, {
@@ -53,6 +70,9 @@ function installDom(opts?: { innerWidth?: number }) {
 		innerWidth: opts?.innerWidth ?? 1280,
 		localStorage: localStorageMock,
 		ResizeObserver: MockResizeObserver,
+		MutationObserver: MockMutationObserver,
+		requestAnimationFrame: (cb: FrameRequestCallback) => setTimeout(cb, 0),
+		cancelAnimationFrame: (id: number) => clearTimeout(id),
 	});
 
 	Object.assign(globalThis, {
@@ -63,7 +83,10 @@ function installDom(opts?: { innerWidth?: number }) {
 		HTMLElement: dom.HTMLElement,
 		localStorage: localStorageMock,
 		ResizeObserver: MockResizeObserver,
-		getComputedStyle: () => ({ userSelect: "text" }),
+		MutationObserver: MockMutationObserver,
+		requestAnimationFrame: (cb: FrameRequestCallback) => setTimeout(cb, 0),
+		cancelAnimationFrame: (id: number) => clearTimeout(id),
+		getComputedStyle: () => ({ userSelect: "text", display: "block", visibility: "visible" }),
 	});
 
 	return {
@@ -186,7 +209,7 @@ async function flush() {
 }
 
 describe("PaperFigureStage, Figure Catalog, and Right-Pane Figure Chips (Ticket 02)", () => {
-	it("supports figure stage collapse/restore, draggable height persistence, expand-to-left-pane, and zoom/pan controls", async () => {
+	it("mounts PaperFigureStage as a workbench-scoped floating window with drag, 8-edge resize persistence, maximize/restore, collapse/reopen, and zoom/pan", async () => {
 		const env = installDom({ innerWidth: 1280 });
 		installFetchMock();
 		const { PaperWorkbench } = await import("../components/paper-workbench.tsx");
@@ -214,8 +237,17 @@ describe("PaperFigureStage, Figure Catalog, and Right-Pane Figure Chips (Ticket 
 		});
 		await flush();
 
+		const workbench = rootEl.querySelector('[data-testid="paper-workbench"]') as HTMLElement;
+		const leftPane = rootEl.querySelector('[data-testid="paper-workbench-left"]') as HTMLElement;
 		const stage = rootEl.querySelector('[data-testid="paper-figure-stage"]') as HTMLElement | null;
-		assert.ok(stage, "Figure stage should render at top of left pane when show_image is present");
+		assert.ok(stage, "Figure stage should render when show_image is present");
+		assert.ok(workbench.contains(stage), "Figure stage should mount inside paper-workbench");
+		assert.equal(leftPane.contains(stage), false, "Figure stage must NOT be pinned inside paper-workbench-left");
+		assert.equal(rootEl.querySelector('[data-testid="paper-figure-stage-resizer"]'), null, "Old top-pinned stage resizer must be removed");
+		assert.ok(rootEl.querySelector('[data-testid="paper-structured-reader"]'), "Reader must occupy full height alongside floating stage");
+
+		// Mock workbench bounds for deterministic drag & resize
+		workbench.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1200, height: 800, right: 1200, bottom: 800, x: 0, y: 0, toJSON: () => ({}) });
 
 		// Zoom in, zoom out, reset
 		const zoomLabel = rootEl.querySelector('[data-testid="paper-figure-zoom-label"]')!;
@@ -239,31 +271,64 @@ describe("PaperFigureStage, Figure Catalog, and Right-Pane Figure Chips (Ticket 
 		});
 		assert.notEqual(zoomLabel.textContent, initialZoom, "Wheel up should zoom in");
 
-		// Expand to full left pane & restore
+		// Drag header across pane divider & persist to localStorage
+		const header = rootEl.querySelector('[data-testid="paper-figure-stage-header"]') as HTMLElement;
+		assert.ok(header, "Floating stage should expose draggable header");
+		const startLeft = Number.parseFloat(stage.style.left);
+		const startTop = Number.parseFloat(stage.style.top);
+		await act(async () => {
+			const downEvt = new env.dom.window.Event("pointerdown", { bubbles: true });
+			Object.assign(downEvt, { button: 0, clientX: startLeft + 20, clientY: startTop + 10, pointerId: 1 });
+			header.dispatchEvent(downEvt);
+			const moveEvt = new env.dom.window.Event("pointermove", { bubbles: true });
+			Object.assign(moveEvt, { clientX: startLeft - 180, clientY: startTop + 40, pointerId: 1 });
+			header.dispatchEvent(moveEvt);
+			const upEvt = new env.dom.window.Event("pointerup", { bubbles: true });
+			Object.assign(upEvt, { pointerId: 1 });
+			header.dispatchEvent(upEvt);
+		});
+		const afterDragLeft = Number.parseFloat(stage.style.left);
+		assert.notEqual(afterDragLeft, startLeft, "Dragging header should move floating stage horizontally");
+		const savedBoundsRaw = env.storageMap.get("lh-paper-figure-stage-bounds");
+		assert.ok(savedBoundsRaw, "Stage bounds should persist to localStorage after drag");
+
+		// 8-edge resize handles must exist; test se and nw resize
+		for (const edge of ["n", "ne", "e", "se", "s", "sw", "w", "nw"]) {
+			assert.ok(
+				rootEl.querySelector(`[data-testid="paper-figure-resize-${edge}"]`),
+				`Missing ${edge} resize handle`,
+			);
+		}
+		const seHandle = rootEl.querySelector('[data-testid="paper-figure-resize-se"]') as HTMLElement;
+		const beforeWidth = Number.parseFloat(stage.style.width);
+		const beforeHeight = Number.parseFloat(stage.style.height);
+		await act(async () => {
+			const downEvt = new env.dom.window.Event("pointerdown", { bubbles: true });
+			Object.assign(downEvt, { button: 0, clientX: 500, clientY: 400, pointerId: 2 });
+			seHandle.dispatchEvent(downEvt);
+			const moveEvt = new env.dom.window.Event("pointermove", { bubbles: true });
+			Object.assign(moveEvt, { clientX: 620, clientY: 480, pointerId: 2 });
+			seHandle.dispatchEvent(moveEvt);
+			const upEvt = new env.dom.window.Event("pointerup", { bubbles: true });
+			Object.assign(upEvt, { pointerId: 2 });
+			seHandle.dispatchEvent(upEvt);
+		});
+		assert.equal(Number.parseFloat(stage.style.width), beforeWidth + 120, "SE resize should widen floating stage");
+		assert.equal(Number.parseFloat(stage.style.height), beforeHeight + 80, "SE resize should heighten floating stage");
+
+		// Maximize to workbench interior & restore (reader stays mounted)
 		const expandBtn = rootEl.querySelector('[data-testid="paper-figure-expand-toggle"]') as HTMLButtonElement;
 		await act(async () => {
 			expandBtn.click();
 		});
-		assert.equal(rootEl.querySelector('[data-testid="paper-figure-stage"]')?.getAttribute("data-full-pane"), "true");
-		assert.equal(rootEl.querySelector('[data-testid="paper-structured-reader"]'), null, "Reader should hide while stage fills left pane");
+		assert.equal(stage.getAttribute("data-maximized"), "true");
+		assert.ok(rootEl.querySelector('[data-testid="paper-structured-reader"]'), "Reader should stay mounted while floating stage is maximized");
 
 		await act(async () => {
 			(rootEl.querySelector('[data-testid="paper-figure-expand-toggle"]') as HTMLButtonElement).click();
 		});
-		assert.ok(rootEl.querySelector('[data-testid="paper-structured-reader"]'), "Reader should restore when exiting full-pane");
-
-		// Drag height resizer & persist to localStorage
-		const leftPane = rootEl.querySelector('[data-testid="paper-workbench-left"]') as HTMLElement;
-		leftPane.getBoundingClientRect = () => ({ left: 0, top: 0, width: 600, height: 800, right: 600, bottom: 800, x: 0, y: 0, toJSON: () => ({}) });
-		const resizer = rootEl.querySelector('[data-testid="paper-figure-stage-resizer"]') as HTMLElement;
-		await act(async () => {
-			resizer.dispatchEvent(new env.dom.window.Event("pointerdown", { bubbles: true }));
-			const moveEvt = new env.dom.window.Event("pointermove", { bubbles: true });
-			Object.assign(moveEvt, { clientY: 480 });
-			env.dom.window.dispatchEvent(moveEvt);
-			env.dom.window.dispatchEvent(new env.dom.window.Event("pointerup", { bubbles: true }));
-		});
-		assert.ok(env.storageMap.get("lh-paper-figure-stage-height"), "Stage height should persist to localStorage");
+		assert.equal(stage.getAttribute("data-maximized"), "false");
+		assert.equal(Number.parseFloat(stage.style.width), beforeWidth + 120, "Restore should return to pre-maximize width");
 
 		// Collapse & restore
 		await act(async () => {
@@ -375,7 +440,7 @@ describe("PaperFigureStage, Figure Catalog, and Right-Pane Figure Chips (Ticket 
 		env.restore();
 	});
 
-	it("renders right-pane show_image as compact clickable figure chips inside PaperWorkbench, preserves ImageCard outside, and switches narrow tab to 论文", async () => {
+	it("renders right-pane show_image as compact clickable figure chips inside PaperWorkbench, preserves ImageCard outside, and opens floating stage over active 精读 tab on narrow viewport", async () => {
 		const env = installDom({ innerWidth: 720 });
 		installFetchMock();
 		const { PaperWorkbench } = await import("../components/paper-workbench.tsx");
@@ -413,13 +478,24 @@ describe("PaperFigureStage, Figure Catalog, and Right-Pane Figure Chips (Ticket 
 		assert.ok(!/\bImage\b/.test(chip.textContent ?? ""), "Should not contain mechanical English 'Image' label");
 		assert.equal(chip.getAttribute("data-pinned"), "true", "Active figure chip should reflect pinned state");
 
-		// Clicking chip on narrow viewport switches to 论文 tab
+		// Clicking chip on narrow viewport opens floating figure stage over active 精读 tab WITHOUT switching to 论文 tab
 		const paperTab = rootEl.querySelector('[data-testid="paper-narrow-tabs"] [data-tab="paper"]') as HTMLButtonElement;
+		const chatTab = rootEl.querySelector('[data-testid="paper-narrow-tabs"] [data-tab="chat"]') as HTMLButtonElement;
 		assert.equal(paperTab.getAttribute("aria-selected"), "false");
+		assert.equal(chatTab.getAttribute("aria-selected"), "true");
+
+		// Collapse first so we verify clicking chip opens the floating stage in-place
+		await act(async () => {
+			(rootEl.querySelector('[data-testid="paper-figure-collapse-toggle"]') as HTMLButtonElement).click();
+		});
+		assert.equal(rootEl.querySelector('[data-testid="paper-figure-stage"]'), null);
+
 		await act(async () => {
 			chip.click();
 		});
-		assert.equal(paperTab.getAttribute("aria-selected"), "true", "Clicking chip on narrow viewport should switch to 论文 tab");
+		assert.equal(paperTab.getAttribute("aria-selected"), "false", "Clicking chip on narrow viewport must NOT switch away from 精读 tab");
+		assert.equal(chatTab.getAttribute("aria-selected"), "true", "Active 精读 tab must remain selected");
+		assert.ok(rootEl.querySelector('[data-testid="paper-figure-stage"]'), "Floating figure stage should open over active 精读 tab");
 
 		// 2. Outside PaperWorkbench (Teach/Practice): keeps standard ImageCard
 		const { ChatActionsContext } = await import("../components/chat.tsx");
@@ -433,6 +509,252 @@ describe("PaperFigureStage, Figure Catalog, and Right-Pane Figure Chips (Ticket 
 		await flush();
 		assert.ok(rootEl.querySelector('[data-testid="image-card"]'), "Outside PaperWorkbench, ImageCard should render normally");
 
+		await act(async () => root.unmount());
+		env.restore();
+	});
+
+	it("follows non-intrusive smart auto-open/badge rules and auto-collapses on 「查看原版 PDF 第 N 页」", async () => {
+		const env = installDom({ innerWidth: 1280 });
+		installFetchMock();
+		const { PaperWorkbench } = await import("../components/paper-workbench.tsx");
+		const rootEl = env.dom.document.getElementById("root")!;
+		const root = createRoot(rootEl);
+
+		const turn1: LhViewMessage[] = [
+			makeShowImageMsg("a1", [{ snapshotId: SNAP_1A, path: "images/fig1a.png", caption: "Fig. 1a: Synthesis" }]),
+		];
+
+		await act(async () => {
+			root.render(
+				<PaperWorkbench
+					chatId="chat-fig"
+					paperState={{
+						source: { kind: "mineru-cache", cacheKey: "x".repeat(64) + "_standard", label: "paper" },
+						status: "ready",
+						artifacts: { markdownPath: "/tmp/md.md", pageCount: 2 },
+					}}
+					messages={turn1}
+				>
+					<div>Right</div>
+				</PaperWorkbench>,
+			);
+		});
+		await flush();
+
+		// 1. First show_image auto-opens once
+		assert.ok(rootEl.querySelector('[data-testid="paper-figure-stage"]'), "First show_image should auto-open stage once");
+
+		// 2. When open & unlocked, new turn auto-switches figure
+		const turn2: LhViewMessage[] = [
+			...turn1,
+			makeShowImageMsg("a2", [{ snapshotId: SNAP_1B, path: "images/fig1b.png", caption: "Fig. 1b: TEM" }]),
+		];
+		await act(async () => {
+			root.render(
+				<PaperWorkbench
+					chatId="chat-fig"
+					paperState={{
+						source: { kind: "mineru-cache", cacheKey: "x".repeat(64) + "_standard", label: "paper" },
+						status: "ready",
+						artifacts: { markdownPath: "/tmp/md.md", pageCount: 2 },
+					}}
+					messages={turn2}
+				>
+					<div>Right</div>
+				</PaperWorkbench>,
+			);
+		});
+		await flush();
+		assert.match(rootEl.querySelector('[data-testid="paper-figure-stage-caption"]')?.textContent ?? "", /Fig\. 1b/);
+
+		// 3. User collapses stage -> new turn does NOT pop open, instead lights unread badge on toolbar button
+		await act(async () => {
+			(rootEl.querySelector('[data-testid="paper-figure-collapse-toggle"]') as HTMLButtonElement).click();
+		});
+		assert.equal(rootEl.querySelector('[data-testid="paper-figure-stage"]'), null);
+		assert.equal(rootEl.querySelector('[data-testid="paper-figure-unread-badge"]'), null);
+
+		const turn3: LhViewMessage[] = [
+			...turn2,
+			makeShowImageMsg("a3", [{ snapshotId: SNAP_2, path: "images/fig2.png", caption: "Fig. 2: Spectrum" }]),
+		];
+		await act(async () => {
+			root.render(
+				<PaperWorkbench
+					chatId="chat-fig"
+					paperState={{
+						source: { kind: "mineru-cache", cacheKey: "x".repeat(64) + "_standard", label: "paper" },
+						status: "ready",
+						artifacts: { markdownPath: "/tmp/md.md", pageCount: 2 },
+					}}
+					messages={turn3}
+				>
+					<div>Right</div>
+				</PaperWorkbench>,
+			);
+		});
+		await flush();
+
+		assert.equal(rootEl.querySelector('[data-testid="paper-figure-stage"]'), null, "User-collapsed stage must NOT pop open on new turn");
+		const reopenBtn = rootEl.querySelector('[data-testid="paper-figure-reopen-button"]') as HTMLButtonElement;
+		assert.ok(reopenBtn, "Toolbar reopen button should be visible");
+		assert.ok(rootEl.querySelector('[data-testid="paper-figure-unread-badge"]'), "Unread new-figure badge should appear on toolbar button");
+
+		// 4. Clicking toolbar reopen button opens stage with new figure & clears badge
+		await act(async () => {
+			reopenBtn.click();
+		});
+		assert.ok(rootEl.querySelector('[data-testid="paper-figure-stage"]'));
+		assert.match(rootEl.querySelector('[data-testid="paper-figure-stage-caption"]')?.textContent ?? "", /Fig\. 2/);
+		assert.equal(rootEl.querySelector('[data-testid="paper-figure-unread-badge"]'), null, "Badge should clear after reopening");
+
+		// 5. Clicking 「查看原版 PDF 第 N 页」 switches to PDF view and auto-collapses floating stage
+		const viewPdfBtn = rootEl.querySelector('[data-testid="paper-figure-view-pdf-page"]') as HTMLButtonElement;
+		assert.ok(viewPdfBtn, "Stage should expose 「查看原版 PDF 第 N 页」 button when hasPdf is true");
+		await act(async () => {
+			viewPdfBtn.click();
+		});
+		assert.equal(rootEl.querySelector('[data-testid="paper-figure-stage"]'), null, "Stage should auto-collapse when jumping to PDF page");
+		assert.equal(rootEl.querySelector('[data-testid="paper-view-pdf"]')?.getAttribute("aria-pressed"), "true", "View should switch to PDF");
+
+		await act(async () => root.unmount());
+		env.restore();
+	});
+
+	it("coordinates click-to-front z-order with SideThreadPopover below modals, and scopes Escape to focused PaperFigureStage (edit form first, then stage)", async () => {
+		const env = installDom({ innerWidth: 1280 });
+		installFetchMock();
+		const { PaperWorkbench } = await import("../components/paper-workbench.tsx");
+		const { SideThreadPopover } = await import("../components/side-thread.tsx");
+		const { InteractionLayersProvider, INTERACTION_LAYER_Z_BASE } = await import("../components/interaction-layers.tsx").then(async (layersMod) => {
+			const dialogMod = await import("../components/host-dialog.tsx");
+			return { ...layersMod, INTERACTION_LAYER_Z_BASE: dialogMod.INTERACTION_LAYER_Z_BASE };
+		});
+		const rootEl = env.dom.document.getElementById("root")!;
+		const root = createRoot(rootEl);
+
+		const messages: LhViewMessage[] = [
+			makeShowImageMsg("a1", [{ snapshotId: SNAP_1A, path: "images/fig1a.png", caption: "Fig. 1a: Synthesis" }]),
+		];
+		const sideState = {
+			threadId: "st-1",
+			mode: "popover" as const,
+			anchor: { kind: "composer" as const },
+			messages: [],
+			busy: false,
+		};
+		let composerEl: HTMLElement | null = null;
+		let abortEvents = 0;
+		const onAbort = () => {
+			abortEvents += 1;
+		};
+		env.dom.window.addEventListener("lh:kbd-abort-turn", onAbort);
+
+		await act(async () => {
+			root.render(
+				<InteractionLayersProvider>
+					<div className="relative flex h-screen w-screen flex-col">
+						<PaperWorkbench
+							chatId="chat-fig"
+							paperState={{
+								source: { kind: "mineru-cache", cacheKey: "x".repeat(64) + "_standard", label: "paper" },
+								status: "ready",
+								artifacts: { markdownPath: "/tmp/md.md", pageCount: 2 },
+							}}
+							messages={messages}
+						>
+							<div data-testid="right-chat-stub">
+								<button type="button" data-testid="chat-focus-target">Chat Focus</button>
+								<div ref={(el) => { composerEl = el; }} />
+							</div>
+						</PaperWorkbench>
+						<SideThreadPopover
+							state={sideState as never}
+							chatId="chat-fig"
+							draft=""
+							readDraft={() => ""}
+							dictation={{ active: false, supported: false, toggle: () => {}, cancel: () => {} } as never}
+							onDraftChange={() => {}}
+							composer={() => composerEl}
+							onAsk={async () => true}
+							onStop={() => {}}
+							onExpand={() => {}}
+							onFloat={() => {}}
+							onClose={() => {}}
+							onCurrentStep={() => {}}
+						/>
+					</div>
+				</InteractionLayersProvider>,
+			);
+		});
+		await flush();
+
+		const stage = rootEl.querySelector('[data-testid="paper-figure-stage"]') as HTMLElement;
+		const popover = rootEl.querySelector('[data-testid="side-thread-popover"]') as HTMLElement;
+		assert.ok(stage && popover, "Both PaperFigureStage and SideThreadPopover should be open");
+
+		// Both must stay strictly below global modal base z-index (100)
+		assert.ok(Number(stage.style.zIndex) < INTERACTION_LAYER_Z_BASE, `stage zIndex (${stage.style.zIndex}) must be < ${INTERACTION_LAYER_Z_BASE}`);
+		assert.ok(Number(popover.style.zIndex) < INTERACTION_LAYER_Z_BASE, `popover zIndex (${popover.style.zIndex}) must be < ${INTERACTION_LAYER_Z_BASE}`);
+
+		// Click SideThreadPopover -> popover moves in front of stage
+		await act(async () => {
+			popover.dispatchEvent(new env.dom.window.Event("pointerdown", { bubbles: true }));
+		});
+		assert.ok(
+			Number(popover.style.zIndex) > Number(stage.style.zIndex),
+			`Clicking SideThreadPopover should raise it above stage (popover=${popover.style.zIndex}, stage=${stage.style.zIndex})`,
+		);
+
+		// Click PaperFigureStage -> stage moves in front of popover
+		await act(async () => {
+			stage.dispatchEvent(new env.dom.window.Event("pointerdown", { bubbles: true }));
+		});
+		assert.ok(
+			Number(stage.style.zIndex) > Number(popover.style.zIndex),
+			`Clicking PaperFigureStage should raise it above popover (stage=${stage.style.zIndex}, popover=${popover.style.zIndex})`,
+		);
+
+		const dispatchEscape = (target: Element) => {
+			const evt = new env.dom.window.Event("keydown", { bubbles: true, cancelable: true });
+			Object.assign(evt, { key: "Escape" });
+			target.dispatchEvent(evt);
+		};
+
+		// Escape outside stage (e.g. focused in chat) must NOT close stage
+		const chatFocusTarget = rootEl.querySelector('[data-testid="chat-focus-target"]') as HTMLButtonElement;
+		chatFocusTarget.focus();
+		await act(async () => {
+			dispatchEscape(chatFocusTarget);
+		});
+		assert.ok(rootEl.querySelector('[data-testid="paper-figure-stage"]'), "Escape outside stage must NOT close stage");
+
+		// Open inline edit form inside stage, focus inside stage, press Escape -> closes edit form first, keeps stage open
+		const editBtn = rootEl.querySelector('[data-testid="paper-figure-stage-edit-button"]') as HTMLButtonElement;
+		await act(async () => {
+			editBtn.click();
+		});
+		assert.ok(rootEl.querySelector('[data-testid="paper-figure-stage-edit-form"]'), "Edit form should open");
+		const labelInput = rootEl.querySelector('[data-testid="paper-figure-stage-edit-label"]') as HTMLInputElement;
+		labelInput.focus();
+		await act(async () => {
+			dispatchEscape(labelInput);
+		});
+		assert.equal(rootEl.querySelector('[data-testid="paper-figure-stage-edit-form"]'), null, "First Escape should close edit form");
+		assert.ok(rootEl.querySelector('[data-testid="paper-figure-stage"]'), "Stage should remain open after closing edit form");
+		assert.equal(abortEvents, 0, "Escape inside stage must not abort main turn");
+
+		// Press Escape again while focus is inside stage -> collapses stage, leaves SideThreadPopover open
+		const zoomInBtn = rootEl.querySelector('[data-testid="paper-figure-zoom-in"]') as HTMLButtonElement;
+		zoomInBtn.focus();
+		await act(async () => {
+			dispatchEscape(zoomInBtn);
+		});
+		assert.equal(rootEl.querySelector('[data-testid="paper-figure-stage"]'), null, "Second Escape inside stage should collapse stage");
+		assert.ok(rootEl.querySelector('[data-testid="side-thread-popover"]'), "SideThreadPopover must remain open");
+		assert.equal(abortEvents, 0, "Escape inside stage must not abort main turn");
+
+		env.dom.window.removeEventListener("lh:kbd-abort-turn", onAbort);
 		await act(async () => root.unmount());
 		env.restore();
 	});
