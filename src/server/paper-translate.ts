@@ -3,7 +3,7 @@ import { loadPaperDocument } from "../agent/tools/paper-document.ts";
 import { piEngineForSpec, type PiEngine } from "../agent/models.ts";
 import { codexModelUnavailableError } from "../agent/codex-cli/provider.ts";
 import { isSubscriptionProvider } from "../agent/subscription-connections.ts";
-import { collectPaperTranslationsFromMessages } from "../core/paper-excerpt.ts";
+import { collectPaperWorkbenchArtifacts } from "../core/paper-workbench-projection.ts";
 import { modelsNotConfigured, providerKeyMissing as providerKeyMissingEnvelope, type ModelSlotName, type UserSettings } from "../core/settings.ts";
 import { resolveConversationSpec, resolveSlot, type EffectiveModelSpec } from "../core/settings-resolution.ts";
 import type { ChatRecord } from "../core/contracts.ts";
@@ -174,7 +174,7 @@ export function createPaperTranslateService(deps: PaperTranslateDeps) {
 				targetParagraphs.push(found);
 			}
 
-			const excerptTranslations = collectPaperTranslationsFromMessages(chat.messages).translations;
+			const excerptTranslations = collectPaperWorkbenchArtifacts(chat.paper, chat.messages).excerptStats.translations;
 			const persistedTranslations = chat.paper.translations ?? {};
 			const mergedExisting: Record<string, string> = {
 				...persistedTranslations,

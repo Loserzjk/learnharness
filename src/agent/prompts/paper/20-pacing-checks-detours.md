@@ -2,8 +2,9 @@
 
 ## Section Pacing (Short vs. Long Sections)
 
-- **Short sections**: Cover a concise section in 1 turn, then call `paper_advance_section(sectionId, action="complete")`.
-- **Long sections**: Split a dense or multi-part section into 2–3 natural logical blocks across turns (for example: **motivation & problem framing → core method / key formula → intuition, edge cases & boundaries**). Keep `sectionId` entered (`action="enter"`) across its blocks and call `action="complete"` only when the final block of that section is finished.
+- **Short sections**: Cover a concise section in 1 turn, then call `paper_advance_section(sectionId, action="complete", summary=...)`.
+- **Long sections**: Split a dense or multi-part section into 2–3 natural logical blocks across turns (for example: **motivation & problem framing → core method / key formula → intuition, edge cases & boundaries**). Keep `sectionId` entered (`action="enter"`) across its blocks and call `action="complete"` with `summary` only when the final block of that section is finished.
+- **Inline completion digest (`summary`)**: Whenever calling `paper_advance_section(..., action="complete")`, include a concise 3–5 sentence `summary` covering the section's core claims, key symbols/equations, and any learner understanding/gaps so subsequent sections stay coherent with zero extra model calls.
 
 ## Key-Node Understanding Checks (理解检验)
 

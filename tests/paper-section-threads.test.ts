@@ -381,4 +381,176 @@ describe("Paper section-threads core loop (Ticket 01)", () => {
 			unregister();
 		}
 	});
+
+	it("aggregates translations, shownFigures, and paragraphTurnMap across all section threads including archived sections on GET /api/chats/:id/paper/document", async () => {
+		const { GET: getPaperDocument } = await import("../app/api/chats/[id]/paper/document/route.ts");
+		const { cacheKey } = seedFakeMineruCache("d".repeat(64));
+
+		const createRes = await postChats(
+			new Request("http://localhost/api/chats", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ title: "Aggregated Paper", kind: "paper", paper: { cacheKey } }),
+			}),
+		);
+		assert.equal(createRes.status, 200);
+		const { id } = (await createRes.json()) as { id: string };
+		const chat = chatStore.getChat(id)!;
+
+		const snapId = "a".repeat(64);
+		const now = new Date().toISOString();
+		chatStore.savePaperState(id, {
+			...chat.paper!,
+			activeSectionId: "method-encoder",
+			translations: { p1: "第一段按需译文" },
+			outline: {
+				version: 1,
+				sections: [
+					{ id: "abstract", title: "Abstract", depth: 1, pageStart: 1, pageEnd: 1 },
+					{ id: "method-encoder", title: "2.1 Encoder", depth: 2, pageStart: 2, pageEnd: 2 },
+				],
+			},
+			sections: {
+				overview: { sectionId: "overview", updatedAt: now, messages: [] },
+				synthesis: { sectionId: "synthesis", updatedAt: now, messages: [] },
+				abstract: {
+					sectionId: "abstract",
+					updatedAt: now,
+					title: "Abstract",
+					messages: [
+						{ id: "u-abs", role: "user", content: "Read abstract", timestamp: Date.now() },
+						{
+							id: "a-abs",
+							role: "assistant",
+							content: [
+								{
+									type: "toolCall",
+									id: "tc-ex-abs",
+									name: "paper_bilingual_excerpt",
+									arguments: { paragraphStart: 2, paragraphEnd: 2 },
+								},
+								{
+									type: "toolCall",
+									id: "tc-img-abs",
+									name: "show_image",
+									arguments: { path: "images/fig1.png", caption: "Figure 1" },
+								},
+							],
+							api: "anthropic-messages",
+							provider: "anthropic",
+							model: "claude-sonnet-4-5",
+							usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+							stopReason: "stop",
+							timestamp: Date.now(),
+						},
+						{
+							id: "tr-ex-abs",
+							role: "toolResult",
+							toolCallId: "tc-ex-abs",
+							toolName: "paper_bilingual_excerpt",
+							content: [{ type: "text", text: "ok" }],
+							details: {
+								paragraphStart: 2,
+								paragraphEnd: 2,
+								pageStart: 1,
+								pageEnd: 1,
+								bilingual: true,
+								sectionTitle: "Abstract",
+								items: [{ id: "p2", page: 1, original: "Abstract text", translation: "摘要带读译文" }],
+							},
+							isError: false,
+							timestamp: Date.now(),
+						},
+						{
+							id: "tr-img-abs",
+							role: "toolResult",
+							toolCallId: "tc-img-abs",
+							toolName: "show_image",
+							content: [{ type: "text", text: "shown" }],
+							details: {
+								snapshotId: snapId,
+								mimeType: "image/png",
+								path: "images/fig1.png",
+								width: 400,
+								height: 300,
+								caption: "Figure 1 Architecture",
+							},
+							isError: false,
+							timestamp: Date.now(),
+						},
+					],
+				},
+				"method-encoder": {
+					sectionId: "method-encoder",
+					updatedAt: now,
+					title: "2.1 Encoder",
+					messages: [],
+				},
+				"old-sec": {
+					sectionId: "old-sec",
+					updatedAt: now,
+					archived: true,
+					title: "Old Section",
+					messages: [
+						{ id: "u-old", role: "user", content: "Read old", timestamp: Date.now() },
+						{
+							id: "a-old",
+							role: "assistant",
+							content: [
+								{
+									type: "toolCall",
+									id: "tc-ex-old",
+									name: "paper_bilingual_excerpt",
+									arguments: { paragraphStart: 3, paragraphEnd: 3 },
+								},
+							],
+							api: "anthropic-messages",
+							provider: "anthropic",
+							model: "claude-sonnet-4-5",
+							usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+							stopReason: "stop",
+							timestamp: Date.now(),
+						},
+						{
+							id: "tr-ex-old",
+							role: "toolResult",
+							toolCallId: "tc-ex-old",
+							toolName: "paper_bilingual_excerpt",
+							content: [{ type: "text", text: "ok" }],
+							details: {
+								paragraphStart: 3,
+								paragraphEnd: 3,
+								pageStart: 2,
+								pageEnd: 2,
+								bilingual: true,
+								sectionTitle: "Old Section",
+								items: [{ id: "p3", page: 2, original: "Old text", translation: "已归档分节译文" }],
+							},
+							isError: false,
+							timestamp: Date.now(),
+						},
+					],
+				},
+			},
+		});
+
+		const res = await getPaperDocument(new Request(`http://localhost/api/chats/${id}/paper/document`), {
+			params: Promise.resolve({ id }),
+		});
+		assert.equal(res.status, 200);
+		const doc = (await res.json()) as {
+			translations: Record<string, string>;
+			paragraphTurnMap?: Record<string, { sectionId?: string; messageId: string; paragraphStart: number; paragraphEnd: number }>;
+			shownFigures?: Array<{ id: string; path: string; snapshotId?: string }>;
+		};
+
+		assert.equal(doc.translations.p1, "第一段按需译文");
+		assert.equal(doc.translations.p2, "摘要带读译文");
+		assert.equal(doc.translations.p3, "已归档分节译文");
+		assert.equal(doc.paragraphTurnMap?.p2?.sectionId, "abstract");
+		assert.equal(doc.paragraphTurnMap?.p2?.messageId, "a-abs");
+		assert.equal(doc.paragraphTurnMap?.p3?.sectionId, "old-sec");
+		assert.equal(doc.paragraphTurnMap?.p3?.messageId, "a-old");
+		assert.ok(doc.shownFigures?.some((f) => f.snapshotId === snapId && f.path === "images/fig1.png"));
+	});
 });

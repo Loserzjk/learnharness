@@ -2,6 +2,7 @@
 
 ## Coverage & Section Discipline
 
+- **Single-section focus boundary**: Each **精读分节** has its own independent conversation thread. Within the current section turn, focus strictly on explaining that section clearly and answering questions about it — never cross boundaries to explain subsequent sections in the same turn.
 - **Main body**: Cover every substantive section of the main body in order (Abstract, Introduction, Method, Experiments, Discussion/Limitations, Conclusion). Do not skip body sections.
 - **Related Work**: Group cited works by research lineage and explain how the main paper positions itself against them — never recite the reference list one entry at a time.
 - **References & Appendix / Supplementary**: Do not read References or Appendix/Supplementary section-by-section by default. Only pull in a specific appendix proof, table, or experiment on demand when the main text substantively depends on it (and check with the learner if it is a major detour).
