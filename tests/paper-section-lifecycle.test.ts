@@ -454,6 +454,7 @@ describe("Paper section-threads lifecycle (Ticket 03)", () => {
 			assert.equal(afterPayload.turnInFlight, false);
 			assert.equal(afterPayload.runningSectionId, null);
 			assert.equal(afterPayload.paper.activeSectionId, "method-encoder", "settling the background turn must preserve the selected section");
+			assert.ok(afterPayload.paper.sections.abstract, "abstract section remains available");
 			assert.ok(afterPayload.paper.sections.abstract.messages.length > 0, "background output remains in its own section");
 		} finally {
 			releaseSlowTurn();
