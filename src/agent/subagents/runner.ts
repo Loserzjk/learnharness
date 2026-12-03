@@ -29,10 +29,9 @@ import * as path from "node:path";
 import type { ModelRole } from "../../../config.ts";
 import { ROLE_SLOT, modelsNotConfigured, type ModelSlotName, type ProviderKeyMissing } from "../../core/settings.ts";
 import type { ChatStore, JobStore } from "../../core/ports.ts";
-import { runDemoBuilder } from "./demo-builder.ts";
+import { runDemoBuilder, runVisualMaker } from "../../visual-engine/index.ts";
 import { runPdfReaderAgent } from "./pdf-reader.ts";
 import { runResearcherAgent } from "./researcher.ts";
-import { runVisualMaker } from "./visual-maker.ts";
 import { loadLearnerImage, type LearnerImage } from "../tools/learner-image.ts";
 import { loadPdfFigureSource, type PdfFigureSource } from "../tools/pdf-figure.ts";
 

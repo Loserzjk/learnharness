@@ -56,15 +56,21 @@ export default defineConfig([
 						},
 						{
 							target: "./src/core",
-							from: ["./src/agent", "./src/server", "./src/store"],
+							from: ["./src/agent", "./src/server", "./src/store", "./src/visual-engine"],
 							message:
-								"Pure core never imports IO layers (agent/server/store): adapters implement core/ports.ts, and the composition root (src/server/stores.ts) passes them in (architecture: docs/architecture.md).",
+								"Pure core never imports IO layers (agent/server/store/visual-engine): adapters implement core/ports.ts, and the composition root (src/server/stores.ts) passes them in (architecture: docs/architecture.md).",
 						},
 						{
 							target: "./src/agent",
 							from: ["./src/server", "./src/store"],
 							message:
 								"The agent layer receives its dependencies (storage ports via factories/closures) — it never imports the server layer or store adapters (architecture: docs/architecture.md).",
+						},
+						{
+							target: "./src/visual-engine",
+							from: ["./src/server", "./src/store"],
+							message:
+								"The visual-engine subsystem receives its dependencies via factories/options — it never imports the server layer or store adapters (architecture: docs/architecture.md).",
 						},
 					],
 				},
