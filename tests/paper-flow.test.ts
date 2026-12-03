@@ -198,6 +198,7 @@ describe("paper agent & MinerU read-only tools (Ticket 01)", () => {
 			fauxAssistantMessage([fauxToolCall("paper_outline", {})]),
 			fauxAssistantMessage([fauxToolCall("paper_read", { pageStart: 2, pageEnd: 2 })]),
 			fauxAssistantMessage([fauxToolCall("paper_search", { query: "softmax" })]),
+			fauxAssistantMessage([fauxToolCall("read", { path: path.join(seeded.imagesDir, "fig1.png") })]),
 			fauxAssistantMessage([fauxToolCall("show_image", { path: path.join(seeded.imagesDir, "fig1.png"), caption: "Figure 1" })]),
 			fauxAssistantMessage([fauxText("全篇鸟瞰：本文提出了 Transformer 架构。")]),
 		]);
@@ -215,7 +216,7 @@ describe("paper agent & MinerU read-only tools (Ticket 01)", () => {
 		await agent.prompt("开始");
 		const messages = agent.state.messages;
 		const toolResults = messages.filter((m) => m.role === "toolResult");
-		assert.equal(toolResults.length, 4);
+		assert.equal(toolResults.length, 5);
 
 		const outlineText = toolResults[0]!.content.map((c) => (c.type === "text" ? c.text : "")).join("");
 		assert.ok(outlineText.includes("Attention Is All You Need"));
@@ -230,7 +231,7 @@ describe("paper agent & MinerU read-only tools (Ticket 01)", () => {
 		assert.ok(searchText.includes("softmax"));
 		assert.ok(searchText.includes("Page 2"));
 
-		const showImageResult = toolResults[3]!;
+		const showImageResult = toolResults[4]!;
 		assert.equal(showImageResult.isError, false);
 		assert.ok(Object.keys(chatStore.getChat(chat.id)?.imageSnapshots ?? {}).length >= 1);
 	});
