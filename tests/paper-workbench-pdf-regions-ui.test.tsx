@@ -2,6 +2,7 @@ import React, { act } from "react";
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { parseHTML } from "linkedom";
+import { PaperInlineAnchorChip } from "../components/paper-inline-anchor-chip.tsx";
 import type { PdfDocumentLoader } from "../components/paper-pdf-reader.tsx";
 (globalThis as Record<string, unknown>).React = React;
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -11,6 +12,8 @@ function installDom(options: {
     hasPdf?: boolean;
     innerWidth?: number;
     regions?: boolean;
+    figures?: unknown[];
+    canUpgrade?: boolean;
 } = {}) {
     const dom = parseHTML('<!doctype html><html><body><div id="root"></div></body></html>');
     const keys = ["window", "document", "Node", "Element", "HTMLElement", "HTMLInputElement", "localStorage", "location", "ResizeObserver", "IntersectionObserver", "fetch", "getComputedStyle"];
@@ -62,7 +65,7 @@ function installDom(options: {
         scrollIntoView: () => {},
         oninput: null,
     });
-    Object.assign(dom.window, { innerWidth: options.innerWidth ?? 1280, oninput: null });
+    Object.assign(dom.window, { innerWidth: options.innerWidth ?? 1280, oninput: null, getSelection: () => null });
     Object.assign(globals, {
         window: dom.window, document: dom.document, Node: dom.Node, Element: dom.Element,
         HTMLElement: dom.HTMLElement, HTMLInputElement: dom.window.HTMLInputElement,
@@ -71,7 +74,7 @@ function installDom(options: {
         IntersectionObserver: FakeIntersectionObserver, ResizeObserver: FakeResizeObserver,
         getComputedStyle: () => ({ userSelect: "text" }),
         fetch: async () => new Response(JSON.stringify({
-            title: "Layout paper", pageCount: 2, hasPdf: options.hasPdf ?? true, bilingual: false, figures: [], translations: {},
+            title: "Layout paper", hasLayoutIndex: options.regions !== false, canUpgradeLayoutIndex: options.canUpgrade ?? false, pageCount: 2, hasPdf: options.hasPdf ?? true, bilingual: false, figures: options.figures ?? [], translations: {},
             sections: [{ id: "s1", title: "Introduction", depth: 1, pageStart: 1, pageEnd: 2, paragraphStart: 1, paragraphEnd: 1, images: [] }],
             paragraphs: [{ id: "p1", index: 1, page: 1, text: "Exact region passage", regions: options.regions === false ? undefined : [{ page: 1, bbox: options.bbox ?? [0.1, 0.2, 0.5, 0.3], blockType: "paragraph", blockIndex: 1 }, { page: 2, bbox: [0.55, 0.1, 0.95, 0.2], blockType: "paragraph", blockIndex: 2 }], sectionId: "s1", sectionTitle: "Introduction", images: [] }, ...(options.extraParagraphs ?? [])],
         }), { headers: { "Content-Type": "application/json" } }),
@@ -99,7 +102,7 @@ async function mountWorkbench(env: ReturnType<typeof installDom>, loader: PdfDoc
         root.render(<PaperWorkbench chatId="windowed-paper" paperState={{
                 source: { kind: "mineru-cache", cacheKey: `${"a".repeat(64)}_standard`, label: "paper.pdf" },
                 status: "ready", artifacts: { markdownPath: "/test/markdown.md", pdfPath: "/test/original.pdf" },
-            }} messages={[]} pdfLoader={loader}><div>Discussion</div></PaperWorkbench>);
+            }} messages={[]} pdfLoader={loader}><div>Discussion<PaperInlineAnchorChip data-paper-anchor="paragraph" data-anchor-start="1" data-anchor-end="1">?1</PaperInlineAnchorChip><PaperInlineAnchorChip data-paper-anchor="figure" data-anchor-key="fig:1">Fig. 1</PaperInlineAnchorChip></div></PaperWorkbench>);
     });
     if (dual)
         await act(async () => { (element.querySelector('[data-testid="paper-view-dual"]') as HTMLElement).click(); });
@@ -364,4 +367,163 @@ it("locates headings, equations, tables, image captions and image-only blocks us
         await act(async () => root?.unmount());
         env.restore();
     }
+});
+
+it("reverse-locates every layout kind on the measured PDF surface with smallest-box precedence and selection safety", async () => {
+    const kinds = ["paragraph", "equation", "table", "image"];
+    const env = installDom({ extraParagraphs: kinds.map((kind, n) => ({
+        id: `p${n + 2}`, index: n + 2, page: 1, text: `${kind} body`, sectionId: "s1", sectionTitle: "Introduction", images: [],
+        regions: [{ page: 1, bbox: [.12 + n * .09, .21, .17 + n * .09, .23], blockType: kind, blockIndex: n + 2 }],
+    })) });
+    let root: Awaited<ReturnType<typeof mountWorkbench>>["root"] | undefined;
+    try {
+        const mounted = await mountWorkbench(env, () => ({ pageCount: 2, getPageSize: () => ({ width: 600, height: 800 }), renderPage: () => {} }));
+        root = mounted.root;
+        const surface = mounted.element.querySelector('[data-testid="paper-pdf-surface"]') as HTMLElement;
+        const clickAt = async (x: number, y: number) => {
+            const rect = surface.getBoundingClientRect();
+            const event = new env.dom.window.Event("click", { bubbles: true });
+            Object.assign(event, { clientX: rect.left + rect.width * x, clientY: rect.top + rect.height * y });
+            await act(async () => surface.dispatchEvent(event));
+        };
+        for (let n = 0; n < kinds.length; n++) {
+            await clickAt(.14 + n * .09, .22);
+            assert.equal(mounted.element.querySelector(`[data-paper-paragraph-id="p${n + 2}"]`)?.getAttribute("data-paper-pulse"), "true", kinds[n]);
+            assert.equal(mounted.element.querySelectorAll('[data-testid="paper-pdf-region"]').length, 1);
+        }
+        Object.assign(env.dom.window, { getSelection: () => ({ isCollapsed: false, toString: () => "selection" }) });
+        await clickAt(.14, .22);
+        assert.equal(mounted.element.querySelector('[data-paper-paragraph-id="p5"]')?.getAttribute("data-paper-pulse"), "true");
+        assert.equal(mounted.element.querySelectorAll('[data-testid="paper-pdf-region"]').length, 1);
+    } finally { await act(async () => root?.unmount()); env.restore(); }
+});
+it("standalone coordinate clicks show a locator pill and double clicks switch to the structured paragraph", async () => {
+    const env = installDom();
+    let root: Awaited<ReturnType<typeof mountWorkbench>>["root"] | undefined;
+    try {
+        const mounted = await mountWorkbench(env, () => ({ pageCount: 2, getPageSize: () => ({ width: 600, height: 800 }), renderPage: () => {} }), false);
+        root = mounted.root;
+        await act(async () => (mounted.element.querySelector('[data-testid="paper-view-pdf"]') as HTMLElement).click());
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+        const surface = mounted.element.querySelector('[data-testid="paper-pdf-surface"]') as HTMLElement;
+        const rect = surface.getBoundingClientRect();
+        const click = async (type: string) => {
+            const event = new env.dom.window.Event(type, { bubbles: true });
+            Object.assign(event, { clientX: rect.left + rect.width * .25, clientY: rect.top + rect.height * .25 });
+            await act(async () => surface.dispatchEvent(event));
+        };
+        await click("click");
+        assert.ok(mounted.element.querySelector('[data-testid="paper-pdf-reverse-locate-pill"]'));
+        assert.ok(mounted.element.querySelector('[data-testid="paper-pdf-reader"]'));
+        assert.equal(mounted.element.querySelector('[data-testid="paper-structured-reader"]'), null);
+        await click("dblclick");
+        assert.ok(mounted.element.querySelector('[data-testid="paper-structured-reader"]'));
+        assert.equal(mounted.element.querySelector('[data-paper-paragraph-id="p1"]')?.getAttribute("data-paper-pulse"), "true");
+    } finally { await act(async () => root?.unmount()); env.restore(); }
+});
+
+it("right-hand paragraph and figure anchors and figure-stage PDF action retain exact regions", async () => {
+    const env = installDom({ figures: [{ page: 1, items: [{ id: "fig1", path: "images/fig1.png", assetUrl: "/fig1", caption: "Fig. 1 Example", primaryKey: "fig:1", keys: ["fig:1"], page: 1, status: "verified", regions: [{ page: 1, bbox: [.55, .4, .95, .6], blockType: "image", blockIndex: 3 }] }] }] });
+    let root: Awaited<ReturnType<typeof mountWorkbench>>["root"] | undefined;
+    try {
+        const mounted = await mountWorkbench(env, () => ({ pageCount: 2, getPageSize: () => ({ width: 600, height: 800 }), renderPage: () => {} }));
+        root = mounted.root;
+        const click = async (selector: string) => { const target = mounted.element.querySelector(selector) as HTMLElement; assert.ok(target, selector); await act(async () => target.click()); };
+        await click('[data-anchor-kind="paragraph"]');
+        assert.equal(mounted.element.querySelectorAll('[data-testid="paper-pdf-region"]').length, 2);
+        await click('[data-anchor-kind="figure"]');
+        assert.ok(Math.abs(parseFloat((mounted.element.querySelector('[data-testid="paper-pdf-region"]') as HTMLElement)?.style.left) - 55) < .001);
+        await click('[data-testid="paper-figure-view-pdf-page"]');
+        assert.equal(mounted.element.querySelectorAll('[data-testid="paper-pdf-region"]').length, 1);
+        assert.equal(mounted.element.querySelector('[data-testid="paper-figure-view-pdf-page"]'), null);
+    } finally { await act(async () => root?.unmount()); env.restore(); }
+});
+
+it("upgrades a legacy archive with progress and refreshes regions in place without losing reading state", async () => {
+    const options = { regions: false, canUpgrade: true };
+    const env = installDom(options);
+    let root: Awaited<ReturnType<typeof mountWorkbench>>["root"] | undefined;
+    const originalFetch = globalThis.fetch;
+    let posts = 0;
+    let polls = 0;
+    globalThis.fetch = async (input, init) => {
+        if (String(input).endsWith("/paper/layout")) {
+            if (init?.method === "POST") { posts++; return Response.json({ status: "running", progress: { label: "Parsing layout", percent: 25 } }); }
+            polls++;
+            options.regions = true;
+            return Response.json({ status: "ready" });
+        }
+        return originalFetch(input, init);
+    };
+    try {
+        const mounted = await mountWorkbench(env, () => ({ pageCount: 2, getPageSize: () => ({ width: 600, height: 800 }), renderPage: () => {} }));
+        root = mounted.root;
+        const reader = mounted.element.querySelector('[data-testid="paper-pdf-reader"]');
+        const paragraph = mounted.element.querySelector('[data-paper-paragraph-id="p1"]');
+        const button = mounted.element.querySelector('[data-testid="paper-layout-upgrade"]') as HTMLButtonElement;
+        assert.ok(button);
+        await act(async () => button.click());
+        assert.equal(button.disabled, true);
+        assert.match(mounted.element.textContent ?? "", /Parsing layout/);
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 1100)); });
+        assert.equal(posts, 1);
+        assert.equal(polls, 1);
+        assert.equal(mounted.element.querySelector('[data-testid="paper-layout-upgrade"]'), null);
+        assert.equal(mounted.element.querySelector('[data-testid="paper-pdf-reader"]'), reader);
+        assert.equal(mounted.element.querySelector('[data-paper-paragraph-id="p1"]'), paragraph);
+        await act(async () => (mounted.element.querySelector('[data-anchor-kind="paragraph"]') as HTMLElement).click());
+        assert.equal(mounted.element.querySelectorAll('[data-testid="paper-pdf-region"]').length, 2);
+    } finally { await act(async () => root?.unmount()); env.restore(); }
+});
+
+it("shows upgrade failures and permits retry without clearing the legacy document", async () => {
+    const env = installDom({ regions: false, canUpgrade: true });
+    let root: Awaited<ReturnType<typeof mountWorkbench>>["root"] | undefined;
+    const originalFetch = globalThis.fetch;
+    let posts = 0;
+    globalThis.fetch = async (input, init) => {
+        if (String(input).endsWith("/paper/layout")) { posts++; return Response.json({ error: "Synthetic upgrade failure" }, { status: 500 }); }
+        return originalFetch(input, init);
+    };
+    try {
+        const mounted = await mountWorkbench(env, () => ({ pageCount: 2, getPageSize: () => ({ width: 600, height: 800 }), renderPage: () => {} }));
+        root = mounted.root;
+        const paragraph = mounted.element.querySelector('[data-paper-paragraph-id="p1"]');
+        const button = mounted.element.querySelector('[data-testid="paper-layout-upgrade"]') as HTMLButtonElement;
+        await act(async () => button.click());
+        assert.match(mounted.element.querySelector('[role="alert"]')?.textContent ?? "", /Synthetic upgrade failure/);
+        assert.equal(button.disabled, false);
+        assert.equal(mounted.element.querySelector('[data-paper-paragraph-id="p1"]'), paragraph);
+        await act(async () => button.click());
+        assert.equal(posts, 2);
+    } finally { await act(async () => root?.unmount()); env.restore(); }
+});
+
+it("ignores a stale upgrade response after the same session changes its bound paper", async () => {
+    const env = installDom({ regions: false, canUpgrade: true });
+    let root: Awaited<ReturnType<typeof mountWorkbench>>["root"] | undefined;
+    const originalFetch = globalThis.fetch;
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    globalThis.fetch = async (input, init) => {
+        if (String(input).endsWith("/paper/layout")) {
+            await gate;
+            return Response.json({ error: "Stale paper error" }, { status: 409 });
+        }
+        return originalFetch(input, init);
+    };
+    try {
+        const loader = () => ({ pageCount: 2, getPageSize: () => ({ width: 600, height: 800 }), renderPage: () => {} });
+        const mounted = await mountWorkbench(env, loader);
+        root = mounted.root;
+        await act(async () => (mounted.element.querySelector('[data-testid="paper-layout-upgrade"]') as HTMLElement).click());
+        const { PaperWorkbench } = await import("../components/paper-workbench.tsx");
+        await act(async () => root!.render(<PaperWorkbench chatId="windowed-paper" paperState={{
+            source: { kind: "mineru-cache", cacheKey: `${"b".repeat(64)}_standard`, label: "new.pdf" },
+            status: "ready", artifacts: { markdownPath: "/test/new.md", pdfPath: "/test/new.pdf" },
+        }} messages={[]} pdfLoader={loader}><div>New discussion</div></PaperWorkbench>));
+        await act(async () => { finish(); await gate; });
+        assert.equal(mounted.element.textContent?.includes("Stale paper error"), false);
+        assert.equal((mounted.element.querySelector('[data-testid="paper-layout-upgrade"]') as HTMLButtonElement).disabled, false);
+    } finally { finish?.(); await act(async () => root?.unmount()); env.restore(); }
 });
