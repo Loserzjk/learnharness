@@ -144,17 +144,9 @@ export function PaperWorkbench({
 	const [error, setError] = useState<string | null>(null);
 	const [fetchNonce, setFetchNonce] = useState(0);
 
-	const [splitPercent, setSplitPercent] = useState<number>(() =>
-		typeof window !== "undefined"
-			? readStoredClampedNumber(SPLIT_STORAGE_KEY, DEFAULT_SPLIT_PERCENT, MIN_SPLIT_PERCENT, MAX_SPLIT_PERCENT)
-			: DEFAULT_SPLIT_PERCENT,
-	);
-	const [leftCollapsed, setLeftCollapsed] = useState<boolean>(() =>
-		typeof window !== "undefined" ? readStoredCollapsed() : false,
-	);
-	const [isNarrow, setIsNarrow] = useState<boolean>(() =>
-		typeof window !== "undefined" ? window.innerWidth > 0 && window.innerWidth < NARROW_BREAKPOINT : false,
-	);
+	const [splitPercent, setSplitPercent] = useState<number>(DEFAULT_SPLIT_PERCENT);
+	const [leftCollapsed, setLeftCollapsed] = useState<boolean>(false);
+	const [isNarrow, setIsNarrow] = useState<boolean>(false);
 	const [narrowTab, setNarrowTab] = useState<"paper" | "chat">("chat");
 	const [showNarrowReturn, setShowNarrowReturn] = useState(false);
 
@@ -173,16 +165,7 @@ export function PaperWorkbench({
 	const [stageFullPane, setStageFullPane] = useState(false);
 	const [stageLocked, setStageLocked] = useState(false);
 	const [queuedNotice, setQueuedNotice] = useState<string | null>(null);
-	const [stageHeightPercent, setStageHeightPercent] = useState<number>(() =>
-		typeof window !== "undefined"
-			? readStoredClampedNumber(
-					STAGE_HEIGHT_STORAGE_KEY,
-					DEFAULT_STAGE_HEIGHT_PERCENT,
-					MIN_STAGE_HEIGHT_PERCENT,
-					MAX_STAGE_HEIGHT_PERCENT,
-				)
-			: DEFAULT_STAGE_HEIGHT_PERCENT,
-	);
+	const [stageHeightPercent, setStageHeightPercent] = useState<number>(DEFAULT_STAGE_HEIGHT_PERCENT);
 	const [readerViewMode, setReaderViewMode] = useState<PaperReaderViewMode>("structured");
 	const [bilingualDisplayMode, setBilingualDisplayMode] = useState<BilingualDisplayMode>("bilingual");
 	const [pdfJumpRequest, setPdfJumpRequest] = useState<PdfJumpRequest | null>(null);
@@ -235,6 +218,21 @@ export function PaperWorkbench({
 			cancelled = true;
 		};
 	}, [chatId, artifactKey, fetchNonce]);
+
+	useEffect(() => {
+		setSplitPercent(
+			readStoredClampedNumber(SPLIT_STORAGE_KEY, DEFAULT_SPLIT_PERCENT, MIN_SPLIT_PERCENT, MAX_SPLIT_PERCENT),
+		);
+		setLeftCollapsed(readStoredCollapsed());
+		setStageHeightPercent(
+			readStoredClampedNumber(
+				STAGE_HEIGHT_STORAGE_KEY,
+				DEFAULT_STAGE_HEIGHT_PERCENT,
+				MIN_STAGE_HEIGHT_PERCENT,
+				MAX_STAGE_HEIGHT_PERCENT,
+			),
+		);
+	}, []);
 
 	useEffect(() => {
 		const el = rootRef.current;

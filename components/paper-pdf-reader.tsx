@@ -19,6 +19,7 @@ export interface PdfPageRenderOptions {
 	canvas: HTMLCanvasElement;
 	textLayer: HTMLDivElement;
 	scale: number;
+	signal?: AbortSignal;
 }
 
 export interface PdfDocumentHandle {
@@ -78,6 +79,7 @@ export async function loadPdfDocumentWithPdfjs(url: string): Promise<PdfDocument
 	const loadingTask = pdfjs.getDocument({ url });
 	const pdfDoc = await loadingTask.promise;
 	const pageCache = new Map<number, import("pdfjs-dist").PDFPageProxy>();
+	const activeCanvasRenders = new WeakMap<HTMLCanvasElement, { cancel: () => void; done: Promise<void> }>();
 
 	const getPage = async (pageNumber: number) => {
 		const cached = pageCache.get(pageNumber);
@@ -94,57 +96,93 @@ export async function loadPdfDocumentWithPdfjs(url: string): Promise<PdfDocument
 			const vp = page.getViewport({ scale: 1 });
 			return { width: vp.width, height: vp.height };
 		},
-		async renderPage(pageNumber, { canvas, textLayer, scale }) {
-			const page = await getPage(pageNumber);
-			const viewport = page.getViewport({ scale });
-			const outputScale = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+		async renderPage(pageNumber, { canvas, textLayer, scale, signal }) {
+			if (signal?.aborted) return;
 
-			canvas.width = Math.floor(viewport.width * outputScale);
-			canvas.height = Math.floor(viewport.height * outputScale);
-			canvas.style.width = `${Math.floor(viewport.width)}px`;
-			canvas.style.height = `${Math.floor(viewport.height)}px`;
+			const prev = activeCanvasRenders.get(canvas);
+			if (prev) {
+				prev.cancel();
+				await prev.done;
+				if (signal?.aborted) return;
+			}
 
-			const ctx = canvas.getContext("2d");
-			if (!ctx) return;
+			let renderTask: { promise: Promise<void>; cancel: () => void } | null = null;
+			let tl: { render: () => Promise<void>; cancel: () => void } | null = null;
+			let aborted = false;
 
-			const renderTask = page.render({
-				canvasContext: ctx,
-				canvas,
-				transform: outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : undefined,
-				viewport,
-			});
-
-			textLayer.replaceChildren();
-			textLayer.style.width = `${Math.floor(viewport.width)}px`;
-			textLayer.style.height = `${Math.floor(viewport.height)}px`;
-
-			const textContent = await page.getTextContent();
-			const tl = new pdfjs.TextLayer({
-				textContentSource: textContent,
-				container: textLayer,
-				viewport,
-			});
-
-			let cancelled = false;
-			await Promise.all([renderTask.promise, tl.render()]).catch(() => {
-				if (!cancelled) {
-					// Ignore transient cancellation errors on rapid zoom or unmount
-				}
-			});
-
-			return () => {
-				cancelled = true;
+			const cancelActive = () => {
+				if (aborted) return;
+				aborted = true;
 				try {
-					renderTask.cancel();
+					renderTask?.cancel();
 				} catch {
 					/* ignore */
 				}
 				try {
-					tl.cancel();
+					tl?.cancel();
 				} catch {
 					/* ignore */
 				}
 			};
+
+			const onAbort = () => cancelActive();
+			signal?.addEventListener("abort", onAbort, { once: true });
+
+			const done = (async () => {
+				try {
+					const page = await getPage(pageNumber);
+					if (aborted || signal?.aborted) return;
+
+					const viewport = page.getViewport({ scale });
+					const outputScale = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+
+					canvas.width = Math.floor(viewport.width * outputScale);
+					canvas.height = Math.floor(viewport.height * outputScale);
+					canvas.style.width = `${Math.floor(viewport.width)}px`;
+					canvas.style.height = `${Math.floor(viewport.height)}px`;
+
+					const ctx = canvas.getContext("2d");
+					if (!ctx) return;
+
+					renderTask = page.render({
+						canvasContext: ctx,
+						canvas,
+						transform: outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : undefined,
+						viewport,
+					});
+					// Attach rejection handler immediately so cancelling during getTextContent never leaks an unhandledRejection.
+					const renderPromise = renderTask.promise.catch(() => {});
+
+					textLayer.replaceChildren();
+					textLayer.style.width = `${Math.floor(viewport.width)}px`;
+					textLayer.style.height = `${Math.floor(viewport.height)}px`;
+
+					const textContent = await page.getTextContent();
+					if (aborted || signal?.aborted) {
+						await renderPromise;
+						return;
+					}
+
+					tl = new pdfjs.TextLayer({
+						textContentSource: textContent,
+						container: textLayer,
+						viewport,
+					});
+					const textPromise = tl.render().catch(() => {});
+
+					await Promise.all([renderPromise, textPromise]);
+				} finally {
+					signal?.removeEventListener("abort", onAbort);
+					if (activeCanvasRenders.get(canvas)?.cancel === cancelActive) {
+						activeCanvasRenders.delete(canvas);
+					}
+				}
+			})();
+
+			activeCanvasRenders.set(canvas, { cancel: cancelActive, done });
+			await done;
+
+			return cancelActive;
 		},
 		async destroy() {
 			await loadingTask.destroy();
@@ -165,6 +203,7 @@ function PdfPageItem({
 }) {
 	const canvasRef = useRef<HTMLCanvasElement | null>(null);
 	const textLayerRef = useRef<HTMLDivElement | null>(null);
+	const renderQueueRef = useRef<Promise<void>>(Promise.resolve());
 	const [size, setSize] = useState<PdfPageSize>({
 		width: DEFAULT_PAGE_WIDTH,
 		height: DEFAULT_PAGE_HEIGHT,
@@ -193,23 +232,31 @@ function PdfPageItem({
 		const textLayer = textLayerRef.current;
 		if (!canvas || !textLayer) return;
 
+		const controller = new AbortController();
 		let cleanup: (() => void) | undefined;
-		let cancelled = false;
 
-		const run = async () => {
-			const maybeCleanup = await handle.renderPage(pageNumber, { canvas, textLayer, scale });
-			if (cancelled) {
-				if (typeof maybeCleanup === "function") maybeCleanup();
-				return;
-			}
-			if (typeof maybeCleanup === "function") {
-				cleanup = maybeCleanup;
-			}
-		};
-		void run();
+		renderQueueRef.current = renderQueueRef.current
+			.catch(() => {})
+			.then(async () => {
+				if (controller.signal.aborted) return;
+				const maybeCleanup = await handle.renderPage(pageNumber, {
+					canvas,
+					textLayer,
+					scale,
+					signal: controller.signal,
+				});
+				if (controller.signal.aborted) {
+					if (typeof maybeCleanup === "function") maybeCleanup();
+					return;
+				}
+				if (typeof maybeCleanup === "function") {
+					cleanup = maybeCleanup;
+				}
+			})
+			.catch(() => {});
 
 		return () => {
-			cancelled = true;
+			controller.abort();
 			cleanup?.();
 		};
 	}, [handle, pageNumber, scale]);

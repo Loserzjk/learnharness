@@ -581,4 +581,79 @@ describe("PaperPdfReader & Cross-View Page Jump (Ticket 03)", () => {
 			env.restore();
 		}
 	});
+
+	it("cancels in-flight canvas render and never overlaps renderPage on the same canvas when scale changes mid-render", async () => {
+		const env = installDom();
+		try {
+			const { createRoot } = await import("react-dom/client");
+			const { PaperPdfReader } = await import("../components/paper-pdf-reader.tsx");
+
+			const activeCanvases = new Set<HTMLCanvasElement>();
+			let maxConcurrentOnSameCanvas = 0;
+			let abortedCount = 0;
+
+			const slowLoader: PdfDocumentLoader = async () => ({
+				pageCount: 1,
+				async getPageSize() {
+					return { width: 600, height: 800 };
+				},
+				async renderPage(_pageNumber, { canvas, textLayer, signal }) {
+					if (activeCanvases.has(canvas)) {
+						maxConcurrentOnSameCanvas = 2;
+						throw new Error("Cannot use the same canvas during multiple render() operations.");
+					}
+					activeCanvases.add(canvas);
+					maxConcurrentOnSameCanvas = Math.max(maxConcurrentOnSameCanvas, 1);
+
+					let settled = false;
+					await new Promise<void>((resolve) => {
+						const timer = setTimeout(() => {
+							settled = true;
+							resolve();
+						}, 40);
+						signal?.addEventListener(
+							"abort",
+							() => {
+								abortedCount++;
+								if (!settled) {
+									settled = true;
+									clearTimeout(timer);
+									resolve();
+								}
+							},
+							{ once: true },
+						);
+					});
+
+					activeCanvases.delete(canvas);
+					textLayer.textContent = "rendered";
+				},
+			});
+
+			const rootEl = env.dom.document.getElementById("root")!;
+			const root = createRoot(rootEl);
+
+			await act(async () => {
+				root.render(<PaperPdfReader pdfUrl="/api/test.pdf" pdfLoader={slowLoader} />);
+			});
+			// Trigger rapid zoom while the first renderPage is still in flight (< 40ms)
+			await act(async () => {
+				await new Promise((r) => setTimeout(r, 10));
+				const zoomIn = rootEl.querySelector('[data-testid="paper-pdf-zoom-in"]') as HTMLButtonElement;
+				zoomIn.click();
+			});
+			await act(async () => {
+				await new Promise((r) => setTimeout(r, 70));
+			});
+
+			assert.equal(maxConcurrentOnSameCanvas, 1, "Expected at most one active render per canvas at a time");
+			assert.ok(abortedCount >= 1, "Expected in-flight render to be aborted via signal when scale changed");
+
+			await act(async () => {
+				root.unmount();
+			});
+		} finally {
+			env.restore();
+		}
+	});
 });
