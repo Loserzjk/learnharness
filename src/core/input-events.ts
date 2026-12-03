@@ -29,7 +29,11 @@
  */
 
 import type { QuestionAnswerData } from "./question-core.ts";
-import type { PaperSessionState } from "./contracts/chat.ts";
+import {
+	PAPER_OVERVIEW_SECTION_ID,
+	PAPER_SYNTHESIS_SECTION_ID,
+	type PaperSessionState,
+} from "./contracts/chat.ts";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { validatePluginSubmissionImageArray, validatePluginSubmissionImages, type PluginSubmissionImages, type PluginSubmissionOccurrence } from "./plugin-submissions.ts";
 import type { LhMessage } from "./native-messages.ts";
@@ -373,7 +377,16 @@ export function inputAppends(
 			if (danglingQuestionOf(record.messages)) {
 				throw new ChatInputError("Answer or dismiss the pending question before jumping sections");
 			}
-			const section = record.paper?.outline?.sections.find((s) => s.id === input.sectionId);
+			const section =
+				record.paper?.outline?.sections.find((s) => s.id === input.sectionId) ??
+				(record.paper?.sectionMode === "threads" &&
+				(input.sectionId === PAPER_OVERVIEW_SECTION_ID || input.sectionId === PAPER_SYNTHESIS_SECTION_ID)
+					? {
+							id: input.sectionId,
+							title: input.sectionId === PAPER_OVERVIEW_SECTION_ID ? "全篇鸟瞰" : "收尾复盘",
+							depth: 1,
+						}
+					: undefined);
 			if (!section) {
 				throw new ChatInputError(`Unknown paper outline section: ${input.sectionId}`);
 			}

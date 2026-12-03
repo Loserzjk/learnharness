@@ -1,8 +1,18 @@
 import * as path from "node:path";
 import { Type } from "typebox";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import type { PaperArtifacts, PaperOutlineSection } from "../../core/contracts.ts";
-import { createPaperOutline, PaperOutlineError } from "../../core/paper-outline.ts";
+import {
+	PAPER_OVERVIEW_SECTION_ID,
+	PAPER_SYNTHESIS_SECTION_ID,
+	type PaperArtifacts,
+	type PaperOutlineSection,
+} from "../../core/contracts.ts";
+import {
+	createPaperOutline,
+	isPaperSectionThreadsEnabled,
+	PaperOutlineError,
+	reconcilePaperSectionThreads,
+} from "../../core/paper-outline.ts";
 import {
 	comparePaperFigures,
 	fusePaperFiguresWithIndex,
@@ -867,7 +877,18 @@ export function createPaperTools(
 			}
 			try {
 				const outline = createPaperOutline(sections as PaperOutlineSection[], record.paper.outline?.version ?? 0);
-				ctx.chatStore.savePaperState(ctx.chatId, { ...record.paper, outline });
+				const nextPaper = isPaperSectionThreadsEnabled(record.paper)
+					? {
+							...record.paper,
+							outline,
+							sections: reconcilePaperSectionThreads(
+								record.paper.sections,
+								outline,
+								record.paper.outline,
+							),
+						}
+					: { ...record.paper, outline };
+				ctx.chatStore.savePaperState(ctx.chatId, nextPaper);
 				return {
 					text: JSON.stringify({
 						ok: true,
@@ -898,6 +919,17 @@ export function createPaperTools(
 			if (!record || record.kind !== "paper" || !record.paper) {
 				return { text: "This session has no bound main paper.", isError: true, details: null };
 			}
+			const normalizedAction = action ?? "enter";
+			if (
+				isPaperSectionThreadsEnabled(record.paper) &&
+				(sectionId === PAPER_OVERVIEW_SECTION_ID || sectionId === PAPER_SYNTHESIS_SECTION_ID)
+			) {
+				const title = sectionId === PAPER_OVERVIEW_SECTION_ID ? "全篇鸟瞰" : "收尾复盘";
+				return {
+					text: JSON.stringify({ ok: true, sectionId, action: normalizedAction, title }),
+					details: { ok: true, sectionId, action: normalizedAction, title },
+				};
+			}
 			const outline = record.paper.outline;
 			if (!outline || outline.sections.length === 0) {
 				return { text: "No PaperOutline has been set yet. Call paper_set_outline first.", isError: true, details: null };
@@ -910,7 +942,6 @@ export function createPaperTools(
 					details: null,
 				};
 			}
-			const normalizedAction = action ?? "enter";
 			return {
 				text: JSON.stringify({ ok: true, sectionId: section.id, action: normalizedAction, title: section.title }),
 				details: { ok: true, sectionId: section.id, action: normalizedAction, title: section.title },

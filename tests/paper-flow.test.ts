@@ -296,7 +296,8 @@ describe("paper agent & MinerU read-only tools (Ticket 01)", () => {
 		assert.ok(calls.length >= 1, `expected model calls, got 0; sse=${sse}`);
 		assert.ok(capturedSystemPrompt.includes("Paper Deep-Reading Agent"));
 		const saved = chatStore.getChat(created.id)!;
-		assert.ok(saved.messages.some((m) => m.role === "assistant" && m.content.some((c) => c.type === "text" && c.text.includes("全篇鸟瞰"))));
+		const savedMessages = saved.paper?.sections?.overview?.messages ?? saved.messages;
+		assert.ok(savedMessages.some((m) => m.role === "assistant" && m.content.some((c) => c.type === "text" && c.text.includes("全篇鸟瞰"))));
 	});
 
 	it("handleChatRequest runs production createPaperAgent with active plugin host (no buildAgent override)", async () => {
@@ -395,7 +396,8 @@ describe("paper agent & MinerU read-only tools (Ticket 01)", () => {
 			assert.ok(system.toolsAdded?.some((t) => t.name === "paper_outline"));
 			assert.ok(system.toolsAdded?.some((t) => t.name === "paper_plugin_helper"));
 			const saved = chatStore.getChat(created.id)!;
-			assert.ok(saved.messages.some((m) => m.role === "assistant" && m.content.some((c) => c.type === "text" && c.text.includes("生产链路论文精读已正常启动"))));
+			const savedMessages = saved.paper?.sections?.overview?.messages ?? saved.messages;
+			assert.ok(savedMessages.some((m) => m.role === "assistant" && m.content.some((c) => c.type === "text" && c.text.includes("生产链路论文精读已正常启动"))));
 		} finally {
 			if (previousPlugins === undefined) delete globals.__lhPlugins;
 			else globals.__lhPlugins = previousPlugins;

@@ -275,6 +275,7 @@ export class SessionModel {
 	private readonly pollMs: number;
 	private readonly waitMaxMs: number;
 	private onReattachSettled?: () => void;
+	private activeSectionId: string | undefined = undefined;
 	/** The hook's re-render trigger (set by the adapter). */
 	onChange?: () => void;
 
@@ -570,8 +571,21 @@ export class SessionModel {
 	 *  retry waits out the running turn and re-POSTs the SAME body. Plugin
 	 *  question answers are excluded: a busy refusal needs explicit retry,
 	 *  never an automatic second grading attempt. */
+	setActiveSectionId(sectionId: string | undefined): void {
+		this.activeSectionId = sectionId;
+	}
+
+	switchSectionMessages(sectionId: string, messages: LhMessage[]): void {
+		this.activeSectionId = sectionId;
+		this.replaceMessages(messages);
+	}
+
 	async postInputEvent(input: ChatInput, signal?: AbortSignal, onPostPending?: (pending: boolean) => void): Promise<Response> {
-		const body = JSON.stringify({ chatId: this.chatId, input });
+		const body = JSON.stringify({
+			chatId: this.chatId,
+			input,
+			...(this.activeSectionId ? { sectionId: this.activeSectionId } : {}),
+		});
 		const init: RequestInit = {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },

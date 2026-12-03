@@ -131,6 +131,8 @@ export function useChatSession({ chatId, initialMessages, initialError, initiall
 	const stop = useCallback(() => model.stop(), [model]);
 	const clearError = useCallback(() => model.clearError(), [model]);
 	const resumeStream = useCallback(() => void model.resumeStream(), [model]);
+	const setActiveSectionId = useCallback((sectionId: string | undefined) => model.setActiveSectionId(sectionId), [model]);
+	const switchSectionMessages = useCallback((sectionId: string, messages: LhMessage[]) => model.switchSectionMessages(sectionId, messages), [model]);
 
 	return {
 		messages: state.messages,
@@ -165,5 +167,7 @@ export function useChatSession({ chatId, initialMessages, initialError, initiall
 		clearError,
 		resumeStream,
 		setReattachSettled,
+		setActiveSectionId,
+		switchSectionMessages,
 	};
 }
