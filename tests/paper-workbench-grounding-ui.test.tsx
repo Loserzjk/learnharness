@@ -749,3 +749,412 @@ describe("PaperWorkbench Figure Grounding UI (Ticket 03)", () => {
 		}
 	});
 });
+
+describe("PaperWorkbench Inline Figure Reference Bars (Ticket 05)", () => {
+	it("renders authorized local pure-image block as clickable figure reference bar (replacing [Image blocked]) and pins to Figure Stage on click", async () => {
+		const env = installDom({ innerWidth: 1280 });
+		const assetUrl = "/api/chats/chat-t5-1/paper/asset?kind=image&path=images%2Ffig1b.png";
+		const docPayload = {
+			title: "Inline Figure Bar Paper",
+			pageCount: 2,
+			hasPdf: true,
+			bilingual: false,
+			sections: [],
+			paragraphs: [
+				{
+					index: 1,
+					id: "p1",
+					page: 1,
+					sectionId: null,
+					sectionTitle: null,
+					text: "![Fig. 1b](images/fig1b.png)",
+					images: ["images/fig1b.png"],
+				},
+			],
+			figures: [
+				{
+					page: 1,
+					items: [
+						{
+							id: "fig_1b",
+							page: 1,
+							path: "images/fig1b.png",
+							assetUrl,
+							caption: "Fig. 1b Dose-response curve",
+							label: "Fig. 1b",
+							summary: "Dose-response curve at 24h",
+							primaryKey: "fig:1b",
+							parentKey: "fig:1",
+							keys: ["fig:1b", "fig:1"],
+							category: "figure",
+							status: "verified",
+							source: "vision",
+						},
+					],
+				},
+			],
+			ignoredFigures: [],
+			translations: {},
+		};
+
+		globalThis.fetch = (async (input: RequestInfo | URL) => {
+			const url = typeof input === "string" ? input : input.toString();
+			if (url.includes("/paper/document")) {
+				return new Response(JSON.stringify(docPayload), { status: 200 });
+			}
+			return new Response(JSON.stringify({}), { status: 200 });
+		}) as typeof fetch;
+
+		const { PaperWorkbench } = await import("../components/paper-workbench.tsx");
+		const rootEl = env.dom.document.getElementById("root")!;
+		const root = createRoot(rootEl);
+
+		try {
+			await act(async () => {
+				root.render(
+					<PaperWorkbench
+						chatId="chat-t5-1"
+						paperState={{
+							source: { kind: "mineru-cache", cacheKey: "z".repeat(64) + "_standard", label: "paper" },
+							status: "ready",
+							artifacts: { markdownPath: "/tmp/md.md", pageCount: 2 },
+						}}
+						messages={[]}
+					>
+						<div>chat</div>
+					</PaperWorkbench>,
+				);
+			});
+			await flush();
+
+			const reader = rootEl.querySelector('[data-testid="paper-structured-reader"]')!;
+			assert.ok(reader, "Structured reader should render");
+			assert.equal(reader.textContent?.includes("Image blocked"), false, "Should not show [Image blocked] for authorized local figure");
+
+			const bar = reader.querySelector('[data-testid="paper-inline-figure-bar"]') as HTMLButtonElement | null;
+			assert.ok(bar, "Should render clickable inline figure reference bar");
+			assert.ok(bar.textContent?.includes("Fig. 1b"), "Bar should show canonical label Fig. 1b");
+			assert.ok(bar.textContent?.includes("已核验"), "Bar should show verification status badge");
+			assert.ok(bar.textContent?.includes("Dose-response curve at 24h"), "Bar should show figure summary");
+
+			const thumb = bar.querySelector("img") as HTMLImageElement | null;
+			assert.ok(thumb, "Bar should render small thumbnail img");
+			assert.equal(thumb.getAttribute("src"), assetUrl);
+
+			assert.equal(rootEl.querySelector('[data-testid="paper-figure-stage"]'), null, "Figure stage should initially be hidden");
+
+			await act(async () => {
+				bar.click();
+			});
+
+			const stage = rootEl.querySelector('[data-testid="paper-figure-stage"]');
+			assert.ok(stage, "Clicking inline figure bar should open/pin Figure Stage");
+			assert.ok(stage.textContent?.includes("Fig. 1b"), "Figure Stage should display pinned Fig. 1b");
+			const stageImg = stage.querySelector('img[src="' + assetUrl + '"]');
+			assert.ok(stageImg, "Figure Stage should render the pinned figure's assetUrl");
+		} finally {
+			await act(async () => {
+				root.unmount();
+			});
+			env.restore();
+		}
+	});
+
+	it("handles mixed image+text blocks while keeping prose selection, paragraph numbering, highlight, and blocking remote/unauthorized images", async () => {
+		const env = installDom({ innerWidth: 1280 });
+		const assetUrl = "/api/chats/chat-t5-2/paper/asset?kind=image&path=images%2Ffig1a.png";
+		const docPayload = {
+			title: "Mixed & Security Paper",
+			pageCount: 2,
+			hasPdf: false,
+			bilingual: false,
+			sections: [],
+			paragraphs: [
+				{
+					index: 1,
+					id: "p1",
+					page: 1,
+					sectionId: null,
+					sectionTitle: null,
+					text: "As shown in ![Fig. 1a](./images/fig1a.png) the signal peaks early.",
+					images: ["images/fig1a.png"],
+				},
+				{
+					index: 2,
+					id: "p2",
+					page: 1,
+					sectionId: null,
+					sectionTitle: null,
+					text: "Remote tracker ![evil](https://evil.example/track.png) and ![http](http://insecure.example/x.png)",
+					images: [],
+				},
+				{
+					index: 3,
+					id: "p3",
+					page: 2,
+					sectionId: null,
+					sectionTitle: null,
+					text: "Unauthorized ![secret](../secret.png) and ![unknown](other/unlisted.png)",
+					images: [],
+				},
+			],
+			figures: [
+				{
+					page: 1,
+					items: [
+						{
+							id: "fig_1a",
+							page: 1,
+							path: "images/fig1a.png",
+							assetUrl,
+							caption: "Fig. 1a Signal onset",
+							label: "Fig. 1a",
+							summary: "Signal onset at 10ms",
+							primaryKey: "fig:1a",
+							parentKey: "fig:1",
+							keys: ["fig:1a", "fig:1"],
+							category: "figure",
+							status: "verified",
+							source: "vision",
+						},
+					],
+				},
+			],
+			ignoredFigures: [],
+			translations: {},
+		};
+
+		globalThis.fetch = (async (input: RequestInfo | URL) => {
+			const url = typeof input === "string" ? input : input.toString();
+			if (url.includes("/paper/document")) {
+				return new Response(JSON.stringify(docPayload), { status: 200 });
+			}
+			return new Response(JSON.stringify({}), { status: 200 });
+		}) as typeof fetch;
+
+		const { PaperWorkbench } = await import("../components/paper-workbench.tsx");
+		const { PaperInlineAnchorChip } = await import("../components/paper-inline-anchor-chip.tsx");
+		const rootEl = env.dom.document.getElementById("root")!;
+		const root = createRoot(rootEl);
+
+		try {
+			await act(async () => {
+				root.render(
+					<PaperWorkbench
+						chatId="chat-t5-2"
+						paperState={{
+							source: { kind: "mineru-cache", cacheKey: "y".repeat(64) + "_standard", label: "paper" },
+							status: "ready",
+							artifacts: { markdownPath: "/tmp/md.md", pageCount: 2 },
+						}}
+						messages={[]}
+					>
+						<div>
+							<PaperInlineAnchorChip data-paper-anchor="paragraph" data-anchor-start="1" data-anchor-end="1" data-anchor-label="p1">
+								p1
+							</PaperInlineAnchorChip>
+						</div>
+					</PaperWorkbench>,
+				);
+			});
+			await flush();
+
+			const reader = rootEl.querySelector('[data-testid="paper-structured-reader"]')!;
+			const p1 = reader.querySelector('[data-paper-paragraph-id="p1"]')!;
+			const p2 = reader.querySelector('[data-paper-paragraph-id="p2"]')!;
+			const p3 = reader.querySelector('[data-paper-paragraph-id="p3"]')!;
+			assert.ok(p1 && p2 && p3, "All 3 paragraphs should keep their p1..p3 ids");
+
+			const p1Passage = p1.querySelector('[data-paper-original-id="p1"].lh-source-passage');
+			assert.ok(p1Passage, "p1 should preserve .lh-source-passage for Cite/Ask text selection");
+			assert.ok(p1Passage.textContent?.includes("As shown in"), "p1 prose before image should remain");
+			assert.ok(p1Passage.textContent?.includes("the signal peaks early."), "p1 prose after image should remain");
+			assert.equal(p1.textContent?.includes("Image blocked"), false, "p1 should not show [Image blocked]");
+
+			const p1Bar = p1.querySelector('[data-testid="paper-inline-figure-bar"]');
+			assert.ok(p1Bar, "p1 should render clickable inline figure bar for Fig. 1a");
+			assert.ok(p1Bar.textContent?.includes("Fig. 1a"));
+
+			// Remote URLs and unauthorized paths must remain blocked (no figure bar, no img with remote/unauthorized src)
+			assert.equal(p2.querySelector('[data-testid="paper-inline-figure-bar"]'), null, "p2 remote URLs must not become figure bars");
+			assert.equal(p2.querySelector('img[src*="evil.example"]'), null, "https remote image must not render");
+			assert.equal(p2.querySelector('img[src*="insecure.example"]'), null, "http remote image must not render");
+			assert.ok(p2.textContent?.includes("Image blocked"), "p2 remote images should remain blocked by markdown security policy");
+
+			assert.equal(p3.querySelector('[data-testid="paper-inline-figure-bar"]'), null, "p3 unauthorized paths must not become figure bars");
+			assert.equal(p3.querySelector('img[src*="secret.png"]'), null, "traversal path must not render");
+			assert.equal(p3.querySelector('img[src*="unlisted.png"]'), null, "unlisted path must not render");
+			assert.ok(p3.textContent?.includes("Image blocked"), "p3 unauthorized images should remain blocked");
+
+			// Paragraph locate & active highlight still works
+			const p1Anchor = rootEl.querySelector('[data-testid="paper-inline-anchor"][data-anchor-start="1"]') as HTMLButtonElement;
+			await act(async () => {
+				p1Anchor.click();
+			});
+			assert.equal(p1.getAttribute("data-paper-active"), "true", "p1 should be highlighted after clicking paragraph anchor");
+		} finally {
+			await act(async () => {
+				root.unmount();
+			});
+			env.restore();
+		}
+	});
+
+	it("hides decorative pure-image blocks by default, restores them on refresh, and updates bars after calibration", async () => {
+		const env = installDom({ innerWidth: 1280 });
+		const logoUrl = "/api/chats/chat-t5-3/paper/asset?kind=image&path=images%2Flogo.png";
+		const figUrl = "/api/chats/chat-t5-3/paper/asset?kind=image&path=images%2Ffig2.png";
+		let pollCount = 0;
+
+		const initialDoc = {
+			title: "Decorative & Refresh Paper",
+			pageCount: 2,
+			hasPdf: false,
+			bilingual: false,
+			sections: [],
+			paragraphs: [
+				{ index: 1, id: "p1", page: 1, sectionId: null, sectionTitle: null, text: "Introduction.", images: [] },
+				{ index: 2, id: "p2", page: 1, sectionId: null, sectionTitle: null, text: "![Journal Logo](images/logo.png)", images: ["images/logo.png"] },
+				{ index: 3, id: "p3", page: 2, sectionId: null, sectionTitle: null, text: "![Fig 2](images/fig2.png)", images: ["images/fig2.png"] },
+				{ index: 4, id: "p4", page: 2, sectionId: null, sectionTitle: null, text: "Discussion.", images: [] },
+			],
+			figures: [
+				{
+					page: 2,
+					items: [
+						{
+							id: "fig_2",
+							page: 2,
+							path: "images/fig2.png",
+							assetUrl: figUrl,
+							caption: "fig2.png",
+							category: "figure",
+							status: "unverified",
+							source: "heuristic",
+						},
+					],
+				},
+			],
+			ignoredFigures: [
+				{
+					id: "fig_logo",
+					page: 1,
+					path: "images/logo.png",
+					assetUrl: logoUrl,
+					caption: "Journal Logo",
+					category: "decorative",
+					status: "verified",
+					source: "vision",
+				},
+			],
+			figureCalibration: { status: "running", completedPages: 1, totalPages: 2 },
+			translations: {},
+		};
+
+		const refreshedDoc = {
+			...initialDoc,
+			figures: [
+				{
+					page: 1,
+					items: [
+						{
+							id: "fig_logo",
+							page: 1,
+							path: "images/logo.png",
+							assetUrl: logoUrl,
+							caption: "Restored schematic",
+							label: "Fig. S1",
+							summary: "Restored schematic diagram",
+							category: "figure",
+							status: "verified",
+							source: "manual",
+						},
+					],
+				},
+				{
+					page: 2,
+					items: [
+						{
+							id: "fig_2",
+							page: 2,
+							path: "images/fig2.png",
+							assetUrl: figUrl,
+							caption: "Fig. 2 Heatmap",
+							label: "Fig. 2",
+							summary: "Normalized expression heatmap",
+							primaryKey: "fig:2",
+							keys: ["fig:2"],
+							category: "figure",
+							status: "verified",
+							source: "vision",
+						},
+					],
+				},
+			],
+			ignoredFigures: [],
+			figureCalibration: { status: "idle", completedPages: 2, totalPages: 2 },
+		};
+
+		globalThis.fetch = (async (input: RequestInfo | URL) => {
+			const url = typeof input === "string" ? input : input.toString();
+			if (url.includes("/paper/document")) {
+				pollCount += 1;
+				return new Response(JSON.stringify(pollCount === 1 ? initialDoc : refreshedDoc), { status: 200 });
+			}
+			return new Response(JSON.stringify({}), { status: 200 });
+		}) as typeof fetch;
+
+		const { PaperWorkbench } = await import("../components/paper-workbench.tsx");
+		const rootEl = env.dom.document.getElementById("root")!;
+		const root = createRoot(rootEl);
+
+		try {
+			await act(async () => {
+				root.render(
+					<PaperWorkbench
+						chatId="chat-t5-3"
+						calibrationPollIntervalMs={120}
+						paperState={{
+							source: { kind: "mineru-cache", cacheKey: "x".repeat(64) + "_standard", label: "paper" },
+							status: "ready",
+							artifacts: { markdownPath: "/tmp/md.md", pageCount: 2 },
+						}}
+						messages={[]}
+					>
+						<div>chat</div>
+					</PaperWorkbench>,
+				);
+			});
+			await flush(25);
+
+			const reader = rootEl.querySelector('[data-testid="paper-structured-reader"]')!;
+			assert.equal(reader.querySelector('[data-paper-paragraph-id="p2"]'), null, "Decorative pure-image block p2 should be hidden");
+			assert.ok(reader.querySelector('[data-paper-paragraph-id="p1"]'), "p1 should remain");
+			assert.ok(reader.querySelector('[data-paper-paragraph-id="p3"]'), "p3 should keep its p3 id");
+			assert.ok(reader.querySelector('[data-paper-paragraph-id="p4"]'), "p4 should keep its p4 id");
+
+			const p3BarBefore = reader.querySelector('[data-paper-paragraph-id="p3"] [data-testid="paper-inline-figure-bar"]');
+			assert.ok(p3BarBefore, "Unverified figure bar should render for p3");
+			assert.ok(p3BarBefore.textContent?.includes("未核验"), "Should show 未核验 badge before calibration");
+
+			// Wait for background poll refresh
+			await flush(180);
+
+			const p2Restored = reader.querySelector('[data-paper-paragraph-id="p2"]');
+			assert.ok(p2Restored, "Restored decorative figure p2 should reappear after document refresh");
+			const p2Bar = p2Restored.querySelector('[data-testid="paper-inline-figure-bar"]');
+			assert.ok(p2Bar?.textContent?.includes("Fig. S1"), "Restored bar should show manual label");
+			assert.ok(p2Bar?.textContent?.includes("人工确认"), "Restored bar should show 人工确认 badge");
+
+			const p3BarAfter = reader.querySelector('[data-paper-paragraph-id="p3"] [data-testid="paper-inline-figure-bar"]');
+			assert.ok(p3BarAfter?.textContent?.includes("Fig. 2"), "Calibrated bar should update to Fig. 2");
+			assert.ok(p3BarAfter?.textContent?.includes("已核验"), "Calibrated bar should update to 已核验");
+			assert.ok(p3BarAfter?.textContent?.includes("Normalized expression heatmap"), "Calibrated bar should update summary");
+		} finally {
+			await act(async () => {
+				root.unmount();
+			});
+			env.restore();
+		}
+	});
+});

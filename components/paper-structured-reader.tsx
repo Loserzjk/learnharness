@@ -1,17 +1,113 @@
 "use client";
 
 import { useMemo, type RefObject } from "react";
+import { Maximize2Icon } from "lucide-react";
 import { ToolContentResponse } from "@/components/ai-elements/message";
 import { cn } from "@/lib/utils";
-import type {
-	PaperDocumentPayload,
-	PaperParagraphTurnAnchor,
-	PaperWorkbenchParagraph,
+import { normalizeFigureRelativePath } from "@/src/core";
+import {
+	getFigureStatusBadge,
+	type PaperDocumentFigure,
+	type PaperDocumentPayload,
+	type PaperParagraphTurnAnchor,
+	type PaperWorkbenchParagraph,
 } from "@/components/paper-workbench-context";
 
 export type BilingualDisplayMode = "bilingual" | "original" | "translation";
 
 const HEADING_RE = /^(#{1,6})\s+(.+?)\s*$/;
+const MARKDOWN_IMAGE_REF_RE = /!\[([^\]]*)\]\(([^)\s]+)\)|<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*\/?>/gi;
+const UNSAFE_OR_REMOTE_REF_RE = /^(?:https?:|data:|blob:|javascript:|\/\/)/i;
+
+interface IndexedFigureEntry {
+	figure: PaperDocumentFigure;
+	decorative: boolean;
+}
+
+function buildFigurePathIndex(document: PaperDocumentPayload | null): Map<string, IndexedFigureEntry> {
+	const map = new Map<string, IndexedFigureEntry>();
+	if (!document) return map;
+	for (const group of document.figures ?? []) {
+		for (const item of group.items) {
+			const norm = normalizeFigureRelativePath(item.path);
+			if (!norm) continue;
+			map.set(norm, {
+				figure: item,
+				decorative: item.category === "decorative",
+			});
+		}
+	}
+	for (const item of document.ignoredFigures ?? []) {
+		const norm = normalizeFigureRelativePath(item.path);
+		if (!norm) continue;
+		map.set(norm, {
+			figure: item,
+			decorative: true,
+		});
+	}
+	return map;
+}
+
+function resolveAuthorizedFigureEntry(
+	rawRef: string,
+	figureIndex: Map<string, IndexedFigureEntry>,
+): IndexedFigureEntry | null {
+	const trimmed = rawRef.trim();
+	if (!trimmed || UNSAFE_OR_REMOTE_REF_RE.test(trimmed)) return null;
+	const slashNormalized = trimmed.replace(/\\/g, "/");
+	if (slashNormalized.startsWith("/") || /^[a-zA-Z]:\//.test(slashNormalized)) return null;
+	if (slashNormalized.split("/").includes("..")) return null;
+
+	const norm = normalizeFigureRelativePath(trimmed);
+	if (!norm) return null;
+
+	const direct = figureIndex.get(norm);
+	if (direct && direct.figure.assetUrl) return direct;
+	if (!norm.startsWith("images/")) {
+		const withImages = figureIndex.get(`images/${norm}`);
+		if (withImages && withImages.figure.assetUrl) return withImages;
+	}
+	return null;
+}
+
+function extractParagraphFigureMatches(
+	text: string,
+	figureIndex: Map<string, IndexedFigureEntry>,
+): {
+	proseText: string;
+	visibleFigures: PaperDocumentFigure[];
+	hideAsDecorative: boolean;
+} {
+	if (figureIndex.size === 0) {
+		return { proseText: text, visibleFigures: [], hideAsDecorative: false };
+	}
+
+	const matchedEntries: IndexedFigureEntry[] = [];
+	const seenIds = new Set<string>();
+	const visibleFigures: PaperDocumentFigure[] = [];
+
+	const stripped = text.replace(MARKDOWN_IMAGE_REF_RE, (full, _alt, mdSrc, htmlSrc) => {
+		const raw = (mdSrc ?? htmlSrc ?? "").trim();
+		const entry = resolveAuthorizedFigureEntry(raw, figureIndex);
+		if (!entry) {
+			return full;
+		}
+		matchedEntries.push(entry);
+		if (!entry.decorative && !seenIds.has(entry.figure.id)) {
+			seenIds.add(entry.figure.id);
+			visibleFigures.push(entry.figure);
+		}
+		return "";
+	});
+
+	const proseText = stripped.replace(/\n{3,}/g, "\n\n").trim();
+	const hideAsDecorative =
+		proseText.length === 0 &&
+		matchedEntries.length > 0 &&
+		matchedEntries.every((entry) => entry.decorative);
+
+	return { proseText, visibleFigures, hideAsDecorative };
+}
 
 export interface TranslationErrorEntry {
 	message: string;
@@ -36,6 +132,65 @@ interface StructuredBilingualReaderProps {
 	onRetryTranslation?: (targetKey: string, paragraphIds: string[]) => void;
 	explainedTurns?: Record<string, PaperParagraphTurnAnchor>;
 	onLocateExplanation?: (anchor: PaperParagraphTurnAnchor) => void;
+	activeFigureId?: string | null;
+	onPinFigure?: (fig: PaperDocumentFigure) => void;
+}
+
+function InlineFigureReferenceBar({
+	figure,
+	isActive,
+	onPin,
+}: {
+	figure: PaperDocumentFigure;
+	isActive: boolean;
+	onPin?: (fig: PaperDocumentFigure) => void;
+}) {
+	const badge = getFigureStatusBadge(figure);
+	const displayLabel =
+		figure.label?.trim() ||
+		(figure.status === "unverified" || !figure.status ? `未核验图表 · p.${figure.page}` : `p.${figure.page}`);
+	const displaySummary = figure.summary?.trim() || figure.caption?.trim() || figure.path;
+
+	return (
+		<button
+			type="button"
+			data-testid="paper-inline-figure-bar"
+			data-figure-id={figure.id}
+			data-figure-path={figure.path}
+			onClick={() => onPin?.(figure)}
+			title={`${displayLabel} · 点击在图表对照台查看`}
+			className={cn(
+				"group/fig flex w-full cursor-pointer items-center gap-2.5 rounded-md border px-2.5 py-1.5 text-left transition-colors",
+				isActive
+					? "border-primary/50 bg-primary/[0.06]"
+					: "border-border/70 bg-muted/25 hover:border-primary/45 hover:bg-muted/45",
+			)}
+		>
+			{/* eslint-disable-next-line @next/next/no-img-element */}
+			<img
+				src={figure.assetUrl}
+				alt={displayLabel}
+				className="h-10 w-12 shrink-0 rounded border border-border/50 bg-background object-cover"
+				draggable={false}
+			/>
+			<div className="min-w-0 flex-1">
+				<div className="flex items-center gap-1.5">
+					<span className="truncate font-mono text-xs font-semibold text-foreground">{displayLabel}</span>
+					<span
+						data-testid="paper-inline-figure-status"
+						className={cn(
+							"shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium leading-none",
+							badge.className,
+						)}
+					>
+						{badge.text}
+					</span>
+				</div>
+				<p className="mt-0.5 truncate text-[11px] leading-snug text-muted-foreground">{displaySummary}</p>
+			</div>
+			<Maximize2Icon className="size-3.5 shrink-0 text-muted-foreground/60 transition-colors group-hover/fig:text-primary" />
+		</button>
+	);
 }
 
 function isInRange(index: number, range: { start: number; end: number } | null): boolean {
@@ -45,6 +200,8 @@ function isInRange(index: number, range: { start: number; end: number } | null):
 
 function ParagraphBlock({
 	paragraph,
+	proseText,
+	visibleFigures,
 	translation,
 	bilingual,
 	displayMode,
@@ -60,8 +217,12 @@ function ParagraphBlock({
 	onRetryTranslation,
 	explainedTurn,
 	onLocateExplanation,
+	activeFigureId,
+	onPinFigure,
 }: {
 	paragraph: PaperWorkbenchParagraph;
+	proseText: string;
+	visibleFigures: PaperDocumentFigure[];
 	translation?: string;
 	bilingual: boolean;
 	displayMode: BilingualDisplayMode;
@@ -77,14 +238,18 @@ function ParagraphBlock({
 	onRetryTranslation?: (targetKey: string, paragraphIds: string[]) => void;
 	explainedTurn?: PaperParagraphTurnAnchor;
 	onLocateExplanation?: (anchor: PaperParagraphTurnAnchor) => void;
+	activeFigureId?: string | null;
+	onPinFigure?: (fig: PaperDocumentFigure) => void;
 }) {
-	const headingMatch = HEADING_RE.exec(paragraph.text.trim());
+	const headingMatch = HEADING_RE.exec(proseText.trim());
 	const isHeading = Boolean(headingMatch);
 	const headingDepth = headingMatch ? headingMatch[1]!.length : 0;
+	const hasProse = proseText.length > 0;
+	const hasFigures = visibleFigures.length > 0;
 
-	const showOriginal = !bilingual || displayMode !== "translation" || !translation || isHeading;
+	const showOriginal = hasProse && (!bilingual || displayMode !== "translation" || !translation || isHeading);
 	const showTranslation = bilingual && displayMode !== "original" && Boolean(translation);
-	const canTranslateParagraph = bilingual && !isHeading && !translation && Boolean(onTranslateParagraph);
+	const canTranslateParagraph = hasProse && bilingual && !isHeading && !translation && Boolean(onTranslateParagraph);
 	const canTranslateSection =
 		bilingual && isHeading && Boolean(paragraph.sectionId) && sectionUntranslatedIds.length > 0 && Boolean(onTranslateSection);
 
@@ -170,7 +335,20 @@ function ParagraphBlock({
 							: "text-[0.96875rem] leading-[1.75]",
 					)}
 				>
-					<ToolContentResponse>{paragraph.text}</ToolContentResponse>
+					<ToolContentResponse>{proseText}</ToolContentResponse>
+				</div>
+			)}
+
+			{hasFigures && (
+				<div className={cn("space-y-1.5", showOriginal && "mt-2")}>
+					{visibleFigures.map((fig) => (
+						<InlineFigureReferenceBar
+							key={fig.id}
+							figure={fig}
+							isActive={activeFigureId === `catalog:${fig.id}`}
+							onPin={onPinFigure}
+						/>
+					))}
 				</div>
 			)}
 
@@ -228,7 +406,11 @@ export function StructuredBilingualReader({
 	onRetryTranslation,
 	explainedTurns,
 	onLocateExplanation,
+	activeFigureId,
+	onPinFigure,
 }: StructuredBilingualReaderProps) {
+	const figurePathIndex = useMemo(() => buildFigurePathIndex(document), [document]);
+
 	const untranslatedBySection = useMemo(() => {
 		const map = new Map<string, string[]>();
 		if (!document) return map;
@@ -273,7 +455,13 @@ export function StructuredBilingualReader({
 				{document && (
 					<div className="mx-auto max-w-[68ch] space-y-1">
 						{document.paragraphs.map((paragraph) => {
-							const isHeading = HEADING_RE.test(paragraph.text.trim());
+							const { proseText, visibleFigures, hideAsDecorative } = extractParagraphFigureMatches(
+								paragraph.text,
+								figurePathIndex,
+							);
+							if (hideAsDecorative) return null;
+
+							const isHeading = HEADING_RE.test(proseText.trim());
 							const sectionUntranslatedIds =
 								isHeading && paragraph.sectionId ? untranslatedBySection.get(paragraph.sectionId) ?? [] : [];
 							const isTranslating = Boolean(translatingIds?.has(paragraph.id));
@@ -286,6 +474,8 @@ export function StructuredBilingualReader({
 								<ParagraphBlock
 									key={paragraph.id}
 									paragraph={paragraph}
+									proseText={proseText}
+									visibleFigures={visibleFigures}
 									translation={translations[paragraph.id]}
 									bilingual={bilingual}
 									displayMode={displayMode}
@@ -301,6 +491,8 @@ export function StructuredBilingualReader({
 									onRetryTranslation={onRetryTranslation}
 									explainedTurn={explainedTurns?.[paragraph.id]}
 									onLocateExplanation={onLocateExplanation}
+									activeFigureId={activeFigureId}
+									onPinFigure={onPinFigure}
 								/>
 							);
 						})}

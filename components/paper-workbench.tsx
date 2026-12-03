@@ -982,6 +982,8 @@ export function PaperWorkbench({
 					onRetryTranslation={(targetKey, paragraphIds) => void requestTranslation(targetKey, paragraphIds)}
 					explainedTurns={paragraphTurnMap}
 					onLocateExplanation={locateExplanationTurn}
+					activeFigureId={stageCollapsed ? null : activeFigureId}
+					onPinFigure={handlePinCatalogFigure}
 				/>
 			)}
 			{followState === "detached" && followTargetRange && (
