@@ -25,6 +25,7 @@ export interface SideThreadOpenArgs {
 }
 export interface SideThreadState {
 	threadId: string;
+	sectionId?: string;
 	segmentId: string;
 	messages: SideChatMessage[];
 	answering: boolean;
@@ -36,7 +37,7 @@ export interface SideThreadState {
 	failedQuestion?: string;
 }
 export type SideThreadAction =
-	| { type: "open"; segmentId: string; anchor: SideThreadAnchor; passage?: SidePassage; thread?: SideChatThread }
+	| { type: "open"; segmentId: string; anchor: SideThreadAnchor; passage?: SidePassage; thread?: SideChatThread; sectionId?: string }
 	| { type: "snapshot"; thread: SideChatThread; answering?: boolean; text?: string }
 	| { type: "start"; threadId: string }
 	| { type: "accepted"; threadId: string }
@@ -50,7 +51,7 @@ export function sideThreadReducer(state: SideThreadState | null, action: SideThr
 	if (action.type === "open") {
 		const threadId = action.thread?.id ?? `side_${action.segmentId}`;
 		if (state?.threadId === threadId) return { ...state, ...(action.passage ? { pendingPassage: action.passage } : {}) };
-		return { threadId, segmentId: action.segmentId, messages: action.thread?.messages ?? [], answering: false, streamText: "",
+		return { threadId, sectionId: action.sectionId, segmentId: action.segmentId, messages: action.thread?.messages ?? [], answering: false, streamText: "",
 			mode: state?.mode ?? "popover", anchor: action.anchor, pendingPassage: action.passage };
 	}
 	if (!state) return state;
@@ -71,7 +72,7 @@ export function sideThreadReducer(state: SideThreadState | null, action: SideThr
 	return { ...state, answering: false, error: action.error, failedQuestion: action.question };
 }
 
-export function useSideThread(chatId: string, messages: readonly LhMessage[], getWorking?: () => string) {
+export function useSideThread(chatId: string, messages: readonly LhMessage[], getWorking?: () => string, sectionId?: string) {
 	const [state, dispatch] = useReducer(sideThreadReducer, null);
 	const [threads, setThreads] = useState<SideChatThread[]>([]);
 	const stateRef = useRef(state); stateRef.current = state;
@@ -108,6 +109,9 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 			const thread = current && payload.threads.find((entry) => entry.id === current.threadId);
 			if (thread) dispatch({ type: "snapshot", thread,
 				answering: Object.hasOwn(payload.answering, thread.id), text: payload.answering[thread.id] ?? "" });
+			else if (current && threadsRef.current.some((entry) => entry.id === current.threadId)) {
+				connection.current?.controller.abort(); connection.current = null; dispatch({ type: "close" });
+			}
 		} catch { /* a later change/resync retries a detached view's read */ }
 	}, [chatId]);
 	useEffect(() => { void refresh(); return () => { refreshSerial.current++; connection.current?.controller.abort(); }; }, [refresh]);
@@ -164,16 +168,20 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 			message.content.some((block) => block.type === "toolCall" && block.id === questionCallId))?.id : undefined);
 		const segmentId = isPaper ? (passage?.sourceMessageId ?? sourceMessageId ?? null) : sideSegmentId(messagesRef.current, source);
 		if (!segmentId) return;
-		const thread = threadsRef.current.find((entry) => entry.anchor.messageId === segmentId);
-		dispatch({ type: "open", segmentId, anchor, passage, thread });
+		const scope = isPaper ? undefined : sectionId;
+		const thread = threadsRef.current.find((entry) => entry.anchor.messageId === segmentId && entry.sectionId === scope);
+		dispatch({ type: "open", segmentId, anchor, passage, thread, sectionId: scope });
 		if (thread) attach(thread);
 		else { connection.current?.controller.abort(); connection.current = null; }
-	}, [attach]);
+	}, [attach, sectionId]);
 	const close = useCallback((expectedThreadId?: string) => {
 		if (expectedThreadId && stateRef.current?.threadId !== expectedThreadId) return;
 		connection.current?.controller.abort(); connection.current = null;
 		dispatch({ type: "close" });
 	}, []);
+	useEffect(() => {
+		if (stateRef.current?.sectionId && stateRef.current.sectionId !== sectionId) close();
+	}, [sectionId, close]);
 	const ask = useCallback(async (text: string, retry = false, expectedThreadId?: string): Promise<boolean> => {
 		const current = stateRef.current;
 		if (!current || (expectedThreadId && expectedThreadId !== current.threadId) || current.answering || (!text.trim() && !retry)) return false;
@@ -211,7 +219,7 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 					...(passage?.paragraphId ? { paragraphId: passage.paragraphId } : {}),
 					...(passage?.paragraphIndex ? { paragraphIndex: passage.paragraphIndex } : {}),
 					...(passage?.page ? { page: passage.page } : {}),
-				} }), text, quotes: passage ? [passage.text] : [], ...(quote ? { quoteCitations: [quote] } : {}), requestId, ...(retry ? { retry: true, threadId: current.threadId } : {}), ...(working ? { working } : {}) }),
+				} }), ...(current.sectionId ? { sectionId: current.sectionId } : {}), text, quotes: passage ? [passage.text] : [], ...(quote ? { quoteCitations: [quote] } : {}), requestId, ...(retry ? { retry: true, threadId: current.threadId } : {}), ...(working ? { working } : {}) }),
 			});
 			if (!response.ok) { await consume(response, current.threadId, token); return false; }
 			// Accepted and durable before streaming: the UI can clear its draft.
@@ -231,12 +239,13 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 		const current = stateRef.current;
 		if (current) void fetch(`/api/chats/${chatId}/side-chats/${current.threadId}/stop`, { method: "POST" }).catch(() => {});
 	}, [chatId]);
-	return { state, threads, open, close, ask, stop, draftFor, saveDraft, currentSegmentId: sideSegmentId(messages),
+	const visibleThreads = threads.filter((thread) => !sectionId || thread.anchor.sourceType === "paper" || thread.sectionId === sectionId);
+	return { state: state?.sectionId && state.sectionId !== sectionId ? null : state, threads: visibleThreads, open, close, ask, stop, draftFor, saveDraft, currentSegmentId: sideSegmentId(messages),
 		expand: () => dispatch({ type: "mode", mode: "panel" }),
 		float: () => dispatch({ type: "mode", mode: "popover" }),
 		hasHistory: (sourceMessageId: string) => {
 			const segmentId = sideSegmentId(messages, sourceMessageId);
-			return threads.some((thread) => thread.anchor.messageId === segmentId && thread.messages.length > 0);
+			return visibleThreads.some((thread) => thread.anchor.messageId === segmentId && thread.messages.length > 0);
 		},
 	};
 }

@@ -220,6 +220,7 @@ export class SideChatInputError extends Error {}
  *  last answer (threadId + retry, no text). */
 export interface SideAskInput {
 	threadId?: string;
+	sectionId?: string;
 	anchor?: SideChatAnchor;
 	text: string;
 	quotes: string[];
@@ -276,9 +277,10 @@ export function parseSideAnchor(raw: unknown): SideChatAnchor {
 export function parseSideAskInput(raw: unknown): SideAskInput {
 	if (!raw || typeof raw !== "object") throw new SideChatInputError("body must be an object");
 	const body = raw as Record<string, unknown>;
+	if (body.sectionId !== undefined && (typeof body.sectionId !== "string" || !ID_RE.test(body.sectionId))) throw new SideChatInputError("sectionId is invalid");
 	if (body.requestId !== undefined && (typeof body.requestId !== "string" || !ID_RE.test(body.requestId))) throw new SideChatInputError("requestId is invalid");
 	if (body.working !== undefined && (typeof body.working !== "string" || body.working.length > SIDE_QUESTION_MAX_CHARS)) throw new SideChatInputError("working is invalid or too long");
-	const extra = { ...(typeof body.requestId === "string" ? { requestId: body.requestId } : {}), ...(typeof body.working === "string" ? { working: body.working } : {}) };
+	const extra = { ...(typeof body.sectionId === "string" ? { sectionId: body.sectionId } : {}), ...(typeof body.requestId === "string" ? { requestId: body.requestId } : {}), ...(typeof body.working === "string" ? { working: body.working } : {}) };
 	if (body.retry === true) {
 		if (typeof body.threadId !== "string" || !ID_RE.test(body.threadId)) throw new SideChatInputError("retry needs a valid threadId");
 		return { threadId: body.threadId, text: "", quotes: [], retry: true, ...extra };

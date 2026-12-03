@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { emit } from "../core/events.ts";
 import { PATHS } from "../../config.ts";
 import {
 	PAPER_OVERVIEW_SECTION_ID,
@@ -572,9 +573,10 @@ export function resetPaperSection(chatId: string, sectionId: string): PaperActio
 			threads.filter(
 				(t) =>
 					t.anchor.sourceType === "paper" ||
-					!clearedMessageIds.has(t.anchor.messageId),
+					(t.sectionId ? t.sectionId !== sectionId : !clearedMessageIds.has(t.anchor.messageId)),
 			),
 		);
+		emit("side-chats-changed", { chatId });
 	}
 
 	return { ok: true, paper: nextPaper };

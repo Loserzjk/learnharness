@@ -656,6 +656,12 @@ describe("Paper section-threads lifecycle (Ticket 03)", () => {
 			// 4. reset-section on writable non-running section ("overview") clears messages & digest, preserves turns
 			const turnsBeforeReset = afterRevise.turns?.length ?? 0;
 			assert.ok(turnsBeforeReset > 0);
+			const anchor = (id: string) => ({ messageId: id, partId: `${id}-t0`, blockIndex: 0, blockText: id });
+			chatStore.updateSideChats(id, () => [
+				{ id: "side_overview", sectionId: "overview", anchor: anchor("overview"), open: true, createdAt: "", messages: [] },
+				{ id: "side_other", sectionId: "abstract", anchor: anchor("other"), open: true, createdAt: "", messages: [] },
+				{ id: "side_paper", anchor: { ...anchor("paper_p1"), sourceType: "paper" }, open: true, createdAt: "", messages: [] },
+			]);
 			const resetOk = await postPaperRoute(
 				new Request(`http://localhost/api/chats/${id}/paper`, {
 					method: "POST",
@@ -669,6 +675,7 @@ describe("Paper section-threads lifecycle (Ticket 03)", () => {
 			assert.equal(afterReset.paper?.sections?.overview?.messages.length, 0);
 			assert.equal(afterReset.paper?.sections?.overview?.digest, undefined);
 			assert.equal(afterReset.turns?.length, turnsBeforeReset, "Total turns/cost must be preserved after section reset");
+			assert.deepEqual(afterReset.sideChats?.map((thread) => thread.id), ["side_other", "side_paper"]);
 		} finally {
 			releaseSlowTurn();
 			await new Promise((r) => setTimeout(r, 30));

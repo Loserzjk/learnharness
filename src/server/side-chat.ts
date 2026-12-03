@@ -169,6 +169,13 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 		const threads = record.sideChats ?? [];
 		let target = input.threadId ? threads.find((thread) => thread.id === input.threadId) : undefined;
 		if (input.threadId && !target) return Response.json({ error: "Unknown side conversation" }, { status: 404 });
+		const sectioned = record.kind === "paper" && record.paper?.sectionMode === "threads";
+		const sourceIsPaper = (target?.anchor ?? input.anchor)?.sourceType === "paper";
+		const sectionId = sectioned && !sourceIsPaper ? (target?.sectionId ?? input.sectionId) : undefined;
+		if (sectioned && !sourceIsPaper && (!sectionId || !record.paper?.sections?.[sectionId] || (target && (!target.sectionId || (input.sectionId && input.sectionId !== sectionId))))) {
+			return Response.json({ error: "Unknown paper section" }, { status: 400 });
+		}
+		const lessonMessages = sectionId ? record.paper!.sections![sectionId]!.messages : record.messages;
 		let cachedPaperDoc: PaperDocumentIndex | null = null;
 		const getPaperDoc = async () => {
 			if (cachedPaperDoc) return cachedPaperDoc;
@@ -192,13 +199,13 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 					blockText: resolved.blockText,
 				});
 			} else {
-				const segment = sideSegmentId(record.messages, input.anchor.messageId);
+				const segment = sideSegmentId(lessonMessages, input.anchor.messageId);
 				if (!segment) return Response.json({ error: "The source is not a teaching segment in this session" }, { status: 400 });
-				target = threads.find((thread) => thread.anchor.messageId === segment) ?? newSideThread({
+				target = threads.find((thread) => thread.anchor.messageId === segment && thread.sectionId === sectionId) ?? { ...newSideThread({
 					...input.anchor, messageId: segment, partId: `${segment}-t0`, blockIndex: 0,
 					// The client chooses a segment, not what the tutor allegedly said.
-					blockText: userFacingTextOf(record.messages.find((message) => message.id === segment && message.role === "assistant")?.content ?? [], failedOutputCallIds(record.messages)).join("\n\n").slice(0, 4_000) || "This teaching segment and its associated question.",
-				});
+					blockText: userFacingTextOf(lessonMessages.find((message) => message.id === segment && message.role === "assistant")?.content ?? [], failedOutputCallIds(lessonMessages)).join("\n\n").slice(0, 4_000) || "This teaching segment and its associated question.",
+				}), ...(sectionId ? { sectionId } : {}) };
 			}
 		}
 		if (!target) return Response.json({ error: "A teaching segment or threadId is required" }, { status: 400 });
@@ -221,8 +228,8 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 						return Response.json({ error: "The quoted paper passage does not match this thread" }, { status: 400 });
 					}
 				} else {
-					const source = record.messages.find((message) => message.id === citation.messageId && message.role === "assistant");
-					if (!source || sideSegmentId(record.messages, source.id) !== target.anchor.messageId) {
+					const source = lessonMessages.find((message) => message.id === citation.messageId && message.role === "assistant");
+					if (!source || sideSegmentId(lessonMessages, source.id) !== target.anchor.messageId) {
 						return Response.json({ error: "The quoted source is not in this teaching segment" }, { status: 400 });
 					}
 				}
@@ -250,7 +257,7 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 			thread = { ...target, open: true, messages: [...target.messages, question] };
 			modelThread = thread;
 		}
-		const lesson = sideChatLessonDocument(record.messages);
+		const lesson = sideChatLessonDocument(lessonMessages);
 		const turns = sideChatModelTurns(modelThread, lesson, paperContext);
 		if (input.working?.trim()) turns[turns.length - 1]!.text += `\n\nLearner's current working (not submitted):\n${input.working.trim()}`;
 		const instructions = deps.instructions();

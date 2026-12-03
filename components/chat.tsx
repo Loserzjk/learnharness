@@ -1105,7 +1105,7 @@ export function Chat({
 		if (pendingPlugin) return pendingPlugin.showThinking ? pluginQuestionDraft(pendingPlugin).thinking : "";
 		if (activeProblem?.pluginProblem) return pluginProblemDraft(activeProblem.pluginProblem).thinking;
 		return workingRef.current;
-	});
+	}, kind === "paper" && paperState?.sectionMode === "threads" ? resolveActivePaperSectionId(paperState) : undefined);
 	const sideNavigation = useRef(0);
 	const closeSideThread = useCallback(() => {
 		const id = sideThread.state?.threadId;
@@ -2043,6 +2043,12 @@ export function Chat({
 							runningSectionId={runningSectionId}
 							canReread={!busy && !pending && !pluginOwnsDock && !isArchivedPaperSection && messages.length > 0}
 							canReset={!isArchivedPaperSection && runningSectionId !== activePaperSectionId && messages.length > 0}
+							canExport={messages.length > 0}
+							onExportSection={() => {
+								const link = document.createElement("a");
+								link.href = `/api/chats/${encodeURIComponent(chatId)}/markdown?sectionId=${encodeURIComponent(activePaperSectionId)}`;
+								link.click();
+							}}
 							onSelectSection={selectPaperSection}
 							onRereadSection={() => void send({ type: "paper-reread" })}
 							onResetSection={() => {

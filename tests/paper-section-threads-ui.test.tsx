@@ -292,6 +292,9 @@ describe("Paper section-threads UI (Ticket 01)", () => {
 			assert.ok(switcher.textContent?.includes("全篇鸟瞰"));
 			assert.ok(switcher.querySelector('[data-testid="paper-section-prev"]'));
 			assert.ok(switcher.querySelector('[data-testid="paper-section-next"]'));
+			await act(async () => (switcher.querySelector('[data-testid="paper-section-menu-toggle"]') as HTMLElement).click());
+			assert.equal((switcher.querySelector('[data-testid="paper-section-export-button"]') as HTMLButtonElement).disabled, false);
+			await act(async () => (switcher.querySelector('[data-testid="paper-section-menu-toggle"]') as HTMLElement).click());
 
 			// 2. Open directory & verify hierarchy (non-clickable parent group, clickable leaf, appendix badge, synthesis)
 			const dirToggle = switcher.querySelector('[data-testid="paper-section-directory-toggle"]') as HTMLElement;
@@ -322,6 +325,9 @@ describe("Paper section-threads UI (Ticket 01)", () => {
 			assert.ok(emptyState.textContent?.includes("2.1 Encoder"));
 			assert.ok(emptyState.textContent?.includes("2 Method"));
 			assert.ok(emptyState.textContent?.includes("p. 2"));
+			await act(async () => (switcher.querySelector('[data-testid="paper-section-menu-toggle"]') as HTMLElement).click());
+			assert.equal((switcher.querySelector('[data-testid="paper-section-export-button"]') as HTMLButtonElement).disabled, true);
+			await act(async () => (switcher.querySelector('[data-testid="paper-section-menu-toggle"]') as HTMLElement).click());
 
 			// 4. Click "开始精读本节" -> fires POST /api/chat with sectionId: "method-encoder"
 			const startBtn = emptyState.querySelector('[data-testid="paper-section-start-button"]') as HTMLButtonElement;

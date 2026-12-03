@@ -24,6 +24,7 @@ type Get = (req: Request, ctx: { params: Promise<{ id: string }> }) => Promise<R
 let GET: Get;
 let createChat: (title: string, kind?: "practice") => { id: string; title: string };
 let saveMessages: (id: string, messages: unknown[]) => void;
+let paperChat: () => string;
 
 before(async () => {
 	const route = await import("../app/api/chats/[id]/markdown/route.ts");
@@ -32,9 +33,33 @@ before(async () => {
 	createChat = server.createChat;
 	const { chatStore } = await import("../src/store/chats.ts");
 	saveMessages = (id, messages) => chatStore.saveMessages(id, messages as never);
+	paperChat = () => chatStore.createChat("Paper", "paper", {
+		source: { kind: "mineru-cache", cacheKey: "test" }, status: "ready", sectionMode: "threads",
+		outline: { version: 1, sections: [{ id: "methods", title: "Methods", depth: 1 }, { id: "empty", title: "Empty", depth: 1 }] },
+		sections: {
+			overview: { sectionId: "overview", updatedAt: "", messages: [{ id: "a", role: "user", content: "Overview text" } as never] },
+			methods: { sectionId: "methods", updatedAt: "", messages: [{ id: "b", role: "user", content: "Method text" } as never] },
+			empty: { sectionId: "empty", updatedAt: "", messages: [] },
+			old: { sectionId: "old", title: "Old", archived: true, updatedAt: "", messages: [{ id: "c", role: "user", content: "Old text" } as never] },
+			synthesis: { sectionId: "synthesis", updatedAt: "", messages: [{ id: "d", role: "user", content: "Summary text" } as never] },
+		},
+	}).id;
 });
 
 describe("GET /api/chats/:id/markdown", () => {
+	it("exports sectioned papers in outline order and supports a single section", async () => {
+		const id = paperChat();
+		const get = (query = "") => GET(new Request(`http://x/api${query}`), { params: Promise.resolve({ id }) });
+		const body = await (await get()).text();
+		assert.match(body, /## 全篇鸟瞰[\s\S]*## Methods[\s\S]*## 已归档分节[\s\S]*Old text[\s\S]*## 收尾复盘/);
+		assert.doesNotMatch(body, /## Empty/);
+		const single = await get("?sectionId=methods");
+		assert.match(single.headers.get("content-disposition") ?? "", /paper-methods\.md/);
+		const text = await single.text();
+		assert.match(text, /Method text/);
+		assert.doesNotMatch(text, /Overview text|Old text/);
+		assert.equal((await get("?sectionId=missing")).status, 404);
+	});
 	it("404s an unknown chat", async () => {
 		const res = await GET(new Request("http://x/api/chats/nope/markdown"), { params: Promise.resolve({ id: "nope" }) });
 		assert.equal(res.status, 404);

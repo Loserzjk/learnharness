@@ -507,13 +507,13 @@ export async function handleChatInput(
 							requirePluginProblemTarget(current, input);
 							if (hasUnresolvedQuestion(current.messages)) return current.messages;
 						}
-						const updates = sideConversationEntries({ messages: current.messages, sideChats: sideContext.snapshot(chatId) });
+		const updates = sideConversationEntries({ messages: current.messages, sideChats: sideContext.snapshot(chatId).filter((thread) => !targetSectionId || thread.anchor.sourceType === "paper" || thread.sectionId === targetSectionId) });
 						return updates.length ? [...current.messages, ...updates] : current.messages;
 					}
 					const next = input.type === "steers" ? input.steers.filter((entry) => !steerDelivered(current.messages, entry.id)) : inputAppends(current, input);
 					const after = [...current.messages, ...next];
 					if (hasUnresolvedQuestion(after)) return current.messages;
-					const updates = sideConversationEntries({ messages: current.messages, sideChats: sideContext.snapshot(chatId) }, after);
+					const updates = sideConversationEntries({ messages: current.messages, sideChats: sideContext.snapshot(chatId).filter((thread) => !targetSectionId || thread.anchor.sourceType === "paper" || thread.sectionId === targetSectionId) }, after);
 					if (!updates.length) return current.messages;
 					const projected = [...current.messages, ...(input.type === "answer" || input.type === "retry-question" ? [...next, ...updates] : [...updates, ...next])];
 					const omitted = input.type === "retry" ? retryDrops(current.messages) : new Set<string>();
@@ -683,7 +683,7 @@ export async function handleChatInput(
 	const sideContextSnapshots = sideContext.snapshot(chatId);
 	const afterInput = [...record.messages, ...appends];
 	const sideQuestions = hasUnresolvedQuestion(afterInput) ? [] : sideConversationEntries({
-		messages: record.messages, sideChats: sideContextSnapshots,
+		messages: record.messages, sideChats: sideContextSnapshots.filter((thread) => !targetSectionId || thread.anchor.sourceType === "paper" || thread.sectionId === targetSectionId),
 	}, afterInput);
 	const withSideQuestions = input.type === "answer" || input.type === "retry-question" || input.type === "plugin-question-answer" ? [...appends, ...sideQuestions] : [...sideQuestions, ...appends];
 	const prospective = [...record.messages, ...withSideQuestions].filter((message) => !retryOmissions.has(message.id));
@@ -814,7 +814,7 @@ export async function handleChatInput(
 			// suffixes twice. Full disk history keeps the pre-compaction ledger.
 			const pending = live.filter((message) => message.role === "custom" && message.customType === "side-question" && !saved.has(message.id));
 			const history = [...current.messages, ...pending];
-			const updates = sideConversationEntries({ messages: history, sideChats: sideContext.snapshot(chatId) });
+			const updates = sideConversationEntries({ messages: history, sideChats: sideContext.snapshot(chatId).filter((thread) => !targetSectionId || thread.anchor.sourceType === "paper" || thread.sectionId === targetSectionId) });
 			if (updates.length && !fitsSideContext([...live, ...updates])) {
 				pendingSideBudgetError = sideBudgetError();
 				return []; // no delivery watermark for exchanges the model cannot receive

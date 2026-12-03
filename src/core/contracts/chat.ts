@@ -243,6 +243,8 @@ export interface SideChatMessage {
  * the shared floating/docked companion rather than inline windows. */
 export interface SideChatThread {
 	id: string;
+	/** Transcript threads in sectioned paper sessions belong to one section. */
+	sectionId?: string;
 	anchor: SideChatAnchor;
 	/** Saved open/closed state for this thread. */
 	open: boolean;

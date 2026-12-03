@@ -51,18 +51,22 @@ export function PaperSectionSwitcher({
 	runningSectionId,
 	canReread = false,
 	canReset = false,
+	canExport = false,
 	onSelectSection,
 	onRereadSection,
 	onResetSection,
+	onExportSection,
 }: {
 	entries: PaperDirectoryEntry[];
 	activeSectionId: string;
 	runningSectionId?: string | null;
 	canReread?: boolean;
 	canReset?: boolean;
+	canExport?: boolean;
 	onSelectSection: (sectionId: string) => void;
 	onRereadSection?: () => void;
 	onResetSection?: () => void;
+	onExportSection?: () => void;
 }) {
 	const [open, setOpen] = useState(false);
 	const [menuOpen, setMenuOpen] = useState(false);
@@ -171,7 +175,7 @@ export function PaperSectionSwitcher({
 						<span>下一节</span>
 						<ChevronRightIcon className="size-3" aria-hidden="true" />
 					</button>
-					{(onRereadSection || onResetSection) && (
+					{(onRereadSection || onResetSection || onExportSection) && (
 						<div className="relative">
 							<button
 								type="button"
@@ -191,6 +195,7 @@ export function PaperSectionSwitcher({
 									data-testid="paper-section-menu"
 									className="absolute right-0 top-full z-30 mt-1 w-36 rounded-md border border-border bg-popover p-1 shadow-md"
 								>
+									{onExportSection && <button type="button" data-testid="paper-section-export-button" disabled={!canExport} onClick={() => { setMenuOpen(false); onExportSection(); }} className="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-foreground hover:bg-muted disabled:cursor-not-allowed disabled:opacity-40">仅导出当前分节</button>}
 									{onRereadSection && (
 										<button
 											type="button"
