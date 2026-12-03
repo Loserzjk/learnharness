@@ -87,11 +87,15 @@ function readTextSlice(text: string, offset: number | undefined, limit: number |
  */
 export type ReadModel = Pick<Model<Api>, "input" | "inputLimits">;
 
+export interface ReadToolOptions {
+	onImageRead?: (resolvedAbsolutePath: string) => void;
+}
+
 /** One implementation for every learner-file reader. Bind the active model
  * per agent, rather than sharing mutable model state between conversations.
  * Home-relative paths, text slicing and the app's abort guard stay unchanged;
  * image detection/processing and its notes follow native Pi read behavior. */
-export function createReadTool(model?: ReadModel): AgentTool<typeof readInput> {
+export function createReadTool(model?: ReadModel, opts?: ReadToolOptions): AgentTool<typeof readInput> {
 	return {
 		name: "read",
 		label: "read",
@@ -104,10 +108,14 @@ export function createReadTool(model?: ReadModel): AgentTool<typeof readInput> {
 			if (mime) {
 				const processed = await processImage(buffer, mime, { resizeOptions: model?.inputLimits?.images?.resize });
 				signal?.throwIfAborted();
+				const modelSupportsImages = !model || model.input.includes("image");
+				if (processed.ok && modelSupportsImages) {
+					opts?.onImageRead?.(absolute);
+				}
 				const note = processed.ok
 					? [`Read image file [${processed.mimeType}]`, ...processed.hints]
 					: [`Read image file [${mime}]`, processed.message];
-				if (model && !model.input.includes("image")) {
+				if (!modelSupportsImages) {
 					note.push("[Current model does not support images. The image will be omitted from this request.]");
 				}
 				return {
