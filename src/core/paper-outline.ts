@@ -11,7 +11,16 @@
  *   records.
  */
 
-import type { ChatKind, PaperOutline, PaperOutlineSection, PaperSessionStatus } from "./contracts/chat.ts";
+import {
+	PAPER_OVERVIEW_SECTION_ID,
+	PAPER_SYNTHESIS_SECTION_ID,
+	type ChatKind,
+	type PaperOutline,
+	type PaperOutlineSection,
+	type PaperSectionThread,
+	type PaperSessionState,
+	type PaperSessionStatus,
+} from "./contracts/chat.ts";
 import type { LhMessage } from "./native-messages.ts";
 
 export type PaperSectionStatus = "current" | "visited" | "upcoming";
@@ -301,3 +310,246 @@ export function latestPaperOutline(messages: readonly PartsCarrier[]): PaperOutl
 	}
 	return null;
 }
+
+// ─── Section-threaded paper reading helpers (ADR 0006) ───────────────────────
+
+export function isPaperSectionThreadsEnabled(paper?: PaperSessionState | null): boolean {
+	return paper?.sectionMode === "threads";
+}
+
+/** Sections that have at least one child in `outline.sections` act solely as
+ *  non-clickable directory groups and never own an independent thread. */
+export function derivePaperParentSectionIds(outline?: PaperOutline | null): ReadonlySet<string> {
+	const parents = new Set<string>();
+	if (!outline) return parents;
+	for (const sec of outline.sections) {
+		if (sec.parentId) parents.add(sec.parentId);
+	}
+	return parents;
+}
+
+/** Leaf sections (childless top-level chapters + leaf subsections) map 1:1 to
+ *  clickable body/appendix section threads. */
+export function derivePaperLeafSections(outline?: PaperOutline | null): PaperOutlineSection[] {
+	if (!outline) return [];
+	const parents = derivePaperParentSectionIds(outline);
+	return outline.sections.filter((sec) => !parents.has(sec.id));
+}
+
+export function isPaperLeafSection(outline: PaperOutline | undefined, sectionId: string): boolean {
+	if (!outline) return false;
+	const parents = derivePaperParentSectionIds(outline);
+	return outline.sections.some((sec) => sec.id === sectionId && !parents.has(sec.id));
+}
+
+export function isValidPaperSectionId(paper: PaperSessionState | undefined, sectionId: string): boolean {
+	if (!paper) return false;
+	if (sectionId === PAPER_OVERVIEW_SECTION_ID || sectionId === PAPER_SYNTHESIS_SECTION_ID) return true;
+	if (isPaperLeafSection(paper.outline, sectionId)) return true;
+	return Boolean(paper.sections?.[sectionId]?.archived);
+}
+
+export function isWritablePaperSectionId(paper: PaperSessionState | undefined, sectionId: string): boolean {
+	if (!paper) return false;
+	if (sectionId === PAPER_OVERVIEW_SECTION_ID || sectionId === PAPER_SYNTHESIS_SECTION_ID) return true;
+	return isPaperLeafSection(paper.outline, sectionId);
+}
+
+export function initPaperSectionThreads(now = new Date().toISOString()): Record<string, PaperSectionThread> {
+	return {
+		[PAPER_OVERVIEW_SECTION_ID]: {
+			sectionId: PAPER_OVERVIEW_SECTION_ID,
+			messages: [],
+			updatedAt: now,
+		},
+		[PAPER_SYNTHESIS_SECTION_ID]: {
+			sectionId: PAPER_SYNTHESIS_SECTION_ID,
+			messages: [],
+			updatedAt: now,
+		},
+	};
+}
+
+/** Reconcile persisted section threads when `paper_set_outline` creates or
+ *  revises the reading roadmap: preserve existing leaf/reserved threads,
+ *  create empty threads for new leaf sections, and archive non-empty removed
+ *  or parent-converted sections rather than dropping history. */
+export function reconcilePaperSectionThreads(
+	existing: Record<string, PaperSectionThread> | undefined,
+	outline: PaperOutline,
+	previousOutline?: PaperOutline,
+	now = new Date().toISOString(),
+): Record<string, PaperSectionThread> {
+	const prev = existing ?? {};
+	const next: Record<string, PaperSectionThread> = {
+		[PAPER_OVERVIEW_SECTION_ID]: prev[PAPER_OVERVIEW_SECTION_ID] ?? {
+			sectionId: PAPER_OVERVIEW_SECTION_ID,
+			messages: [],
+			updatedAt: now,
+		},
+		[PAPER_SYNTHESIS_SECTION_ID]: prev[PAPER_SYNTHESIS_SECTION_ID] ?? {
+			sectionId: PAPER_SYNTHESIS_SECTION_ID,
+			messages: [],
+			updatedAt: now,
+		},
+	};
+
+	const leafSections = derivePaperLeafSections(outline);
+	const leafIds = new Set(leafSections.map((s) => s.id));
+	const prevOutlineById = new Map((previousOutline?.sections ?? []).map((s) => [s.id, s]));
+
+	for (const sec of leafSections) {
+		const existingThread = prev[sec.id];
+		if (existingThread) {
+			const { archived: _archived, ...rest } = existingThread;
+			next[sec.id] = {
+				...rest,
+				sectionId: sec.id,
+				title: sec.title,
+				pageStart: sec.pageStart,
+				pageEnd: sec.pageEnd,
+				source: sec.source,
+			};
+		} else {
+			next[sec.id] = {
+				sectionId: sec.id,
+				messages: [],
+				updatedAt: now,
+				title: sec.title,
+				pageStart: sec.pageStart,
+				pageEnd: sec.pageEnd,
+				source: sec.source,
+			};
+		}
+	}
+
+	for (const [id, thread] of Object.entries(prev)) {
+		if (id === PAPER_OVERVIEW_SECTION_ID || id === PAPER_SYNTHESIS_SECTION_ID || leafIds.has(id)) continue;
+		if (thread.messages.length === 0) continue;
+		const oldMeta = prevOutlineById.get(id);
+		next[id] = {
+			...thread,
+			archived: true,
+			title: thread.title ?? oldMeta?.title ?? id,
+			...(thread.pageStart !== undefined ? {} : oldMeta?.pageStart !== undefined ? { pageStart: oldMeta.pageStart } : {}),
+			...(thread.pageEnd !== undefined ? {} : oldMeta?.pageEnd !== undefined ? { pageEnd: oldMeta.pageEnd } : {}),
+			...(thread.source !== undefined ? {} : oldMeta?.source !== undefined ? { source: oldMeta.source } : {}),
+		};
+	}
+
+	return next;
+}
+
+export function deriveSectionThreadStatus(sectionId: string, thread?: PaperSectionThread): PaperSectionStatus {
+	if (!thread || thread.messages.length === 0) return "upcoming";
+	const errorCallIds = new Set<string>();
+	for (const m of thread.messages) {
+		if (m.role === "toolResult" && m.toolName === "paper_advance_section" && m.isError) {
+			errorCallIds.add(m.toolCallId);
+		}
+	}
+	for (const m of thread.messages) {
+		if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
+		for (const block of m.content) {
+			if (block.type !== "toolCall" || block.name !== "paper_advance_section") continue;
+			if (errorCallIds.has(block.id)) continue;
+			const args = block.arguments as { sectionId?: unknown; action?: unknown } | undefined;
+			if (args?.action === "complete" && (args.sectionId === sectionId || sectionId === PAPER_OVERVIEW_SECTION_ID || sectionId === PAPER_SYNTHESIS_SECTION_ID)) {
+				return "visited";
+			}
+		}
+	}
+	return "current";
+}
+
+export function resolveActivePaperSectionId(paper?: PaperSessionState | null): string {
+	if (!paper) return PAPER_OVERVIEW_SECTION_ID;
+	if (paper.activeSectionId && isValidPaperSectionId(paper, paper.activeSectionId)) {
+		return paper.activeSectionId;
+	}
+	const leafSections = derivePaperLeafSections(paper.outline);
+	for (const sec of leafSections) {
+		const status = deriveSectionThreadStatus(sec.id, paper.sections?.[sec.id]);
+		if (status === "current") return sec.id;
+	}
+	return PAPER_OVERVIEW_SECTION_ID;
+}
+
+export interface PaperDirectoryEntry {
+	id: string;
+	title: string;
+	depth: number;
+	kind: "overview" | "section" | "group" | "synthesis" | "archived";
+	clickable: boolean;
+	status: PaperSectionStatus;
+	pageStart?: number;
+	pageEnd?: number;
+	source?: "body" | "appendix";
+	parentTitle?: string;
+}
+
+export function derivePaperDirectoryEntries(
+	outline: PaperOutline | undefined,
+	paper: PaperSessionState | undefined,
+): PaperDirectoryEntry[] {
+	const sections = paper?.sections;
+	const entries: PaperDirectoryEntry[] = [
+		{
+			id: PAPER_OVERVIEW_SECTION_ID,
+			title: "全篇鸟瞰",
+			depth: 1,
+			kind: "overview",
+			clickable: true,
+			status: deriveSectionThreadStatus(PAPER_OVERVIEW_SECTION_ID, sections?.[PAPER_OVERVIEW_SECTION_ID]),
+		},
+	];
+
+	if (outline) {
+		const parents = derivePaperParentSectionIds(outline);
+		const byId = new Map(outline.sections.map((s) => [s.id, s]));
+		for (const sec of outline.sections) {
+			const isGroup = parents.has(sec.id);
+			entries.push({
+				id: sec.id,
+				title: sec.title,
+				depth: sec.depth,
+				kind: isGroup ? "group" : "section",
+				clickable: !isGroup,
+				status: isGroup ? "upcoming" : deriveSectionThreadStatus(sec.id, sections?.[sec.id]),
+				pageStart: sec.pageStart,
+				pageEnd: sec.pageEnd,
+				source: sec.source,
+				...(sec.parentId ? { parentTitle: byId.get(sec.parentId)?.title } : {}),
+			});
+		}
+	}
+
+	entries.push({
+		id: PAPER_SYNTHESIS_SECTION_ID,
+		title: "收尾复盘",
+		depth: 1,
+		kind: "synthesis",
+		clickable: true,
+		status: deriveSectionThreadStatus(PAPER_SYNTHESIS_SECTION_ID, sections?.[PAPER_SYNTHESIS_SECTION_ID]),
+	});
+
+	if (sections) {
+		for (const thread of Object.values(sections)) {
+			if (!thread.archived) continue;
+			entries.push({
+				id: thread.sectionId,
+				title: thread.title ?? thread.sectionId,
+				depth: 1,
+				kind: "archived",
+				clickable: true,
+				status: deriveSectionThreadStatus(thread.sectionId, thread),
+				pageStart: thread.pageStart,
+				pageEnd: thread.pageEnd,
+				source: thread.source,
+			});
+		}
+	}
+
+	return entries;
+}
+

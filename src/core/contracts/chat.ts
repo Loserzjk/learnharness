@@ -63,6 +63,27 @@ export interface PaperOutline {
 
 export type PaperSessionStatus = "pending" | "parsing" | "ready" | "error";
 
+export const PAPER_OVERVIEW_SECTION_ID = "overview" as const;
+export const PAPER_SYNTHESIS_SECTION_ID = "synthesis" as const;
+
+export interface PaperSectionDigest {
+	text: string;
+	source: "complete" | "fallback";
+	updatedAt: string;
+}
+
+export interface PaperSectionThread {
+	sectionId: string;
+	messages: LhMessage[];
+	updatedAt: string;
+	digest?: PaperSectionDigest;
+	archived?: boolean;
+	title?: string;
+	pageStart?: number;
+	pageEnd?: number;
+	source?: "body" | "appendix";
+}
+
 export interface PaperSessionState {
 	source: PaperSourceSpec;
 	status: PaperSessionStatus;
@@ -70,6 +91,12 @@ export interface PaperSessionState {
 	jobId?: string;
 	artifacts?: PaperArtifacts;
 	outline?: PaperOutline;
+	/** Section-threaded reading mode for newly created paper sessions. */
+	sectionMode?: "threads";
+	/** Currently active section thread id (defaults to "overview"). */
+	activeSectionId?: string;
+	/** Independent per-section conversation threads keyed by sectionId. */
+	sections?: Record<string, PaperSectionThread>;
 	/** On-demand paragraph translations keyed by paragraphId (`p1`, `p2`, ...). */
 	translations?: Record<string, string>;
 	/** Persisted figure index for external papers without a managed MinerU archive. */
@@ -254,6 +281,8 @@ export interface TurnUsage {
 	/** The assistant message the turn produced — provenance, keys this
 	 *  entry to the transcript (the block this turn "belongs" to). */
 	messageId: string;
+	/** Optional section thread id when produced inside a sectioned paper session. */
+	sectionId?: string;
 	at: string;
 	/** The model that ran the turn, provider-qualified ("provider:id")
 	 * for key-independent Pi catalog lookup at read time. */

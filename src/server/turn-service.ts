@@ -62,10 +62,14 @@ export function persistTurn(
 	baseCount: number,
 	turnMessages: readonly AgentMessage[],
 	isAborted: boolean,
+	sectionId?: string,
 ): LhMessage[] {
 	try {
 		const record = chatStore.getChat(chatId);
-		if (!record) throw new Error(`Chat not found: ${chatId}`);
+		if (!record) throw new Error(`Chat not found: ${idOrChat(chatId)}`);
+		const baseMessages = sectionId
+			? (record.paper?.sections?.[sectionId]?.messages ?? [])
+			: record.messages;
 		const stamped: LhMessage[] = [];
 		for (const m of turnMessages.slice(baseCount)) {
 			const message = m as LhMessage;
@@ -80,16 +84,25 @@ export function persistTurn(
 			stamped.push(message.id ? message : ({ ...message, id: newMessageId() } as LhMessage));
 		}
 		const tree = record.tree;
-		const blocks = planBlocksFor(record.messages, stamped, tree, [
-			...record.messages,
+		const blocks = planBlocksFor(baseMessages, stamped, tree, [
+			...baseMessages,
 			...stamped,
 		]);
-		chatStore.saveMessages(chatId, [...record.messages, ...stamped, ...blocks]);
+		const nextMessages = [...baseMessages, ...stamped, ...blocks];
+		if (sectionId && chatStore.saveSectionMessages) {
+			chatStore.saveSectionMessages(chatId, sectionId, nextMessages);
+		} else {
+			chatStore.saveMessages(chatId, nextMessages);
+		}
 		return stamped;
 	} catch (err) {
 		console.error(`[chat ${chatId}] persist failed:`, err, { isAborted });
 		throw new TurnPersistenceError(err);
 	}
+}
+
+function idOrChat(chatId: string): string {
+	return chatId;
 }
 
 /**

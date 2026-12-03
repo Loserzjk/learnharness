@@ -1,7 +1,15 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { PATHS } from "../../config.ts";
-import { isMineruPdfPath, isValidMineruCacheKey, type ChatRecord, type PaperSessionState, type PaperSourceSpec } from "../core/index.ts";
+import {
+	PAPER_OVERVIEW_SECTION_ID,
+	initPaperSectionThreads,
+	isMineruPdfPath,
+	isValidMineruCacheKey,
+	type ChatRecord,
+	type PaperSessionState,
+	type PaperSourceSpec,
+} from "../core/index.ts";
 import { inspectMineruPathCache, resolveMineruArchiveArtifacts } from "../agent/subagents/mineru.ts";
 import { abortPreparseJob, getMineruPreparseManager } from "../agent/subagents/mineru-preparse.ts";
 import { resolveSourcePath } from "../agent/tools/fs-shared.ts";
@@ -248,7 +256,24 @@ async function resolveExternalDirCreation(resolvedDir: string): Promise<PaperCre
 	);
 }
 
+function withInitialSectionThreads(res: PaperCreationResolution): PaperCreationResolution {
+	if (!res.ok) return res;
+	return {
+		...res,
+		paper: {
+			...res.paper,
+			sectionMode: "threads",
+			activeSectionId: PAPER_OVERVIEW_SECTION_ID,
+			sections: initPaperSectionThreads(),
+		},
+	};
+}
+
 export async function resolvePaperCreation(rawPaper: unknown): Promise<PaperCreationResolution> {
+	return withInitialSectionThreads(await resolvePaperCreationInner(rawPaper));
+}
+
+async function resolvePaperCreationInner(rawPaper: unknown): Promise<PaperCreationResolution> {
 	if (!rawPaper || typeof rawPaper !== "object") {
 		return { ok: false, status: 400, error: "A paper session requires a main paper selection." };
 	}
@@ -389,7 +414,13 @@ export async function syncPaperSessionState(chatId: string): Promise<ChatRecord 
 	if (job?.status === "completed" && job.cacheKey) {
 		const resolved = await resolveCacheKeyCreation(job.cacheKey, record.paper.source);
 		if (resolved.ok) {
-			stores.chatStore.savePaperState(chatId, { ...resolved.paper, jobId: job.id });
+			stores.chatStore.savePaperState(chatId, {
+				...resolved.paper,
+				jobId: job.id,
+				...(record.paper.sectionMode ? { sectionMode: record.paper.sectionMode } : {}),
+				...(record.paper.activeSectionId ? { activeSectionId: record.paper.activeSectionId } : {}),
+				...(record.paper.sections ? { sections: record.paper.sections } : {}),
+			});
 			return stores.chatStore.getChat(chatId);
 		}
 		stores.chatStore.savePaperState(chatId, {

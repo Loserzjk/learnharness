@@ -82,6 +82,11 @@ import {
 } from "../core/input-events.ts";
 import { steerDelivered } from "../core/contracts.ts";
 import type {CallUsage} from "../core/contracts.ts";
+import {
+	isPaperSectionThreadsEnabled,
+	isWritablePaperSectionId,
+	resolveActivePaperSectionId,
+} from "../core/paper-outline.ts";
 
 /**
  * One chat turn over the server-owned native record. Framework-free (plain
@@ -215,7 +220,7 @@ export async function handleChatRequest(
 	buildAgent?: (opts: AgentBuildOptions & { teaching: boolean }) => TeachingAgent,
 	sideContext: Pick<SideChatService, "snapshot"> = sideChats,
 ): Promise<Response> {
-	let body: { chatId?: unknown; input?: unknown };
+	let body: { chatId?: unknown; input?: unknown; sectionId?: unknown };
 	try {
 		body = await req.json();
 	} catch {
@@ -223,6 +228,7 @@ export async function handleChatRequest(
 	}
 	const chatId = typeof body.chatId === "string" ? body.chatId : "";
 	if (!chatId) return Response.json({ error: "Unknown chat" }, { status: 404 });
+	const sectionId = typeof body.sectionId === "string" && body.sectionId.trim() ? body.sectionId.trim() : undefined;
 	let input: TurnInput;
 	try {
 		input = parseChatInput(body.input);
@@ -232,7 +238,7 @@ export async function handleChatRequest(
 		}
 		throw err;
 	}
-	return handleChatInput(chatId, input, buildAgent, sideContext);
+	return handleChatInput(chatId, input, buildAgent, sideContext, sectionId);
 }
 
 /**
@@ -245,13 +251,33 @@ export async function handleChatInput(
 	input: TurnInput,
 	buildAgent?: (opts: AgentBuildOptions & { teaching: boolean }) => TeachingAgent,
 	sideContext: Pick<SideChatService, "snapshot"> = sideChats,
+	requestedSectionId?: string,
 ): Promise<Response> {
 	await reconcilePluginQuestionCompatibility(stores.chatStore, chatId);
 	const initialRecord = stores.chatStore.getChat(chatId);
 	if (!initialRecord) {
 		return Response.json({ error: "Unknown chat" }, { status: 404 });
 	}
-	let record = initialRecord;
+	const targetSectionId =
+		initialRecord.kind === "paper" && isPaperSectionThreadsEnabled(initialRecord.paper)
+			? (requestedSectionId || (input.type === "paper-jump" ? input.sectionId : resolveActivePaperSectionId(initialRecord.paper)))
+			: undefined;
+	if (targetSectionId && !isWritablePaperSectionId(initialRecord.paper, targetSectionId)) {
+		return Response.json(
+			{ error: `Invalid or read-only paper sectionId: ${targetSectionId}` },
+			{ status: 400 },
+		);
+	}
+	const sectionScopedRecord = <T extends { messages: LhMessage[]; paper?: typeof initialRecord.paper }>(rec: T): T =>
+		targetSectionId ? { ...rec, messages: rec.paper?.sections?.[targetSectionId]?.messages ?? [] } : rec;
+	const saveTargetMessages = (messages: LhMessage[]) => {
+		if (targetSectionId && stores.chatStore.saveSectionMessages) {
+			stores.chatStore.saveSectionMessages(chatId, targetSectionId, messages);
+		} else {
+			stores.chatStore.saveMessages(chatId, messages);
+		}
+	};
+	let record = sectionScopedRecord(initialRecord);
 
 	const capturedSession = { createdAt: record.createdAt, kind: record.kind };
 	const freshSubmission = input.type === "text" || input.type === "thinking" || input.type === "answer" || input.type === "plugin-question-answer" || input.type === "plugin-problem-submission";
@@ -315,7 +341,8 @@ export async function handleChatInput(
 	// resolution (jobs/extraction gate per-need on their own tiers).
 	const effective = effectiveSettings();
 	if (record.kind === "paper") {
-		record = (await syncPaperSessionState(chatId)) ?? record;
+		const synced = (await syncPaperSessionState(chatId)) ?? record;
+		record = sectionScopedRecord(synced);
 		if (record.paper?.status === "parsing") {
 			return Response.json(
 				{ error: "Main paper is still being parsed by MinerU. Please wait for parsing to finish or cancel it." },
@@ -483,7 +510,7 @@ export async function handleChatInput(
 	}
 	const compactedRecord = stores.chatStore.getChat(chatId);
 	if (!compactedRecord) return Response.json({ error: "Unknown chat" }, { status: 404 });
-	record = compactedRecord;
+	record = sectionScopedRecord(compactedRecord);
 	// Final admission seam: every image/preflight await is over. Resolve via
 	// the SAME conversation chain, never a parallel role catalog. No await
 	// may intervene before the save-only write or beginTurn/write below.
@@ -564,7 +591,7 @@ export async function handleChatInput(
 				// No captured history may be written after asynchronous plugin processing.
 				const current = stores.chatStore.getChat(chatId);
 				if (!current || !preparation.isCurrent()) return staleSubmission();
-				record = current;
+				record = sectionScopedRecord(current);
 				// Admission pins this submission's model/provider. Later picker
 				// changes apply to the next request, not to this accepted work.
 				if (!submissionIsCurrent(false)) return staleSubmission();
@@ -593,7 +620,7 @@ export async function handleChatInput(
 	// the composer gates), so adjacency holds by construction.
 	if ((input.type === "answer" || input.type === "plugin-question-answer") && hasUnresolvedQuestion([...record.messages, ...appends])) {
 		const merged = [...record.messages, ...appends];
-		try { stores.chatStore.saveMessages(chatId, merged); inputSaved = true; }
+		try { saveTargetMessages(merged); inputSaved = true; }
 		catch (err) {
 			console.error(`[chat ${chatId}] write-ahead persist failed:`, err);
 			return new Response("Your input could not be saved. Please try again.", { status: 500 });
@@ -648,7 +675,7 @@ export async function handleChatInput(
 	let persistBaseCount = stagedAutomatic ? record.messages.length : agentMessages.length;
 	try {
 		if (!stagedAutomatic) {
-			stores.chatStore.saveMessages(chatId, merged);
+			saveTargetMessages(merged);
 			inputSaved = true;
 		}
 	} catch (err) {
@@ -711,7 +738,7 @@ export async function handleChatInput(
 		purpose: callPurpose,
 		scopeCurrent: (scope) => connectionScopeCurrent(conversation.provider, scope),
 		commitStaged: () => {
-			stores.chatStore.saveMessages(chatId, merged);
+			saveTargetMessages(merged);
 			persistBaseCount = merged.length;
 			noteSteersDurable(chatId, merged);
 		},
@@ -921,8 +948,9 @@ export async function handleChatInput(
 				// Unadmitted reference entries cannot become delivery watermarks
 				// merely because a local/provider refusal settled the running turn.
 				const admittedMessages = turnMessages.filter((message) => !tentativeSideIds.has((message as LhMessage).id) || admittedSideIds.has((message as LhMessage).id));
-				const stamped = persistTurn(stores.chatStore, chatId, persistBaseCount, admittedMessages, isAborted);
-				noteSteersDurable(chatId, stores.chatStore.getChat(chatId)?.messages ?? stamped);
+				const stamped = persistTurn(stores.chatStore, chatId, persistBaseCount, admittedMessages, isAborted, targetSectionId);
+				const updatedChat = stores.chatStore.getChat(chatId);
+				noteSteersDurable(chatId, (targetSectionId ? updatedChat?.paper?.sections?.[targetSectionId]?.messages : updatedChat?.messages) ?? stamped);
 				// usage log append (idempotent per turn id) — the stats bar
 				// refolds this on the client after the turn settles. The
 				// provenance message is the turn's FIRST new assistant message.
@@ -931,6 +959,7 @@ export async function handleChatInput(
 					stores.chatStore.appendTurnUsage(chatId, {
 						id: turnUsageId,
 						messageId: response.id,
+						...(targetSectionId ? { sectionId: targetSectionId } : {}),
 						at: new Date().toISOString(),
 						model: modelId,
 						steps,

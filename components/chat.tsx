@@ -53,16 +53,22 @@ import { StatsBar } from "@/components/stats-bar";
 import { useServerEvent, useServerResync } from "@/components/server-events";
 import { PaperStatusBanner } from "@/components/paper-status-banner";
 import { PaperWorkbench } from "@/components/paper-workbench";
+import { PaperSectionSwitcher } from "@/components/paper-section-switcher";
+import { PaperSectionEmptyState } from "@/components/paper-section-empty-state";
 import type { SelectedPaper } from "@/components/paper-picker";
 import {
+	PAPER_OVERVIEW_SECTION_ID,
 	isProviderKeyRefusal,
 	firstSourceTextParts,
 	cliContextWindowOf,
+	derivePaperDirectoryEntries,
 	derivePaperOutlineStatuses,
 	derivePaperSectionMessageIds,
 	isPaperContinueReady,
+	isPaperSectionThreadsEnabled,
 	latestPaperOutline,
 	messageAnchorId,
+	resolveActivePaperSectionId,
 	sideEntryPoints,
 	sideSegmentId,
 	textPartMessageId,
@@ -378,7 +384,7 @@ export function Chat({
 	// (core/view.ts projectView); sends are ONE explicit input event each
 	// ({chatId, input} — the stash indirection died with the SDK), and the
 	// turn stream is the VERBATIM AgentEvent passthrough the server emits.
-	const { canonicalMessages, reconciliation, reconcile, pluginQuestionAvailability, pluginQuestionDraft, pluginProblemAvailability, pluginProblemDraft, dismissPluginQuestion, readRecord, readStats, messages, nativeMessages, hasConfirmedConversation, contextTokens, send, continueIfOwed, steer, steerQueue, submitAnswer, dismissQuestion, dismissProblem, questionDraft, saveQuestionDraft, status, evaluating, error, stop, clearError, resumeStream, setReattachSettled } =
+	const { canonicalMessages, reconciliation, reconcile, pluginQuestionAvailability, pluginQuestionDraft, pluginProblemAvailability, pluginProblemDraft, dismissPluginQuestion, readRecord, readStats, messages, nativeMessages, hasConfirmedConversation, contextTokens, send, continueIfOwed, steer, steerQueue, submitAnswer, dismissQuestion, dismissProblem, questionDraft, saveQuestionDraft, status, evaluating, error, stop, clearError, resumeStream, setReattachSettled, setActiveSectionId, switchSectionMessages } =
 		useChatSession({ chatId, initialMessages, initialError, initiallyInFlight });
 
 	const controller = useOptionalInteractionLayers();
@@ -1339,6 +1345,36 @@ export function Chat({
 		() => (kind === "paper" ? (latestPaperOutline(messages) ?? paperState?.outline ?? null) : null),
 		[kind, messages, paperState?.outline],
 	);
+	const sectionThreadsEnabled = kind === "paper" && isPaperSectionThreadsEnabled(paperState);
+	const activePaperSectionId = useMemo(
+		() => (sectionThreadsEnabled ? resolveActivePaperSectionId(paperState) : undefined),
+		[sectionThreadsEnabled, paperState],
+	);
+	useEffect(() => {
+		setActiveSectionId(activePaperSectionId);
+	}, [activePaperSectionId, setActiveSectionId]);
+	const paperDirectoryEntries = useMemo(
+		() => (sectionThreadsEnabled ? derivePaperDirectoryEntries(paperOutline ?? undefined, paperState) : []),
+		[sectionThreadsEnabled, paperOutline, paperState],
+	);
+	const activePaperDirectoryEntry = useMemo(
+		() => (activePaperSectionId ? paperDirectoryEntries.find((e) => e.id === activePaperSectionId) : undefined),
+		[activePaperSectionId, paperDirectoryEntries],
+	);
+	const selectPaperSection = useCallback(
+		(sectionId: string) => {
+			if (!sectionThreadsEnabled || !paperState) return;
+			const nextMessages = paperState.sections?.[sectionId]?.messages ?? [];
+			setPaperState((prev) => (prev ? { ...prev, activeSectionId: sectionId } : prev));
+			switchSectionMessages(sectionId, nextMessages);
+			void fetch(`/api/chats/${encodeURIComponent(chatId)}/paper`, {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ activeSectionId: sectionId }),
+			}).catch(() => {});
+		},
+		[chatId, paperState, sectionThreadsEnabled, switchSectionMessages],
+	);
 	const paperOutlineStatuses = useMemo(
 		() => (paperOutline ? derivePaperOutlineStatuses(paperOutline, messages) : null),
 		[paperOutline, messages],
@@ -1482,6 +1518,7 @@ export function Chat({
 		// branch — the re-fire-on-dep-churn wart, fixed S3).
 		prevStatusRef.current = status;
 		if (!transitioned) return;
+		if (kind === "paper") void refreshPaperState();
 		// immediate: turns-only refetch — the stats bar updates even while
 		// the server's persist/endTurn lags the client by milliseconds
 		void syncTurns();
@@ -1935,6 +1972,13 @@ export function Chat({
 				{(() => {
 					const conversationNode = (
 						<Conversation className="h-full min-w-0 flex-1" initial="instant" contextRef={scrollContextRef}>
+					{sectionThreadsEnabled && paperState?.status === "ready" && activePaperSectionId && (
+						<PaperSectionSwitcher
+							entries={paperDirectoryEntries}
+							activeSectionId={activePaperSectionId}
+							onSelectSection={selectPaperSection}
+						/>
+					)}
 					<SessionMessageNavigation />
 					<TranscriptElementReporter onElement={setTranscriptElement} />
 					<ConversationContent className="min-h-full gap-0 p-0">
@@ -1958,10 +2002,21 @@ export function Chat({
 								/>
 							)}
 							{messages.length === 0 && !busy && (
-								<ConversationEmptyState
-									title="New session"
-									description="The teacher will open by probing what you already know."
-								/>
+								sectionThreadsEnabled &&
+								paperState?.status === "ready" &&
+								activePaperDirectoryEntry &&
+								activePaperDirectoryEntry.id !== PAPER_OVERVIEW_SECTION_ID ? (
+									<PaperSectionEmptyState
+										entry={activePaperDirectoryEntry}
+										busy={busy}
+										onStart={() => void send({ type: "paper-jump", sectionId: activePaperDirectoryEntry.id })}
+									/>
+								) : (
+									<ConversationEmptyState
+										title="New session"
+										description="The teacher will open by probing what you already know."
+									/>
+								)
 							)}
 
 							{messages.map((m, mi) =>

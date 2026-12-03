@@ -94,6 +94,10 @@ function listChats(): ChatSummary[] {
 				// zero-back-compat wipe makes these "corrupt") must not blank the
 				// whole sidebar — same isolation getChat's per-file catch gives.
 				try {
+					const effectiveMessages =
+						paper?.sectionMode === "threads" && paper.sections
+							? Object.values(paper.sections).flatMap((s) => s.messages)
+							: messages;
 					return {
 						// turns and extractions stay out of the list payload (list =
 						// summaries; usage aggregates ride the full record, the picker
@@ -102,7 +106,7 @@ function listChats(): ChatSummary[] {
 						// Normalized kind: absent record field reads as teach.
 						kind: summary.kind ?? "teach",
 						...(paper ? { paperStatus: paper.status } : {}),
-						messageCount: messages.length,
+						messageCount: effectiveMessages.length,
 						// Record-derived status for the session picker: phase from the
 						// transcript's explicit events (probe_done concluded / verdict
 						// accepted — docs/archive/probe-teach-split.md §4), pending question
@@ -110,12 +114,12 @@ function listChats(): ChatSummary[] {
 						// the NATIVE record (core/phases.ts phaseAt3Lh +
 						// native-messages.ts danglingQuestionOf). Liveness (busy) is
 						// NOT record-derived — the API route merges it (ChatListItem).
-						phase: phaseAt3Lh(messages),
-						pendingQuestion: danglingQuestionOf(messages) !== null,
+						phase: phaseAt3Lh(effectiveMessages),
+						pendingQuestion: danglingQuestionOf(effectiveMessages) !== null,
 						// Practice: a posed problem with no conclude (the sidebar's
 						// "Problem waiting"); false on teaching sessions, which
 						// have no problem tool.
-						pendingProblem: activeProblemOf(messages) !== null,
+						pendingProblem: activeProblemOf(effectiveMessages) !== null,
 					};
 				} catch (err) {
 					console.error(`[chat ${summary.id}] summary projection failed:`, err);
@@ -139,6 +143,30 @@ function saveMessages(id: string, messages: LhMessage[]): void {
 	// so input + updates commit together without mutating thread history.
 	record.messages = messages;
 	record.updatedAt = new Date().toISOString();
+	writeChat(record);
+}
+
+function saveSectionMessages(id: string, sectionId: string, messages: LhMessage[]): void {
+	const record = getChat(id);
+	if (!record) throw new Error(`Chat not found: ${id}`);
+	if (!record.paper) throw new Error(`Paper state missing on chat: ${id}`);
+	const now = new Date().toISOString();
+	const prevSections = record.paper.sections ?? {};
+	const existing = prevSections[sectionId];
+	record.paper = {
+		...record.paper,
+		activeSectionId: sectionId,
+		sections: {
+			...prevSections,
+			[sectionId]: {
+				...(existing ?? { sectionId }),
+				sectionId,
+				messages,
+				updatedAt: now,
+			},
+		},
+	};
+	record.updatedAt = now;
 	writeChat(record);
 }
 
@@ -284,6 +312,7 @@ export const chatStore: ChatStore = {
 	getChat,
 	listChats,
 	saveMessages,
+	saveSectionMessages,
 	saveImageSnapshot,
 	saveTree,
 	savePaperState,
