@@ -1,8 +1,9 @@
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
+import { LH_VISUAL_KIT_CSS, LH_VISUAL_KIT_JS } from "../core/lh-visual-kit.ts";
 
-export type VisualKitId = "elk" | "echarts" | "katex" | "math-plot";
+export type VisualKitId = "elk" | "mermaid" | "echarts" | "katex" | "math-plot" | "lh-visual-kit";
 
 export interface OfflineKitManifest {
 	id: VisualKitId;
@@ -24,6 +25,12 @@ const KIT_MANIFESTS: Record<VisualKitId, OfflineKitManifest> = {
 		description: "Deterministic layered architecture and flowchart layout engine.",
 		offlineOnly: true,
 	},
+	mermaid: {
+		id: "mermaid",
+		name: "Mermaid",
+		description: "Declarative flowcharts, sequence diagrams, and state machines.",
+		offlineOnly: true,
+	},
 	echarts: {
 		id: "echarts",
 		name: "Apache ECharts",
@@ -40,6 +47,12 @@ const KIT_MANIFESTS: Record<VisualKitId, OfflineKitManifest> = {
 		id: "math-plot",
 		name: "LH Math Plot",
 		description: "Deterministic coordinate system, function curves, tangents, vectors, and shaded area SVG primitives.",
+		offlineOnly: true,
+	},
+	"lh-visual-kit": {
+		id: "lh-visual-kit",
+		name: "LH Visual Kit",
+		description: "Lightweight responsive interactive shell, sliders, toggles, steppers, play/pause, legend, HiDPI canvas/SVG coords, and native theme sync.",
 		offlineOnly: true,
 	},
 };
@@ -83,6 +96,9 @@ export function resolveOfflineKitBundle(id: VisualKitId): OfflineKitBundle {
 	if (id === "echarts") {
 		const js = fs.readFileSync(resolvePackageFile("echarts/dist/echarts.min.js"), "utf8");
 		bundle = { id, js };
+	} else if (id === "mermaid") {
+		const js = fs.readFileSync(resolvePackageFile("mermaid/dist/mermaid.min.js"), "utf8");
+		bundle = { id, js };
 	} else if (id === "katex") {
 		const js = fs.readFileSync(resolvePackageFile("katex/dist/katex.min.js"), "utf8");
 		const css = buildInlineKatexCss(resolvePackageFile("katex/dist/katex.min.css"));
@@ -90,10 +106,23 @@ export function resolveOfflineKitBundle(id: VisualKitId): OfflineKitBundle {
 	} else if (id === "elk") {
 		const js = fs.readFileSync(resolvePackageFile("elkjs/lib/elk.bundled.js"), "utf8");
 		bundle = { id, js };
+	} else if (id === "lh-visual-kit") {
+		bundle = { id, js: LH_VISUAL_KIT_JS, css: LH_VISUAL_KIT_CSS };
 	} else {
 		bundle = { id: "math-plot", js: "" };
 	}
 
 	bundleCache.set(id, bundle);
 	return bundle;
+}
+
+export function resolveOfflineKitBundles(kits?: readonly VisualKitId[]): Partial<Record<VisualKitId, OfflineKitBundle>> {
+	const out: Partial<Record<VisualKitId, OfflineKitBundle>> = {};
+	if (!kits) return out;
+	for (const id of kits) {
+		if (id in KIT_MANIFESTS && !out[id]) {
+			out[id] = resolveOfflineKitBundle(id);
+		}
+	}
+	return out;
 }
