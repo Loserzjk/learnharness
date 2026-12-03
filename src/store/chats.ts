@@ -155,7 +155,6 @@ function saveSectionMessages(id: string, sectionId: string, messages: LhMessage[
 	const existing = prevSections[sectionId];
 	record.paper = {
 		...record.paper,
-		activeSectionId: sectionId,
 		sections: {
 			...prevSections,
 			[sectionId]: {

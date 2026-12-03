@@ -71,9 +71,12 @@ import { pluginQuestionLedgerFor } from "../../agent/plugin-question-tools.ts";
 export type TurnWireEvent =
 	| AgentEvent
 	| { type: "message_update"; message: AgentMessage }
+	| { type: "turn-meta"; runningSectionId: string }
 	| { type: "error"; errorText: string };
 
 export interface PiTurnSpec {
+	/** Optional section id for section-threaded paper turns. */
+	sectionId?: string;
 	/** Fresh reference cargo for an already-selected native run, including
 	 * an admission-recovery run. This hook never schedules a run itself. */
 	beforeCycle?: () => void;
@@ -144,7 +147,9 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 	// CONTENT (settled messages + one snapshot per streaming message), not
 	// by chunk count — the quadratic blowup that froze parallel sessions is
 	// structurally impossible now. The log dies with the turn at settle.
-	const log: TurnWireEvent[] = [];
+	const log: TurnWireEvent[] = spec.sectionId
+		? [{ type: "turn-meta", runningSectionId: spec.sectionId }]
+		: [];
 	// Live-update slots: coalesce key → log index of the retained update.
 	// One assistant message streams at a time (pi's strict per-step
 	// start → updates → end ordering), so messages share one slot; parallel
