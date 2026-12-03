@@ -154,3 +154,43 @@ export function sameSessionRange(range: Range, identity: SessionRangeIdentity | 
 	return !!identity && range.startContainer === identity.start && range.startOffset === identity.startOffset
 		&& range.endContainer === identity.end && range.endOffset === identity.endOffset;
 }
+
+/** Resolve a result against its surrounding text instead of assuming that the
+ * indexed transcript and rendered UI contain the same number of matches. */
+export function bestSessionRangeIndex(ranges: readonly Range[], snippet: string, matchStart: number, matchEnd: number, messageId?: string, contextOccurrence = 0): number {
+	const before = snippet.slice(0, matchStart).replace(/^\u2026/, "").replace(/\s+/g, " ").toLowerCase();
+	const after = snippet.slice(matchEnd).replace(/\u2026$/, "").replace(/\s+/g, " ").toLowerCase();
+	let best = -1;
+	let bestScore = -1;
+	let tied = 0;
+	const sourceRanges = messageId ? ranges.filter((range) => range.startContainer.parentElement?.closest("[data-source-message-id]")?.getAttribute("data-source-message-id") === messageId) : [];
+	const candidates = sourceRanges.length ? sourceRanges : ranges;
+	for (let i = 0; i < candidates.length; i++) {
+		const range = candidates[i]!;
+		let candidateScore = -1;
+		let element = range.startContainer.parentElement;
+		for (let depth = 0; element && depth < 5; depth++, element = element.parentElement) {
+			let preceding = "";
+			let following = "";
+			let found = false;
+			const walk = (node: Node) => {
+				if (node.nodeType === 3) {
+					const text = node.textContent ?? "";
+					if (node === range.startContainer) { preceding += text.slice(0, range.startOffset); following += text.slice(range.endContainer === node ? range.endOffset : range.startOffset); found = true; }
+					else if (found) following += text; else preceding += text;
+				} else for (const child of node.childNodes) walk(child);
+			};
+			walk(element);
+			preceding = preceding.replace(/\s+/g, " ").toLowerCase();
+			following = following.replace(/\s+/g, " ").toLowerCase();
+			let score = 0;
+			while (score < before.length && score < preceding.length && before[before.length - 1 - score] === preceding[preceding.length - 1 - score]) score++;
+			let tail = 0;
+			while (tail < after.length && tail < following.length && after[tail] === following[tail]) tail++;
+			candidateScore = Math.max(candidateScore, score + tail);
+		}
+		if (candidateScore > bestScore) { bestScore = candidateScore; best = ranges.indexOf(range); tied = 1; }
+		else if (candidateScore === bestScore && tied++ <= contextOccurrence) best = ranges.indexOf(range);
+	}
+	return best;
+}

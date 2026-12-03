@@ -258,7 +258,7 @@ const paperRenderPageInput = Type.Object({
 });
 
 const paperOutlineSectionInput = Type.Object({
-	id: Type.String({ minLength: 1, description: "Stable section slug (e.g. 'abstract', '1-intro', '2-1-attention')." }),
+	id: Type.String({ minLength: 1, description: "Stable section slug (e.g. 'abstract', '1-intro', '2-1-attention'). In section-threaded papers, 'overview' and 'synthesis' are reserved." }),
 	title: Type.String({ minLength: 1, description: "Section title." }),
 	depth: Type.Integer({ minimum: 1, maximum: 6, description: "1-based heading depth (1 = top-level section, 2 = subsection, etc.)." }),
 	parentId: Type.Optional(Type.String({ description: "Optional parent section id in this outline." })),
@@ -878,6 +878,10 @@ export function createPaperTools(
 			}
 			try {
 				const outline = createPaperOutline(sections as PaperOutlineSection[], record.paper.outline?.version ?? 0);
+				if (isPaperSectionThreadsEnabled(record.paper)) {
+					const reserved = outline.sections.find((section) => section.id === PAPER_OVERVIEW_SECTION_ID || section.id === PAPER_SYNTHESIS_SECTION_ID);
+					if (reserved) throw new PaperOutlineError(`Section id "${reserved.id}" is reserved for a fixed paper section. Choose another id.`);
+				}
 				const nextPaper = isPaperSectionThreadsEnabled(record.paper)
 					? {
 							...record.paper,
