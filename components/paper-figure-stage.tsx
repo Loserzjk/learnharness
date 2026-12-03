@@ -140,8 +140,6 @@ interface PaperFigureStageProps {
 	queuedNotice: string | null;
 	onDismissNotice: () => void;
 	boundsRef: React.RefObject<HTMLElement | null>;
-	zIndex?: number;
-	onBringToFront?: () => void;
 	hasPdf?: boolean;
 	onViewPdfPage?: (page: number) => void;
 	onEditFigure?: (patch: PaperFigurePatchPayload) => Promise<void>;
@@ -159,15 +157,12 @@ export function PaperFigureStage({
 	queuedNotice,
 	onDismissNotice,
 	boundsRef,
-	zIndex,
-	onBringToFront,
 	hasPdf,
 	onViewPdfPage,
 	onEditFigure,
 }: PaperFigureStageProps) {
 	const controller = useOptionalInteractionLayers();
 	const coordinatedZIndex = useFloatingOverlayZIndex("figure-stage");
-	const effectiveZIndex = zIndex ?? coordinatedZIndex;
 	const [editingStageFigure, setEditingStageFigure] = useState(false);
 
 	useEffect(() => {
@@ -353,7 +348,6 @@ export function PaperFigureStage({
 			if (event.button !== 0 || maximized) return;
 			if ((event.target as Element).closest("button, input, textarea, select, a")) return;
 			event.preventDefault();
-			onBringToFront?.();
 			const currentBounds = measureWorkbenchBounds(boundsRef.current);
 			const start = fitFigureStageFrame(frameRef.current, currentBounds);
 			const dx = event.clientX - start.x;
@@ -367,7 +361,7 @@ export function PaperFigureStage({
 				return { ...start, x: pos.x, y: pos.y };
 			});
 		},
-		[boundsRef, maximized, onBringToFront, trackPointer],
+		[boundsRef, maximized, trackPointer],
 	);
 
 	const startWindowResize = useCallback(
@@ -375,7 +369,6 @@ export function PaperFigureStage({
 			if (event.button !== 0 || maximized) return;
 			event.preventDefault();
 			event.stopPropagation();
-			onBringToFront?.();
 			const currentBounds = measureWorkbenchBounds(boundsRef.current);
 			const start = fitFigureStageFrame(frameRef.current, currentBounds);
 			const origin = { x: event.clientX, y: event.clientY };
@@ -388,7 +381,7 @@ export function PaperFigureStage({
 				),
 			);
 		},
-		[boundsRef, maximized, onBringToFront, trackPointer],
+		[boundsRef, maximized, trackPointer],
 	);
 
 	useEffect(() => {
@@ -425,7 +418,6 @@ export function PaperFigureStage({
 			aria-label="图表对照台"
 			onPointerDownCapture={() => {
 				bringFloatingOverlayToFront("figure-stage");
-				onBringToFront?.();
 			}}
 			style={{
 				position: "absolute",
@@ -433,7 +425,7 @@ export function PaperFigureStage({
 				top: activeFrame.y,
 				width: activeFrame.width,
 				height: activeFrame.height,
-				zIndex: effectiveZIndex,
+				zIndex: coordinatedZIndex,
 			}}
 			className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-border/80 bg-background/95 shadow-xl backdrop-blur-md"
 		>

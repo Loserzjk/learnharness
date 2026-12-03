@@ -816,16 +816,20 @@ export function PaperWorkbench({
 		[doc?.hasPdf, doc?.paragraphs],
 	);
 
+	const pulseParagraph = useCallback((index: number) => {
+		setFollowState("following");
+		setActiveParagraphRange({ start: index, end: index });
+		setPulsingRange({ start: index, end: index });
+		if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
+		pulseTimerRef.current = setTimeout(() => {
+			if (mountedRef.current) setPulsingRange(null);
+		}, 1600);
+	}, []);
+
 	const handleLocatePdfParagraph = useCallback(
 		(paragraph: PaperWorkbenchParagraph) => {
 			if (!doc?.hasPdf) return;
-			setFollowState("following");
-			setActiveParagraphRange({ start: paragraph.index, end: paragraph.index });
-			setPulsingRange({ start: paragraph.index, end: paragraph.index });
-			if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
-			pulseTimerRef.current = setTimeout(() => {
-				if (mountedRef.current) setPulsingRange(null);
-			}, 1600);
+			pulseParagraph(paragraph.index);
 
 			if (effectiveViewMode === "structured") {
 				if (isNarrow) {
@@ -839,18 +843,12 @@ export function PaperWorkbench({
 
 			triggerPdfParagraphJump(paragraph);
 		},
-		[doc?.hasPdf, effectiveViewMode, isNarrow, scrollLeftToParagraph, triggerPdfParagraphJump],
+		[doc?.hasPdf, effectiveViewMode, isNarrow, pulseParagraph, scrollLeftToParagraph, triggerPdfParagraphJump],
 	);
 
 	const handleReverseLocateFromPdf = useCallback(
 		(paragraph: ReverseParagraphCandidate) => {
-			setFollowState("following");
-			setActiveParagraphRange({ start: paragraph.index, end: paragraph.index });
-			setPulsingRange({ start: paragraph.index, end: paragraph.index });
-			if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
-			pulseTimerRef.current = setTimeout(() => {
-				if (mountedRef.current) setPulsingRange(null);
-			}, 1600);
+			pulseParagraph(paragraph.index);
 
 			if (effectiveViewMode === "pdf") {
 				setReaderViewMode("structured");
@@ -858,7 +856,7 @@ export function PaperWorkbench({
 			}
 			scrollLeftToParagraph(paragraph.index);
 		},
-		[effectiveViewMode, scrollLeftToParagraph],
+		[effectiveViewMode, pulseParagraph, scrollLeftToParagraph],
 	);
 
 	const locateParagraphRange = useCallback(
@@ -1353,6 +1351,33 @@ export function PaperWorkbench({
 	const showStage = hasStageFigures && !stageCollapsed;
 	const pdfAssetUrl = `/api/chats/${encodeURIComponent(chatId)}/paper/asset?kind=pdf`;
 
+	const renderStructuredReader = (forceStacked: boolean) => (
+		<StructuredBilingualReader
+			document={doc}
+			loading={loading}
+			error={error}
+			onRetry={() => setFetchNonce((n) => n + 1)}
+			translations={mergedTranslations}
+			bilingual={effectiveBilingual}
+			displayMode={bilingualDisplayMode}
+			bilingualLayout={bilingualLayout}
+			forceStacked={forceStacked}
+			activeRange={activeParagraphRange}
+			pulsingRange={pulsingRange}
+			scrollContainerRef={leftScrollRef}
+			translatingIds={translatingIds}
+			translationErrors={translationErrors}
+			onTranslateParagraph={(paragraphId) => void requestTranslation(paragraphId, [paragraphId])}
+			onTranslateSection={(sectionId, paragraphIds) => void requestTranslation(sectionId, paragraphIds)}
+			onRetryTranslation={(targetKey, paragraphIds) => void requestTranslation(targetKey, paragraphIds)}
+			explainedTurns={paragraphTurnMap}
+			onLocateExplanation={locateExplanationTurn}
+			activeFigureId={stageCollapsed ? null : activeFigureId}
+			onPinFigure={handlePinCatalogFigure}
+			onLocatePdfParagraph={doc?.hasPdf ? handleLocatePdfParagraph : undefined}
+		/>
+	);
+
 	const readerNode = (
 		<div className="relative flex min-h-0 flex-1 flex-col bg-background">
 			<PaperReaderToolbar
@@ -1418,56 +1443,11 @@ export function PaperWorkbench({
 						className="w-1 shrink-0 cursor-col-resize bg-border/40 transition-colors hover:bg-primary/40 active:bg-primary/60"
 					/>
 					<div className="flex min-h-0 min-w-0 flex-1 flex-col">
-						<StructuredBilingualReader
-							document={doc}
-							loading={loading}
-							error={error}
-							onRetry={() => setFetchNonce((n) => n + 1)}
-							translations={mergedTranslations}
-							bilingual={effectiveBilingual}
-							displayMode={bilingualDisplayMode}
-							bilingualLayout={bilingualLayout}
-							forceStacked={true}
-							activeRange={activeParagraphRange}
-							pulsingRange={pulsingRange}
-							scrollContainerRef={leftScrollRef}
-							translatingIds={translatingIds}
-							translationErrors={translationErrors}
-							onTranslateParagraph={(paragraphId) => void requestTranslation(paragraphId, [paragraphId])}
-							onTranslateSection={(sectionId, paragraphIds) => void requestTranslation(sectionId, paragraphIds)}
-							onRetryTranslation={(targetKey, paragraphIds) => void requestTranslation(targetKey, paragraphIds)}
-							explainedTurns={paragraphTurnMap}
-							onLocateExplanation={locateExplanationTurn}
-							activeFigureId={stageCollapsed ? null : activeFigureId}
-							onPinFigure={handlePinCatalogFigure}
-							onLocatePdfParagraph={doc?.hasPdf ? handleLocatePdfParagraph : undefined}
-						/>
+						{renderStructuredReader(true)}
 					</div>
 				</div>
 			) : (
-				<StructuredBilingualReader
-					document={doc}
-					loading={loading}
-					error={error}
-					onRetry={() => setFetchNonce((n) => n + 1)}
-					translations={mergedTranslations}
-					bilingual={effectiveBilingual}
-					displayMode={bilingualDisplayMode}
-					bilingualLayout={bilingualLayout}
-					activeRange={activeParagraphRange}
-					pulsingRange={pulsingRange}
-					scrollContainerRef={leftScrollRef}
-					translatingIds={translatingIds}
-					translationErrors={translationErrors}
-					onTranslateParagraph={(paragraphId) => void requestTranslation(paragraphId, [paragraphId])}
-					onTranslateSection={(sectionId, paragraphIds) => void requestTranslation(sectionId, paragraphIds)}
-					onRetryTranslation={(targetKey, paragraphIds) => void requestTranslation(targetKey, paragraphIds)}
-					explainedTurns={paragraphTurnMap}
-					onLocateExplanation={locateExplanationTurn}
-					activeFigureId={stageCollapsed ? null : activeFigureId}
-					onPinFigure={handlePinCatalogFigure}
-					onLocatePdfParagraph={doc?.hasPdf ? handleLocatePdfParagraph : undefined}
-				/>
+				renderStructuredReader(false)
 			)}
 			{followState === "detached" && followTargetRange && (
 				<button

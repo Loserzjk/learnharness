@@ -289,6 +289,19 @@ function PdfPageItem({
 	const scaledWidth = Math.round(size.width * scale);
 	const scaledHeight = Math.round(size.height * scale);
 
+	const resolveClickedSpan = (e: React.MouseEvent<HTMLDivElement>) => {
+		if (hasNonEmptyTextSelection()) return null;
+		const layer = textLayerRef.current;
+		if (!layer) return null;
+		const target = e.target as HTMLElement | null;
+		const clickedSpan = target?.closest("span");
+		if (!clickedSpan || !layer.contains(clickedSpan)) return null;
+		const spans = Array.from(layer.querySelectorAll("span")) as HTMLElement[];
+		const idx = spans.indexOf(clickedSpan as HTMLElement);
+		if (idx === -1) return null;
+		return { idx, spans };
+	};
+
 	return (
 		<section
 			data-testid="paper-pdf-page"
@@ -336,28 +349,12 @@ function PdfPageItem({
 					data-testid="paper-pdf-text-layer"
 					data-page-number={pageNumber}
 					onClick={(e) => {
-						if (hasNonEmptyTextSelection()) return;
-						const layer = textLayerRef.current;
-						if (!layer) return;
-						const target = e.target as HTMLElement | null;
-						const clickedSpan = target?.closest("span");
-						if (!clickedSpan || !layer.contains(clickedSpan)) return;
-						const spans = Array.from(layer.querySelectorAll("span")) as HTMLElement[];
-						const idx = spans.indexOf(clickedSpan as HTMLElement);
-						if (idx === -1) return;
-						onTextLayerClick?.(pageNumber, idx, spans);
+						const hit = resolveClickedSpan(e);
+						if (hit) onTextLayerClick?.(pageNumber, hit.idx, hit.spans);
 					}}
 					onDoubleClick={(e) => {
-						if (hasNonEmptyTextSelection()) return;
-						const layer = textLayerRef.current;
-						if (!layer) return;
-						const target = e.target as HTMLElement | null;
-						const clickedSpan = target?.closest("span");
-						if (!clickedSpan || !layer.contains(clickedSpan)) return;
-						const spans = Array.from(layer.querySelectorAll("span")) as HTMLElement[];
-						const idx = spans.indexOf(clickedSpan as HTMLElement);
-						if (idx === -1) return;
-						onTextLayerDoubleClick?.(pageNumber, idx, spans);
+						const hit = resolveClickedSpan(e);
+						if (hit) onTextLayerDoubleClick?.(pageNumber, hit.idx, hit.spans);
 					}}
 					className="lh-source-passage absolute inset-0 select-text overflow-hidden text-transparent selection:bg-primary/25"
 				/>
@@ -375,6 +372,28 @@ interface PaperPdfReaderProps {
 	reverseLocateMode?: "direct" | "pill";
 	onReverseLocateParagraph?: (paragraph: ReverseParagraphCandidate) => void;
 	scrollContainerRef?: RefObject<HTMLDivElement | null>;
+}
+
+function findMatchedSpansOnPage(
+	container: HTMLElement,
+	pageNumber: number,
+	paragraphText: string,
+	paragraphOrderInPage?: ParagraphOrderInPage,
+): { spans: HTMLElement[]; match: ReturnType<typeof matchParagraphInTextLayer> | null } | null {
+	const textLayer = container.querySelector(
+		`[data-testid="paper-pdf-text-layer"][data-page-number="${pageNumber}"]`,
+	) as HTMLElement | null;
+	if (!textLayer) return null;
+
+	const spans = Array.from(textLayer.querySelectorAll("span")) as HTMLElement[];
+	if (spans.length === 0) return { spans, match: null };
+
+	const match = matchParagraphInTextLayer(
+		paragraphText,
+		spans.map((s) => s.textContent ?? ""),
+		paragraphOrderInPage,
+	);
+	return { spans, match };
 }
 
 export function PaperPdfReader({
@@ -572,24 +591,17 @@ export function PaperPdfReader({
 			const container = scrollerRef.current;
 			if (!container) return;
 			if (syncScrollTarget.paragraphText) {
-				const textLayer = container.querySelector(
-					`[data-testid="paper-pdf-text-layer"][data-page-number="${targetPage}"]`,
-				) as HTMLElement | null;
-				if (textLayer) {
-					const spans = Array.from(textLayer.querySelectorAll("span")) as HTMLElement[];
-					if (spans.length > 0) {
-						const match = matchParagraphInTextLayer(
-							syncScrollTarget.paragraphText,
-							spans.map((s) => s.textContent ?? ""),
-							syncScrollTarget.paragraphOrderInPage,
-						);
-						if (match.matched) {
-							const firstSpan = spans[match.startSpanIndex];
-							if (firstSpan && typeof firstSpan.scrollIntoView === "function") {
-								firstSpan.scrollIntoView({ behavior: "smooth", block: "start" });
-								return;
-							}
-						}
+				const found = findMatchedSpansOnPage(
+					container,
+					targetPage,
+					syncScrollTarget.paragraphText,
+					syncScrollTarget.paragraphOrderInPage,
+				);
+				if (found?.match?.matched) {
+					const firstSpan = found.spans[found.match.startSpanIndex];
+					if (firstSpan && typeof firstSpan.scrollIntoView === "function") {
+						firstSpan.scrollIntoView({ behavior: "smooth", block: "start" });
+						return;
 					}
 				}
 			}
@@ -628,9 +640,11 @@ export function PaperPdfReader({
 			setFallbackNotice(null);
 			setLocatedPage(pageNumber);
 			applySpanHighlightRange(spans, hit.startSpanIndex, hit.endSpanIndex, false);
+			const stableNonce = lastPulsedNonceRef.current ?? 0;
+			lastPulsedNonceRef.current = stableNonce;
 			setActiveParagraphTarget({
 				page: pageNumber,
-				nonce: lastPulsedNonceRef.current ?? 0,
+				nonce: stableNonce,
 				paragraphId: hit.paragraph.id,
 				paragraphIndex: hit.paragraph.index,
 				paragraphText: hit.paragraph.text,
@@ -674,27 +688,17 @@ export function PaperPdfReader({
 
 		const total = handle.pageCount || 1;
 		const targetPage = clampPage(activeParagraphTarget.page, total);
-		const textLayer = container.querySelector(
-			`[data-testid="paper-pdf-text-layer"][data-page-number="${targetPage}"]`,
-		) as HTMLElement | null;
-		if (!textLayer) return;
-
-		const spans = Array.from(textLayer.querySelectorAll("span")) as HTMLElement[];
-		if (spans.length === 0) {
-			clearParagraphHighlights();
-			setFallbackNotice({ page: targetPage, message: `已定位至第 ${targetPage} 页` });
-			return;
-		}
-
-		const match = matchParagraphInTextLayer(
+		const found = findMatchedSpansOnPage(
+			container,
+			targetPage,
 			activeParagraphTarget.paragraphText,
-			spans.map((s) => s.textContent ?? ""),
 			activeParagraphTarget.paragraphOrderInPage,
 		);
+		if (!found) return;
 
 		clearParagraphHighlights();
 
-		if (!match.matched) {
+		if (!found.match?.matched) {
 			setFallbackNotice({ page: targetPage, message: `已定位至第 ${targetPage} 页` });
 			return;
 		}
@@ -703,12 +707,12 @@ export function PaperPdfReader({
 		setLocatedPage(targetPage);
 		const shouldPulse = lastPulsedNonceRef.current !== activeParagraphTarget.nonce;
 
-		applySpanHighlightRange(spans, match.startSpanIndex, match.endSpanIndex, shouldPulse);
+		applySpanHighlightRange(found.spans, found.match.startSpanIndex, found.match.endSpanIndex, shouldPulse);
 
 		if (shouldPulse) {
 			lastPulsedNonceRef.current = activeParagraphTarget.nonce;
 
-			const firstSpan = spans[match.startSpanIndex];
+			const firstSpan = found.spans[found.match.startSpanIndex];
 			return scheduleScroll(() => {
 				if (firstSpan && typeof firstSpan.scrollIntoView === "function") {
 					firstSpan.scrollIntoView({ behavior: "smooth", block: "center" });

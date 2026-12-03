@@ -202,10 +202,14 @@ describe("PaperWorkbench PDF -> Markdown reverse locate & dual scroll sync (Tick
 			stubDocFetch();
 
 			const scrolledParagraphIds: string[] = [];
+			const scrolledPdfSpans: HTMLElement[] = [];
 			const origScrollIntoView = env.dom.HTMLElement.prototype.scrollIntoView;
 			env.dom.HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
 				const pid = this.getAttribute("data-paper-paragraph-id");
 				if (pid) scrolledParagraphIds.push(pid);
+				if (this.closest('[data-testid="paper-pdf-text-layer"]')) {
+					scrolledPdfSpans.push(this);
+				}
 			};
 
 			const rootEl = env.dom.document.getElementById("root")!;
@@ -258,9 +262,12 @@ describe("PaperWorkbench PDF -> Markdown reverse locate & dual scroll sync (Tick
 			assert.equal(p3Block?.getAttribute("data-paper-active"), "true");
 			assert.equal(p3Block?.getAttribute("data-paper-pulse"), "true");
 
-			// Left PDF keeps persistent highlight on p3 spans (indices 3 and 4)
+			// Left PDF keeps persistent highlight on p3 spans (indices 3 and 4) without self-scrolling or pulsing
+			assert.equal(scrolledPdfSpans.length, 0, "Clicking PDF paragraph should not self-scroll PDF");
 			assert.equal(spans[3]!.getAttribute("data-paper-pdf-highlight"), "true");
 			assert.equal(spans[4]!.getAttribute("data-paper-pdf-highlight"), "true");
+			assert.equal(spans[3]!.getAttribute("data-paper-pdf-highlight-pulse"), null);
+			assert.equal(spans[4]!.getAttribute("data-paper-pdf-highlight-pulse"), null);
 			assert.equal(spans[1]!.getAttribute("data-paper-pdf-highlight"), null);
 
 			env.dom.HTMLElement.prototype.scrollIntoView = origScrollIntoView;
@@ -280,10 +287,14 @@ describe("PaperWorkbench PDF -> Markdown reverse locate & dual scroll sync (Tick
 			stubDocFetch();
 
 			const scrolledParagraphIds: string[] = [];
+			const scrolledPdfSpans: HTMLElement[] = [];
 			const origScrollIntoView = env.dom.HTMLElement.prototype.scrollIntoView;
 			env.dom.HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
 				const pid = this.getAttribute("data-paper-paragraph-id");
 				if (pid) scrolledParagraphIds.push(pid);
+				if (this.closest('[data-testid="paper-pdf-text-layer"]')) {
+					scrolledPdfSpans.push(this);
+				}
 			};
 
 			const rootEl = env.dom.document.getElementById("root")!;
@@ -385,10 +396,14 @@ describe("PaperWorkbench PDF -> Markdown reverse locate & dual scroll sync (Tick
 			stubDocFetch();
 
 			const scrolledParagraphIds: string[] = [];
+			const scrolledPdfSpans: HTMLElement[] = [];
 			const origScrollIntoView = env.dom.HTMLElement.prototype.scrollIntoView;
 			env.dom.HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
 				const pid = this.getAttribute("data-paper-paragraph-id");
 				if (pid) scrolledParagraphIds.push(pid);
+				if (this.closest('[data-testid="paper-pdf-text-layer"]')) {
+					scrolledPdfSpans.push(this);
+				}
 			};
 
 			const rootEl = env.dom.document.getElementById("root")!;
