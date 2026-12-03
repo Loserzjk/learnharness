@@ -100,6 +100,8 @@ export interface JobRunnerDeps {
 	mineruSettings?: () => MineruSettings;
 	/** Optional MinerU cache directory override (tests). */
 	mineruCacheDir?: string;
+	/** Optional interactive demo screenshot vision review switch (default false). */
+	demoVisionReview?: () => boolean;
 }
 
 export interface RunJobOptions {
@@ -445,6 +447,8 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 
 		try {
 			jobStore.updateJob(jobId, { activity: "building demo" });
+			const visionReview = deps.demoVisionReview?.() === true;
+			const visionEngine = visionReview ? (visualModelOverride.current ?? deps.engineFor?.("visualMaker")) : undefined;
 			const result = await runDemoBuilder(
 				{ title, brief },
 				{
@@ -453,6 +457,8 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 					chatId: loop.chatId,
 					onUsage: (usage) => loop.onUsage(piUsageToStep(usage)),
 					onActivity: (line) => jobStore.updateJob(jobId, { activity: line }),
+					visionReview,
+					visionEngine,
 				},
 			);
 			if (isDemoFailure(result) && stillRunning(jobId))
