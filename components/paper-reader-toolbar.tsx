@@ -1,9 +1,14 @@
 "use client";
 
-import { useState } from "react";
-import { FileTextIcon, ImagesIcon, PanelLeftCloseIcon, PanelTopOpenIcon, XIcon } from "lucide-react";
-import type { PaperDocumentFigure, PaperDocumentPayload } from "@/components/paper-workbench-context";
+import { useMemo, useState } from "react";
+import { ChevronDownIcon, ChevronRightIcon, FileTextIcon, ImagesIcon, PanelLeftCloseIcon, PanelTopOpenIcon, XIcon } from "lucide-react";
+import {
+	getFigureStatusBadge,
+	type PaperDocumentFigure,
+	type PaperDocumentPayload,
+} from "@/components/paper-workbench-context";
 import type { BilingualDisplayMode } from "@/components/paper-structured-reader";
+import { comparePaperFigures, normalizeFigureRelativePath } from "@/src/core";
 import { cn } from "@/lib/utils";
 
 export type PaperReaderViewMode = "structured" | "pdf";
@@ -38,10 +43,40 @@ export function PaperReaderToolbar({
 	onViewPdfPage,
 }: PaperReaderToolbarProps) {
 	const [catalogOpen, setCatalogOpen] = useState(false);
+	const [ignoredOpen, setIgnoredOpen] = useState(false);
 
-	const figureGroups = document?.figures ?? [];
-	const totalFigures = figureGroups.reduce((sum, g) => sum + g.items.length, 0);
+	const { figureGroups, totalFigures, ignoredFigures } = useMemo(() => {
+		const rawGroups = document?.figures ?? [];
+		const ignoredMap = new Map<string, PaperDocumentFigure>();
+		for (const item of document?.ignoredFigures ?? []) {
+			ignoredMap.set(normalizeFigureRelativePath(item.path), item);
+		}
+		const groups = rawGroups
+			.map((group) => {
+				const visible: PaperDocumentFigure[] = [];
+				for (const item of group.items) {
+					if (item.category === "decorative") {
+						ignoredMap.set(normalizeFigureRelativePath(item.path), item);
+					} else {
+						visible.push(item);
+					}
+				}
+				visible.sort((a, b) => comparePaperFigures(a, b));
+				return { page: group.page, items: visible };
+			})
+			.filter((group) => group.items.length > 0);
+		const total = groups.reduce((sum, g) => sum + g.items.length, 0);
+		return {
+			figureGroups: groups,
+			totalFigures: total,
+			ignoredFigures: Array.from(ignoredMap.values()),
+		};
+	}, [document?.figures, document?.ignoredFigures]);
+
+	const hasAnyCatalogFigures = totalFigures > 0 || ignoredFigures.length > 0;
 	const hasPdf = Boolean(document?.hasPdf);
+	const calibration = document?.figureCalibration;
+	const showCalibrationProgress = calibration?.status === "running" && calibration.totalPages > 0;
 
 	return (
 		<div className="relative shrink-0">
@@ -69,7 +104,17 @@ export function PaperReaderToolbar({
 						</button>
 					)}
 
-					{totalFigures > 0 && (
+					{showCalibrationProgress && calibration && (
+						<span
+							data-testid="paper-figure-calibration-progress"
+							title="后台正在逐页视觉校准图表索引"
+							className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-muted/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
+						>
+							校准中 {calibration.completedPages}/{calibration.totalPages}
+						</span>
+					)}
+
+					{hasAnyCatalogFigures && (
 						<button
 							type="button"
 							data-testid="paper-all-figures-button"
@@ -175,7 +220,7 @@ export function PaperReaderToolbar({
 				</div>
 			</header>
 
-			{catalogOpen && totalFigures > 0 && (
+			{catalogOpen && hasAnyCatalogFigures && (
 				<div
 					data-testid="paper-all-figures-catalog"
 					aria-label="全部图表索引"
@@ -200,61 +245,126 @@ export function PaperReaderToolbar({
 									第 {group.page} 页
 								</div>
 								<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-									{group.items.map((fig) => (
-										<div
-											key={fig.id}
-											className="flex flex-col gap-1.5 rounded-md border border-border/60 bg-muted/20 p-2 transition-colors hover:border-primary/50 hover:bg-muted/40"
-										>
-											<button
-												type="button"
-												data-testid="paper-catalog-figure-item"
-												data-figure-id={fig.id}
-												onClick={() => {
-													onPinCatalogFigure?.(fig);
-													setCatalogOpen(false);
-												}}
-												className="flex items-start gap-2.5 text-left"
+									{group.items.map((fig) => {
+										const badge = getFigureStatusBadge(fig);
+										return (
+											<div
+												key={fig.id}
+												className="flex flex-col gap-1.5 rounded-md border border-border/60 bg-muted/20 p-2 transition-colors hover:border-primary/50 hover:bg-muted/40"
 											>
-												{/* eslint-disable-next-line @next/next/no-img-element */}
-												<img
-													src={fig.assetUrl}
-													alt={fig.label || fig.caption}
-													className="h-12 w-14 shrink-0 rounded border border-border/40 bg-background object-cover"
-													draggable={false}
-												/>
-												<div className="min-w-0 flex-1">
-													<div className="text-xs font-medium text-foreground">
-														{fig.label || `p.${fig.page}`}
+												<button
+													type="button"
+													data-testid="paper-catalog-figure-item"
+													data-figure-id={fig.id}
+													onClick={() => {
+														onPinCatalogFigure?.(fig);
+														setCatalogOpen(false);
+													}}
+													className="flex items-start gap-2.5 text-left"
+												>
+													{/* eslint-disable-next-line @next/next/no-img-element */}
+													<img
+														src={fig.assetUrl}
+														alt={fig.label || fig.caption}
+														className="h-12 w-14 shrink-0 rounded border border-border/40 bg-background object-cover"
+														draggable={false}
+													/>
+													<div className="min-w-0 flex-1">
+														<div className="flex items-center justify-between gap-1.5">
+															<span className="truncate text-xs font-medium text-foreground">
+																{fig.label || `p.${fig.page}`}
+															</span>
+															<span
+																data-testid="paper-catalog-figure-status"
+																className={cn(
+																	"shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium leading-none",
+																	badge.className,
+																)}
+															>
+																{badge.text}
+															</span>
+														</div>
+														<p className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-muted-foreground">
+															{fig.summary || fig.caption}
+														</p>
 													</div>
-													<p className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-muted-foreground">
-														{fig.caption}
-													</p>
-												</div>
-											</button>
+												</button>
 
-											{hasPdf && onViewPdfPage && (
-												<div className="flex justify-end border-t border-border/40 pt-1">
-													<button
-														type="button"
-														data-testid="paper-catalog-view-pdf-page"
-														data-page={fig.page}
-														onClick={() => {
-															onViewPdfPage(fig.page);
-															setCatalogOpen(false);
-														}}
-														className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10"
-													>
-														<FileTextIcon className="size-3" />
-														<span>查看原版 PDF 第 {fig.page} 页</span>
-													</button>
-												</div>
-											)}
-										</div>
-									))}
+												{hasPdf && onViewPdfPage && (
+													<div className="flex justify-end border-t border-border/40 pt-1">
+														<button
+															type="button"
+															data-testid="paper-catalog-view-pdf-page"
+															data-page={fig.page}
+															onClick={() => {
+																onViewPdfPage(fig.page);
+																setCatalogOpen(false);
+															}}
+															className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10"
+														>
+															<FileTextIcon className="size-3" />
+															<span>查看原版 PDF 第 {fig.page} 页</span>
+														</button>
+													</div>
+												)}
+											</div>
+										);
+									})}
 								</div>
 							</div>
 						))}
 					</div>
+
+					{ignoredFigures.length > 0 && (
+						<div className="mt-3 border-t border-border/50 pt-2.5">
+							<button
+								type="button"
+								data-testid="paper-catalog-ignored-toggle"
+								aria-expanded={ignoredOpen}
+								onClick={() => setIgnoredOpen((prev) => !prev)}
+								className="inline-flex items-center gap-1.5 rounded px-1.5 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+							>
+								{ignoredOpen ? <ChevronDownIcon className="size-3.5" /> : <ChevronRightIcon className="size-3.5" />}
+								<span>已忽略装饰图 ({ignoredFigures.length})</span>
+							</button>
+
+							{ignoredOpen && (
+								<div
+									data-testid="paper-catalog-ignored-list"
+									className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2"
+								>
+									{ignoredFigures.map((fig) => (
+										<button
+											key={fig.id}
+											type="button"
+											data-testid="paper-catalog-ignored-item"
+											onClick={() => {
+												onPinCatalogFigure?.(fig);
+												setCatalogOpen(false);
+											}}
+											className="flex items-start gap-2 rounded-md border border-border/50 bg-muted/15 p-2 text-left opacity-80 transition-opacity hover:opacity-100"
+										>
+											{/* eslint-disable-next-line @next/next/no-img-element */}
+											<img
+												src={fig.assetUrl}
+												alt={fig.label || fig.caption}
+												className="h-10 w-12 shrink-0 rounded border border-border/40 bg-background object-cover"
+												draggable={false}
+											/>
+											<div className="min-w-0 flex-1">
+												<div className="truncate text-[11px] font-medium text-muted-foreground">
+													{fig.label || fig.path.split(/[\\/]/).pop() || `p.${fig.page}`} · 第 {fig.page} 页
+												</div>
+												<p className="mt-0.5 line-clamp-1 text-[10px] text-muted-foreground/80">
+													{fig.summary || fig.caption}
+												</p>
+											</div>
+										</button>
+									))}
+								</div>
+							)}
+						</div>
+					)}
 				</div>
 			)}
 		</div>

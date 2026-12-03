@@ -6,6 +6,10 @@ import {
 	parseBilingualExcerptDetails,
 	type BilingualExcerptDetails,
 	type LhViewMessage,
+	type PaperFigureCalibrationSnapshot,
+	type PaperFigureCategory,
+	type PaperFigureSource,
+	type PaperFigureStatus,
 	type ShowImageDetails,
 } from "@/src/core";
 
@@ -36,8 +40,17 @@ export interface PaperDocumentFigure {
 	path: string;
 	assetUrl: string;
 	caption: string;
+	summary?: string;
 	label?: string;
+	primaryKey?: string;
+	parentKey?: string;
+	keys?: string[];
+	category?: PaperFigureCategory;
+	status?: PaperFigureStatus;
+	source?: PaperFigureSource;
 	paragraphId?: string;
+	model?: string;
+	updatedAt?: string;
 }
 
 export interface PaperFigurePageGroup {
@@ -53,6 +66,8 @@ export interface PaperDocumentPayload {
 	sections: PaperWorkbenchSection[];
 	paragraphs: PaperWorkbenchParagraph[];
 	figures?: PaperFigurePageGroup[];
+	ignoredFigures?: PaperDocumentFigure[];
+	figureCalibration?: PaperFigureCalibrationSnapshot;
 	translations: Record<string, string>;
 }
 
@@ -60,7 +75,14 @@ export interface PaperStageFigure {
 	id: string;
 	path: string;
 	caption: string;
+	summary?: string;
 	label?: string;
+	primaryKey?: string;
+	parentKey?: string;
+	keys?: string[];
+	category?: PaperFigureCategory;
+	status?: PaperFigureStatus;
+	source?: PaperFigureSource;
 	page?: number;
 	snapshotId?: string;
 	assetUrl?: string;
@@ -88,6 +110,7 @@ export interface PaperWorkbenchContextValue {
 	locateParagraphRange: (start: number, end: number) => void;
 	activeFigureId: string | null;
 	pinFigure: (figure: PaperStageFigure) => void;
+	openFigureByKey?: (key: string) => void;
 	shownFigureKeys: readonly string[];
 	getParagraphPreview: (index: number) => PaperParagraphPreview | null;
 	findFigureByKey: (key: string) => PaperStageFigure | null;
@@ -97,6 +120,34 @@ export const PaperWorkbenchContext = createContext<PaperWorkbenchContextValue | 
 
 export function usePaperWorkbench(): PaperWorkbenchContextValue | null {
 	return useContext(PaperWorkbenchContext);
+}
+
+export function getFigureStatusBadge(fig: {
+	status?: PaperFigureStatus;
+	source?: PaperFigureSource;
+}): { text: string; className: string } {
+	if (fig.source === "manual") {
+		return {
+			text: "人工确认",
+			className: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+		};
+	}
+	if (fig.status === "verified") {
+		return {
+			text: "已核验",
+			className: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+		};
+	}
+	if (fig.status === "uncertain") {
+		return {
+			text: "待确认",
+			className: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+		};
+	}
+	return {
+		text: "未核验",
+		className: "border-border/70 bg-muted/50 text-muted-foreground",
+	};
 }
 
 /** Extract paragraph translations from live UIMessages (`tool-paper_bilingual_excerpt` parts). */
@@ -183,11 +234,13 @@ export function extractShowImageTurnsFromUiMessages(messages: ReadonlyArray<LhVi
 	latestTurnKey: string | null;
 	latestTurnFigures: PaperStageFigure[];
 	allFigures: PaperStageFigure[];
+	orderedShowImages: PaperStageFigure[];
 } {
 	let latestTurnKey: string | null = null;
 	let latestTurnFigures: PaperStageFigure[] = [];
 	const seen = new Set<string>();
 	const allFigures: PaperStageFigure[] = [];
+	const orderedShowImages: PaperStageFigure[] = [];
 
 	for (const msg of messages) {
 		const turnFigures: PaperStageFigure[] = [];
@@ -205,6 +258,7 @@ export function extractShowImageTurnsFromUiMessages(messages: ReadonlyArray<LhVi
 				height: details.height,
 			};
 			turnFigures.push(fig);
+			orderedShowImages.push(fig);
 			if (!seen.has(fig.id)) {
 				seen.add(fig.id);
 				allFigures.push(fig);
@@ -216,5 +270,5 @@ export function extractShowImageTurnsFromUiMessages(messages: ReadonlyArray<LhVi
 		}
 	}
 
-	return { latestTurnKey, latestTurnFigures, allFigures };
+	return { latestTurnKey, latestTurnFigures, allFigures, orderedShowImages };
 }
