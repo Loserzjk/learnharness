@@ -5,6 +5,8 @@ import { isMineruPdfPath, isValidMineruCacheKey } from "../../core/mineru.ts";
 import { normalizeFigureRelativePath, stableFigureId } from "../../core/paper-figures.ts";
 import { resolveMineruArchiveArtifacts, type MineruPageEntry } from "../subagents/mineru.ts";
 import { resolveSourcePath } from "./fs-shared.ts";
+import { readPaperLayoutIndex } from "./paper-layout.ts";
+import { regionsForLayoutBlock, type PaperLayoutIndex, type PaperLayoutPage, type PaperParagraphSnapshotPage, type PaperRegion } from "../../core/paper-layout.ts";
 
 export interface PaperParagraph {
 	index: number;
@@ -14,6 +16,7 @@ export interface PaperParagraph {
 	sectionTitle: string | null;
 	text: string;
 	images: string[];
+	regions?: PaperRegion[];
 }
 
 export interface PaperIndexedSection {
@@ -34,6 +37,7 @@ export interface PaperDocumentFigure {
 	caption: string;
 	label?: string;
 	paragraphId: string;
+	regions?: PaperRegion[];
 }
 
 export interface PaperFigurePageGroup {
@@ -49,6 +53,8 @@ export interface PaperDocumentIndex {
 	figures: PaperFigurePageGroup[];
 	imagesDir?: string;
 	hasPdf: boolean;
+	hasLayoutIndex?: boolean;
+	layoutPages?: PaperLayoutPage[];
 }
 
 export const MARKDOWN_IMAGE_REF_RE = /!\[([^\]]*)\]\(([^)\s]+)\)|<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi;
@@ -139,6 +145,19 @@ function findHeuristicCaption(paragraphs: PaperParagraph[], index: number, altTe
 	return "";
 }
 
+function findCaptionRegions(paragraphs: PaperParagraph[], index: number, caption: string): PaperRegion[] {
+	for (const direction of [1, -1]) {
+		for (let offset = 1; offset <= 8; offset++) {
+			const candidate = paragraphs[index + offset * direction];
+			if (!candidate || candidate.page !== paragraphs[index]!.page || HEADING_RE.test(candidate.text.trim())) break;
+			if (isImageOnlyBlock(candidate.text)) continue;
+			if (cleanCaptionText(candidate.text) === caption) return candidate.regions ?? [];
+			break;
+		}
+	}
+	return [];
+}
+
 function buildFigureCatalog(
 	paragraphs: PaperParagraph[],
 	opts: { markdownDir: string; imagesDir?: string },
@@ -185,6 +204,7 @@ function buildFigureCatalog(
 				caption,
 				...(labelMatch?.[1] ? { label: labelMatch[1] } : {}),
 				paragraphId: p.id,
+				...(p.regions ? { regions: [...p.regions, ...findCaptionRegions(paragraphs, i, caption)] } : {}),
 			};
 			const list = byPage.get(p.page) ?? [];
 			list.push(item);
@@ -288,6 +308,66 @@ function isExistingDir(dirPath: string): Promise<boolean> {
 	return fs.stat(dirPath).then((s) => s.isDirectory()).catch(() => false);
 }
 
+function alignmentText(text: string): string {
+	return text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+function alignmentScore(text: string, target: string): number {
+	if (!text || !target) return 0;
+	if (text === target) return 1;
+	const length = Math.max(text.length, target.length);
+	if (Math.min(text.length, target.length) < 12) return 0;
+	if (text.includes(target) || target.includes(text)) return Math.min(text.length, target.length) / length;
+	// Bounded edit distance tolerates a few OCR substitutions while rejecting unrelated prose.
+	if (Math.min(text.length, target.length) < 24) return 0;
+	const limit = Math.floor(length * 0.12);
+	if (Math.abs(text.length - target.length) > limit) return 0;
+	let previous = Array.from({ length: target.length + 1 }, (_, i) => i);
+	for (let i = 1; i <= text.length; i++) {
+		const current = new Array<number>(target.length + 1).fill(limit + 1);
+		current[0] = i;
+		let minimum = current[0]!;
+		for (let j = Math.max(1, i - limit); j <= Math.min(target.length, i + limit); j++) {
+			current[j] = Math.min(current[j - 1]! + 1, previous[j]! + 1, previous[j - 1]! + (text[i - 1] === target[j - 1] ? 0 : 1));
+			minimum = Math.min(minimum, current[j]!);
+		}
+		if (minimum > limit) return 0;
+		previous = current;
+	}
+	const distance = previous[target.length]!;
+	return distance <= limit ? 1 - distance / length : 0;
+}
+
+/** Only attach supported matches; unmatched legacy paragraphs keep honest text-layer fallback. */
+function projectLegacyRegions(paragraphs: PaperParagraph[], layout: PaperLayoutIndex): void {
+	const cursorByPage = new Map<number, number>();
+	for (const paragraph of paragraphs) {
+		const candidates = layout.blocks.filter(b => b.page >= paragraph.page);
+		const target = alignmentText(paragraph.text);
+		const cursor = cursorByPage.get(paragraph.page) ?? 0;
+		let best: { start: number; end: number; score: number } | undefined;
+		for (let start = cursor; start < candidates.length; start++) {
+			if (candidates[start]!.page !== paragraph.page) break;
+			let text = "";
+			for (let end = start; end < candidates.length && end < start + 12; end++) {
+				const block = candidates[end]!;
+				const previous = candidates[end - 1];
+				if (end > start && block.page !== previous?.page && (!block.continuesPrev || block.blockType !== previous?.blockType)) break;
+				text += alignmentText(block.markdown);
+				const imageMatch = end === start && paragraph.images.some(img => (block.images ?? []).some(rel => img.replace(/\\/g, "/").endsWith(`/${rel}`)));
+				const score = imageMatch ? 0.99 : alignmentScore(text, target);
+				if (score >= 0.7 && (!best || score > best.score)) best = { start, end, score };
+				if (text.length > target.length * 2 + 100) break;
+			}
+		}
+		if (best) {
+			paragraph.regions = candidates.slice(best.start, best.end + 1).flatMap(regionsForLayoutBlock);
+			// The same physical block may legitimately contain several legacy Markdown blocks.
+			cursorByPage.set(paragraph.page, best.end);
+		}
+	}
+}
+
 /**
  * Relocate stale `PaperArtifacts` via `cacheKey` when any referenced artifact
  * path is missing on disk. Returns the original `artifacts` reference if all
@@ -333,53 +413,73 @@ export async function loadPaperDocument(rawArtifacts: PaperArtifacts): Promise<P
 		: splitByPageComments(markdown) ?? [{ page: 1, markdown }];
 
 	const markdownDir = path.dirname(resolvedMd);
+	const layout = await readPaperLayoutIndex(markdownDir);
+	const logicalBlocks: Array<{ page: number; markdown: string; regions?: PaperRegion[] }> = [];
+	if (artifacts.paragraphSnapshot) {
+		logicalBlocks.push(...artifacts.paragraphSnapshot);
+	} else if (layout && artifacts.paragraphSource === "layout") {
+		let previousType: string | undefined;
+		for (const block of layout.blocks) {
+			const previous = logicalBlocks.at(-1);
+			if (block.continuesPrev && previous && previousType === block.blockType && ["paragraph", "reference", "list", "table", "code"].includes(block.blockType)) {
+				previous.markdown += `${["paragraph", "reference"].includes(block.blockType) ? " " : "\n"}${block.markdown}`;
+				previous.regions!.push(...regionsForLayoutBlock(block));
+			} else {
+				logicalBlocks.push({ page: block.page, markdown: block.markdown, regions: regionsForLayoutBlock(block) });
+			}
+			previousType = block.blockType;
+		}
+	} else {
+		for (const entry of pageEntries) {
+			for (const markdown of splitMarkdownBlocks(entry.markdown)) logicalBlocks.push({ page: entry.page, markdown });
+		}
+	}
 	const paragraphs: PaperParagraph[] = [];
 	const sections: PaperIndexedSection[] = [];
 	let currentSection: PaperIndexedSection | null = null;
 	let detectedTitle = artifacts.title?.trim() || "";
 
-	for (const entry of pageEntries) {
-		const blocks = splitMarkdownBlocks(entry.markdown);
-		for (const block of blocks) {
-			const pIndex = paragraphs.length + 1;
-			const headingMatch = HEADING_RE.exec(block);
-			if (headingMatch) {
-				const depth = headingMatch[1]!.length;
-				const title = headingMatch[2]!.trim();
-				if (!detectedTitle && depth === 1) detectedTitle = title;
-				if (currentSection) {
-					currentSection.paragraphEnd = pIndex - 1;
-				}
-				currentSection = {
-					id: `sec-${sections.length + 1}`,
-					title,
-					depth,
-					pageStart: entry.page,
-					pageEnd: entry.page,
-					paragraphStart: pIndex,
-					paragraphEnd: pIndex,
-					images: [],
-				};
-				sections.push(currentSection);
-			}
-			const images = extractRefs(block, artifacts.imagesDir, markdownDir);
+	for (const entry of logicalBlocks) {
+		const block = entry.markdown;
+		const pIndex = paragraphs.length + 1;
+		const headingMatch = HEADING_RE.exec(block);
+		if (headingMatch) {
+			const depth = headingMatch[1]!.length;
+			const title = headingMatch[2]!.trim();
+			if (!detectedTitle && depth === 1) detectedTitle = title;
 			if (currentSection) {
-				currentSection.pageEnd = entry.page;
-				currentSection.paragraphEnd = pIndex;
-				for (const img of images) {
-					if (!currentSection.images.includes(img)) currentSection.images.push(img);
-				}
+				currentSection.paragraphEnd = pIndex - 1;
 			}
-			paragraphs.push({
-				index: pIndex,
-				id: `p${pIndex}`,
-				page: entry.page,
-				sectionId: currentSection?.id ?? null,
-				sectionTitle: currentSection?.title ?? null,
-				text: block,
-				images,
-			});
+			currentSection = {
+				id: `sec-${sections.length + 1}`,
+				title,
+				depth,
+				pageStart: entry.page,
+				pageEnd: entry.page,
+				paragraphStart: pIndex,
+				paragraphEnd: pIndex,
+				images: [],
+			};
+			sections.push(currentSection);
 		}
+		const images = extractRefs(block, artifacts.imagesDir, markdownDir);
+		if (currentSection) {
+			currentSection.pageEnd = entry.page;
+			currentSection.paragraphEnd = pIndex;
+			for (const img of images) {
+				if (!currentSection.images.includes(img)) currentSection.images.push(img);
+			}
+		}
+		paragraphs.push({
+			index: pIndex,
+			id: `p${pIndex}`,
+			page: entry.page,
+			sectionId: currentSection?.id ?? null,
+			sectionTitle: currentSection?.title ?? null,
+			text: block,
+			images,
+			...(entry.regions ? { regions: entry.regions } : {}),
+		});
 	}
 
 	if (sections.length === 0 && paragraphs.length > 0) {
@@ -407,6 +507,10 @@ export async function loadPaperDocument(rawArtifacts: PaperArtifacts): Promise<P
 		}
 	}
 
+	if (layout && (artifacts.paragraphSnapshot || artifacts.paragraphSource !== "layout")) projectLegacyRegions(paragraphs, layout);
+	for (const section of sections) {
+		section.pageEnd = Math.max(section.pageEnd, ...paragraphs.slice(section.paragraphStart - 1, section.paragraphEnd).flatMap(p => p.regions?.map(r => r.page) ?? [p.page]));
+	}
 	const figures = buildFigureCatalog(paragraphs, { markdownDir, imagesDir: artifacts.imagesDir });
 
 	return {
@@ -417,5 +521,14 @@ export async function loadPaperDocument(rawArtifacts: PaperArtifacts): Promise<P
 		figures,
 		imagesDir: artifacts.imagesDir,
 		hasPdf: artifacts.pdfPath ? await isExistingFile(artifacts.pdfPath) : false,
+		hasLayoutIndex: !!layout,
+		...(layout ? { layoutPages: layout.pages } : {}),
 	};
+}
+
+/** Freeze the currently exposed pN boundaries once, before replacing a shared archive. */
+export async function capturePaperParagraphSnapshot(artifacts: PaperArtifacts): Promise<PaperParagraphSnapshotPage[]> {
+	if (artifacts.paragraphSnapshot) return artifacts.paragraphSnapshot;
+	const doc = await loadPaperDocument(artifacts);
+	return doc.paragraphs.map(p => ({ page: p.page, markdown: p.text }));
 }

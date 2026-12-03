@@ -89,6 +89,7 @@ export interface MineruCacheEntrySummary {
 	markdownFile?: string;
 	originalFile?: string;
 	hasOriginal?: boolean;
+	hasLayoutIndex?: boolean;
 	origin?: MineruArchiveOrigin;
 	submittedName?: string;
 }

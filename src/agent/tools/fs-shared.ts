@@ -232,6 +232,7 @@ export function isAuthorizedMineruCachePath(
 			entrySubpath !== markdownFile &&
 			entrySubpath !== originalFile &&
 			entrySubpath !== "pages.json" &&
+			entrySubpath !== "blocks.json" &&
 			entrySubpath !== "images" &&
 			!entrySubpath.startsWith("images/")
 		) {

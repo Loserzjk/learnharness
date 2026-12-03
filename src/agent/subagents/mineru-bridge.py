@@ -431,6 +431,22 @@ def _run_via_doclib(
                     "images": page_images,
                 }
             )
+        # The HTTP protocol is Markdown-only. The optional same-machine cache provides
+        # the exact MiddleJson without any extra parse or daemon protocol changes.
+        try:
+            cached_pages = _load_doclib_layout_pages(sha256_id, effective_tier, page_count)
+            if cached_pages:
+                def image_renderer_for_page(page_no: int) -> Any:
+                    def render_image(block: Any) -> str:
+                        locator = f"doc:{sha256_id}/tier:{effective_tier}/page:{page_no}/block:{int(block.index) + 1}"
+                        return f"![]({_materialize_locator(locator)})"
+                    return render_image
+                indexed_pages = _render_layout_pages(cached_pages, source_path, staging_dir, ext, image_renderer_for_page=image_renderer_for_page)
+                if (staging_dir / "blocks.json").is_file():
+                    page_entries = indexed_pages
+        except Exception as exc:
+            (staging_dir / "blocks.json").unlink(missing_ok=True)
+            print(f"Optional doclib layout cache unavailable: {exc}", file=sys.stderr)
         return page_entries, written_images
     except BridgeFailure:
         raise
@@ -572,6 +588,192 @@ def _capture_local_parser_logs(preflight_page_count: int | None) -> Any:
         sys.stdout = orig_stdout
 
 
+_NOISE_BLOCK_TYPES = {"header", "footer", "page_number"}
+_BLOCK_TYPES = {
+    "doc_title": "heading", "paragraph_title": "heading", "title": "heading",
+    "text": "paragraph", "ref_text": "reference", "list": "list", "index": "list",
+    "equation": "equation", "interline_equation": "equation",
+    "image": "image", "image_body": "image", "chart": "image", "chart_body": "image",
+    "table": "table", "table_body": "table", "code": "code", "code_body": "code",
+    "algorithm_body": "code", "page_footnote": "footnote",
+    "image_caption": "caption", "table_caption": "caption", "chart_caption": "caption", "code_caption": "caption",
+    "image_footnote": "footnote", "table_footnote": "footnote", "chart_footnote": "footnote", "code_footnote": "footnote",
+}
+
+
+def _load_doclib_layout_pages(sha256: str, tier: str, page_count: int | None) -> list[Any]:
+    import sqlite3
+    from mineru.config import get_config
+    from mineru.doclib.core import load_pages_from_done_batches
+
+    cfg = get_config().doclib
+    db_path = Path(cfg.sqlite.path).expanduser().resolve()
+    # mode=ro must never create an empty DB or mutate a user's doclib store.
+    with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True) as db:
+        db.row_factory = sqlite3.Row
+        rows = [dict(row) for row in db.execute(
+            "SELECT page_range, done_at FROM parses WHERE sha256=? AND tier=? AND status='done' ORDER BY done_at DESC",
+            (sha256, tier),
+        )]
+    if not rows or not page_count or page_count < 1:
+        return []
+    expected = set(range(1, page_count + 1))
+    pages = load_pages_from_done_batches(str(Path(cfg.data_dir).expanduser()), sha256, tier, rows, requested_page_numbers=expected)
+    # A partial or stale cache is not a precise whole-document index.
+    if {int(page.page_idx) + 1 for page in pages} != expected:
+        return []
+    return pages
+
+
+def _layout_region(block: Any, page_no: int, fallback_index: int) -> dict[str, Any] | None:
+    bbox = getattr(block, "bbox", None)
+    if not (isinstance(bbox, (list, tuple)) and len(bbox) == 4
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and 0 <= v <= 1 for v in bbox)
+            and bbox[0] < bbox[2] and bbox[1] < bbox[3]):
+        return None
+    block_type = str(getattr(block, "type", ""))
+    index = getattr(block, "index", None)
+    return {"page": page_no, "bbox": list(bbox), "blockType": _BLOCK_TYPES.get(block_type, block_type),
+            "blockIndex": index if isinstance(index, int) and index >= 0 else fallback_index}
+
+
+def _render_layout_pages(pages: Any, source_path: Path, staging_dir: Path, ext: str, *, image_renderer_for_page: Any = None,
+                         write_index: bool = True, index_out: list[Any] | None = None) -> list[dict[str, Any]]:
+    """One export pipeline for local MiddleJson and locally cached doclib pages."""
+    from docvortex.options import LatexDelimitersConfig
+    from docvortex.render.markdown import render_single_block
+    from docvortex.document.pdf import PDFDocument
+
+    page_entries: list[dict[str, Any]] = []
+    dimensions: list[dict[str, Any]] = []
+    blocks: list[dict[str, Any]] = []
+    can_index = ext == "pdf"
+    pdf_doc = PDFDocument(source_path.read_bytes()) if can_index else None
+    try:
+        for page in pages:
+            page_no = int(page.page_idx) + 1
+            if pdf_doc is not None:
+                try:
+                    width, height = pdf_doc.page_size(int(page.page_idx))
+                    if not (math.isfinite(width) and math.isfinite(height) and width > 0 and height > 0):
+                        raise ValueError("Invalid visual page dimensions")
+                    dimensions.append({"page": page_no, "width": width, "height": height})
+                except (AttributeError, ValueError, IndexError):
+                    can_index = False
+            parts: list[str] = []
+            for fallback_index, block in enumerate(page.blocks):
+                if str(getattr(block, "type", "")) in _NOISE_BLOCK_TYPES:
+                    continue
+                kwargs = {"delimiters": LatexDelimitersConfig(), "asset_base_url": ""}
+                if image_renderer_for_page is not None:
+                    kwargs["image_renderer"] = image_renderer_for_page(page_no)
+                rendered = render_single_block(block, **kwargs)
+                if not rendered or not rendered.strip():
+                    continue
+                rendered = rendered.strip()
+                parts.append(rendered)
+                region = _layout_region(block, page_no, fallback_index)
+                if region is None:
+                    can_index = False
+                    continue
+                region["markdown"] = rendered
+                if getattr(block, "continues_prev", False):
+                    region["continuesPrev"] = True
+                images = _extract_image_refs(rendered)
+                if images:
+                    region["images"] = images
+                children: list[dict[str, Any]] = []
+                pending = list(getattr(block, "content", []) or []) if isinstance(getattr(block, "content", None), list) else []
+                while pending:
+                    child = pending.pop(0)
+                    child_region = _layout_region(child, page_no, region["blockIndex"])
+                    if child_region is not None:
+                        children.append(child_region)
+                    if isinstance(getattr(child, "content", None), list):
+                        pending.extend(child.content)
+                if children:
+                    region["children"] = children
+                blocks.append(region)
+            page_md = "\n\n".join(parts).strip()
+            images = _extract_image_refs(page_md)
+            page_entries.append({"page": page_no, "markdown": page_md, "textLength": len(page_md),
+                                 "imageCount": len(images), "mathDensity": compute_math_density(page_md), "images": images})
+    finally:
+        if pdf_doc is not None:
+            pdf_doc.close()
+    if can_index and blocks and len(dimensions) == len(page_entries):
+        index = {"version": 1, "pages": dimensions, "blocks": blocks}
+        if index_out is not None:
+            index_out.append(index)
+        if write_index:
+            (staging_dir / "blocks.json").write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+    return page_entries
+
+
+def _cache_layout_request(req: dict[str, Any]) -> dict[str, Any]:
+    """Read-only probe / layout-only publication. Never connects to or starts a parser."""
+    import hashlib
+    import tempfile
+
+    result = {"ok": True, "backend": "doclib", "tier": req.get("tier", "standard"),
+              "pageCount": 0, "imageFiles": [], "layoutAvailable": False}
+    try:
+        source = Path(req["sourcePath"])
+        root = Path(req["stagingDir"]).resolve()
+        sha256 = req.get("sha256", "")
+        if source.suffix.lower() != ".pdf" or hashlib.sha256(source.read_bytes()).hexdigest() != sha256:
+            return result
+        pages = _load_doclib_layout_pages(sha256, req["tier"], req.get("expectedPageCount"))
+        if not pages:
+            return result
+        from docvortex.document.pdf import PDFDocument
+        with PDFDocument(source.read_bytes()) as pdf:
+            if pdf.page_count != req.get("expectedPageCount"):
+                return result
+        existing = json.loads((root / "pages.json").read_text(encoding="utf-8"))
+        images_by_page = {p["page"]: list(p.get("images", _extract_image_refs(p.get("markdown", "")))) for p in existing["pages"]}
+
+        def image_renderer_for_page(page_no: int) -> Any:
+            remaining = list(images_by_page.get(page_no, []))
+            by_index: dict[int, str] = {}
+
+            def render_image(block: Any) -> str:
+                block_index = int(block.index)
+                if block_index in by_index:
+                    return f"![]({by_index[block_index]})"
+                named = f"images/page_{page_no}_block_{block_index + 1}.png"
+                rel = named if named in remaining else remaining[0] if remaining else None
+                if not rel:
+                    raise ValueError("Cached layout image cannot be linked to the archive")
+                asset = (root / rel).resolve()
+                asset.relative_to(root)
+                if not asset.is_file() or asset.stat().st_size == 0:
+                    raise ValueError("Archived image unavailable")
+                remaining.remove(rel)
+                by_index[block_index] = rel
+                return f"![]({rel})"
+            return render_image
+
+        indexes: list[Any] = []
+        _render_layout_pages(pages, source, root, "pdf", image_renderer_for_page=image_renderer_for_page,
+                             write_index=False, index_out=indexes)
+        if not indexes:
+            return result
+        if req["mode"] == "materialize-layout":
+            # Atomic companion-only publication leaves Markdown, pages and original intact.
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=root, prefix=".blocks-", suffix=".tmp", delete=False) as stream:
+                temporary = Path(stream.name)
+                json.dump(indexes[0], stream, ensure_ascii=False, indent=2)
+            try:
+                os.replace(temporary, root / "blocks.json")
+            finally:
+                temporary.unlink(missing_ok=True)
+        result.update(layoutAvailable=True, pageCount=len(pages))
+    except Exception as exc:
+        print(f"Optional cached layout unavailable: {exc}", file=sys.stderr)
+    return result
+
+
 def _run_via_local_parser(
     source_path: Path,
     staging_dir: Path,
@@ -584,8 +786,6 @@ def _run_via_local_parser(
     from docvortex.assets import parse_image_data_uri_strict
     from docvortex.document.pdf import PDFDocument
     from docvortex.export import materialize_middle, validate_materialized_assets
-    from docvortex.options import LatexDelimitersConfig
-    from docvortex.render.markdown import render_single_block
     from docvortex.schema import ChartBodyBlock, ImageBodyBlock
     from mineru.errors import InvalidRequestError
     from mineru.filetypes import HTML_EXTENSIONS, IMAGE_EXTENSIONS
@@ -675,26 +875,7 @@ def _run_via_local_parser(
             unit="images",
         )
 
-    delimiters = LatexDelimitersConfig()
-    page_entries: list[dict[str, Any]] = []
-    for page in middle_json.pages:
-        parts: list[str] = []
-        for block in page.blocks:
-            rendered = render_single_block(block, delimiters=delimiters, asset_base_url="")
-            if rendered and rendered.strip():
-                parts.append(rendered.strip())
-        page_md = "\n\n".join(parts).strip()
-        page_images = _extract_image_refs(page_md)
-        page_entries.append(
-            {
-                "page": int(page.page_idx) + 1,
-                "markdown": page_md,
-                "textLength": len(page_md),
-                "imageCount": len(page_images),
-                "mathDensity": compute_math_density(page_md),
-                "images": page_images,
-            }
-        )
+    page_entries = _render_layout_pages(middle_json.pages, source_path, staging_dir, ext)
     return page_entries, written_images
 
 
@@ -744,6 +925,10 @@ def main() -> int:
         req = json.loads(raw_req)
     except Exception as exc:
         _REAL_STDOUT.write(json.dumps({"ok": False, "code": "invalid_request", "error": str(exc)}) + "\n")
+        return 0
+
+    if req.get("mode") in {"probe-layout", "materialize-layout"}:
+        _REAL_STDOUT.write(json.dumps(_cache_layout_request(req), ensure_ascii=False) + "\n")
         return 0
 
     try:

@@ -40,6 +40,9 @@ const { PATHS } = await import("../config.ts");
 const {
 	deleteMineruCacheEntry,
 	inspectMineruPathCache,
+	inspectMineruLayoutCache,
+	materializeMineruLayoutFromCache,
+	mineruRunnerOverride,
 	listMineruCacheEntries,
 	prepareMineruDocument,
 	readMineruCacheEntryMeta,
@@ -85,6 +88,63 @@ function fakeExecutor(opts: { onRun?: (req: Parameters<MineruBridgeExecutor>[0])
 }
 
 describe("MinerU cache lifecycle, deduplication, and restricted source access", () => {
+	it("probes cached layout read-only and materializes only a validated companion", async () => {
+		const source = path.join(home, "allowed", "cached-layout.pdf");
+		await fs.writeFile(source, "%PDF cached-layout");
+		const prepared = await prepareMineruDocument(source, { enabled: true }, { executor: fakeExecutor() });
+		assert.ok(prepared.ok);
+		const original = await fs.readFile(path.join(prepared.cacheDir, "pages.json"), "utf8");
+		const modes: string[] = [];
+		mineruRunnerOverride.current = async (request, context) => {
+			modes.push(request.mode!);
+			assert.equal(request.preferServer, false);
+			assert.equal(request.autoStartServer, false);
+			assert.equal(request.expectedPageCount, 1);
+			assert.equal(request.sha256, prepared.meta.sha256);
+			assert.ok(context.signal);
+			if (request.mode === "materialize-layout") await fs.writeFile(path.join(request.stagingDir, "blocks.json"), JSON.stringify({
+				version: 1, pages: [{ page: 1, width: 600, height: 800 }],
+				blocks: [{ page: 1, blockType: "heading", blockIndex: 0, bbox: [0.1, 0.1, 0.9, 0.2], markdown: "# Heading" }],
+			}));
+			return { ok: true, backend: "doclib", tier: request.tier, pageCount: 1, imageFiles: [], layoutAvailable: true };
+		};
+		try {
+			assert.equal(await inspectMineruLayoutCache(prepared.cacheKey), true);
+			assert.equal(await fs.stat(path.join(prepared.cacheDir, "blocks.json")).then(() => true, () => false), false);
+			assert.equal(await materializeMineruLayoutFromCache(prepared.cacheKey), true);
+			assert.equal(await fs.readFile(path.join(prepared.cacheDir, "pages.json"), "utf8"), original);
+			assert.deepEqual(modes, ["probe-layout", "materialize-layout"]);
+			await fs.writeFile(path.join(prepared.cacheDir, "blocks.json"), "{}");
+			mineruRunnerOverride.current = async request => ({ ok: true, backend: "doclib", tier: request.tier, pageCount: 1, imageFiles: [], layoutAvailable: true });
+			assert.equal(await materializeMineruLayoutFromCache(prepared.cacheKey), false);
+		} finally {
+			delete mineruRunnerOverride.current;
+		}
+	});
+	it("keeps layout indexes optional and rebuilds or deletes them with their managed archive", async () => {
+		const source = path.join(home, "allowed", "layout.pdf");
+		await fs.writeFile(source, "%PDF layout lifecycle");
+		const base = fakeExecutor();
+		const executor: MineruBridgeExecutor = async (request, context) => {
+			const result = await base(request, context);
+			await fs.writeFile(path.join(request.stagingDir, "blocks.json"), JSON.stringify({ version: 1,
+				pages: [{ page: 1, width: 600, height: 800 }],
+				blocks: [{ page: 1, blockType: "heading", blockIndex: 0, bbox: [0.1, 0.1, 0.9, 0.2], markdown: "# Heading" }],
+			}));
+			return result;
+		};
+		const first = await prepareMineruDocument(source, { enabled: true }, { executor });
+		assert.ok(first.ok);
+		assert.equal((await listMineruCacheEntries()).find(e => e.cacheKey === first.cacheKey)?.hasLayoutIndex, true);
+		const valid = await readValidMineruCache(first.cacheDir, first.meta.sha256, first.meta.tier);
+		assert.equal(valid?.layoutIndex?.blocks.length, 1);
+		const rebuilt = await prepareMineruDocument(source, { enabled: true }, { executor: base, force: true });
+		assert.ok(rebuilt.ok);
+		assert.equal((await listMineruCacheEntries()).find(e => e.cacheKey === first.cacheKey)?.hasLayoutIndex, false);
+		assert.equal(await fs.stat(path.join(rebuilt.cacheDir, "blocks.json")).then(() => true, () => false), false);
+		await deleteMineruCacheEntry(rebuilt.cacheKey);
+		assert.equal(await fs.stat(rebuilt.cacheDir).then(() => true, () => false), false);
+	});
 	it("under NODE_ENV=test, resolveMineruEnvironment ignores ambient installs unless overridden", () => {
 		const env = process.env as Record<string, string | undefined>;
 		const prevNodeEnv = env.NODE_ENV;
