@@ -893,4 +893,3 @@ export function summarizePaperDirectoryProgress(
 		totalCount: progressSource.length,
 	};
 }
-
