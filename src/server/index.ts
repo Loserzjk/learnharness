@@ -82,3 +82,4 @@ export * from "./custom-provider.ts";
 export { customProviderGet, customProviderMutation } from "./custom-provider-http.ts";
 
 export { codexCliInstallationResponse, codexCliStatusResponse, codexCliSettingsChanged, readCodexCliStatus } from "./codex-cli.ts";
+export { listOfflineKits, resolveOfflineKitBundles } from "../visual-engine/kits.ts";

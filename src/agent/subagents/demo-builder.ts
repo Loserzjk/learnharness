@@ -4,7 +4,14 @@ import type { Usage } from "@earendil-works/pi-ai";
 import { serverExecute } from "../tool-execute.ts";
 import type { PiEngine } from "../models.ts";
 import { runSubagent } from "./pi-run.ts";
-import type { DemoResult } from "../../core/contracts.ts";
+import {
+	assembleDemoDocument,
+	normalizeDemoKits,
+	resolveVisualThemePalette,
+	type DemoKitId,
+	type DemoResult,
+} from "../../core/index.ts";
+import { resolveOfflineKitBundles } from "../../visual-engine/kits.ts";
 import { getHeadless, type DemoRunResult, type HeadlessApi } from "./headless.ts";
 import { healToolRecord } from "../tools/heal.ts";
 
@@ -50,9 +57,16 @@ const INSTRUCTIONS = `You are a demo builder — a specialist sub-agent inside a
 receive a brief for ONE interactive teaching instrument and deliver a single self-contained HTML document
 that runs it. You never see the lesson; the brief is everything you know.
 
-Runtime contract (the document runs in a sandboxed iframe, sandbox="allow-scripts", opaque origin):
-- Single file. Vanilla JS + Canvas 2D or SVG. CDN imports (e.g. a plotting or math library) are allowed
-  when they genuinely help — but prefer dependency-free; you own the failure if a CDN import fails.
+Runtime contract (the document runs in a strict OFFLINE sandboxed iframe, sandbox="allow-scripts", opaque origin, connect-src 'none'):
+- NEVER use external CDN URLs (https:// or http://) — all external network requests are blocked by CSP and headless verification.
+- Declare built-in offline kits in write_demo's \`kits\` array instead, and the runtime injects them for you:
+  * "lh-visual-kit": lightweight UI & canvas/SVG shell (window.LHVisualKit / window.LH: shell, slider, toggle, stepper, playPause, legend, canvas, svg, coords, theme, onTheme, ready) + semantic theme CSS vars (--lh-bg, --lh-surface, --lh-border, --lh-fg, --lh-muted, --lh-accent, etc.).
+  * "echarts": window.echarts for interactive charts.
+  * "elk": window.ELK for layered graph/architecture layout.
+  * "mermaid": window.mermaid for flowcharts/sequence/state diagrams.
+  * "katex": window.katex (+ offline fonts/CSS) for LaTeX math.
+  * "math-plot": coordinate helper metadata.
+- Set \`themeAware: true\` when your demo uses semantic --lh-* CSS vars or LHVisualKit.onTheme(...) so it natively adapts to LearnHarness light/dark themes.
 - NO localStorage, sessionStorage, or document.cookie — the sandbox makes them throw.
 - The parent sizes the iframe to the document height automatically; just build normal flowing layout.
   Make the demo fill the width and size its own height sensibly.
@@ -77,13 +91,25 @@ Never claim success you did not see: a PASSED run_demo is the only definition of
 
 interface BuilderState {
 	html: string | null;
+	kits: DemoKitId[];
+	themeAware: boolean | undefined;
 	/** The html that the last run_demo tested (null = never tested). */
 	testedHtml: string | null;
 	lastResult: DemoRunResult | null;
 }
 
 const writeDemoInput = Type.Object({
-	html: Type.String({ description: "The complete HTML document: <!doctype html>…</html>, all JS inline." }),
+	html: Type.String({ description: "The compact HTML document: <!doctype html>…</html>, domain logic inline (never paste third-party library source)." }),
+	kits: Type.Optional(
+		Type.Array(Type.String(), {
+			description: "Optional offline kits to inject on demand: 'lh-visual-kit', 'echarts', 'elk', 'mermaid', 'katex', 'math-plot'.",
+		}),
+	),
+	themeAware: Type.Optional(
+		Type.Boolean({
+			description: "Set true when the demo uses semantic --lh-* CSS vars or LHVisualKit.onTheme for native light/dark theme sync.",
+		}),
+	),
 });
 
 const runDemoInput = Type.Object({
@@ -109,9 +135,11 @@ export function createDemoBuilderTools(
 				"Write the complete self-contained HTML document for the demo (overwrites any previous version). " +
 				"Always follow with run_demo to test it headlessly.",
 			parameters: writeDemoInput,
-			execute: serverExecute("write_demo", writeDemoInput, async ({ html }) => {
+			execute: serverExecute("write_demo", writeDemoInput, async ({ html, kits, themeAware }) => {
 				if (!html || html.trim().length === 0) return "ERROR: empty document — write the full HTML.";
 				state.html = html;
+				state.kits = normalizeDemoKits(kits);
+				state.themeAware = themeAware ?? (state.kits.includes("lh-visual-kit") ? true : undefined);
 				onActivity?.(`write_demo: ${(html.length / 1024).toFixed(1)} KB`);
 				return `Saved (${html.length} bytes). Now call run_demo to test it — never deliver untested.`;
 			}),
@@ -129,7 +157,8 @@ export function createDemoBuilderTools(
 				if (reason) return `HEADLESS UNAVAILABLE: ${reason}`;
 				let result: DemoRunResult;
 				try {
-					result = await headless.runDemo(state.html, probe ? { probe } : undefined);
+					const assembled = assembleDemoForVerification(state);
+					result = await headless.runDemo(assembled, probe ? { probe } : undefined);
 				} catch (err) {
 					const msg = err instanceof Error ? err.message : String(err);
 					onActivity?.("run_demo: browser error");
@@ -181,6 +210,19 @@ function failureSummary(result: DemoRunResult | null): string {
 	return details.length > 0 ? `${summarizeCounts(result)} — ${details.join(" | ")}` : summarizeCounts(result);
 }
 
+function assembleDemoForVerification(state: BuilderState): string {
+	const raw = state.html ?? "";
+	if (state.kits.length === 0 && !state.themeAware) {
+		return raw;
+	}
+	return assembleDemoDocument({
+		html: raw,
+		kits: state.kits,
+		kitBundles: resolveOfflineKitBundles(state.kits),
+		initialTheme: { mode: "light", palette: resolveVisualThemePalette("light") },
+	});
+}
+
 export async function runDemoBuilder(input: DemoBuilderInput, opts: DemoBuilderOptions = {}): Promise<DemoResult> {
 	const headless = opts.headless ?? getHeadless();
 	const title = input.title.trim() || "Interactive demo";
@@ -192,7 +234,7 @@ export async function runDemoBuilder(input: DemoBuilderInput, opts: DemoBuilderO
 		return { title, html: "", tested: true, notes: `FAILED: ${reason}` };
 	}
 
-	const state: BuilderState = { html: null, testedHtml: null, lastResult: null };
+	const state: BuilderState = { html: null, kits: [], themeAware: undefined, testedHtml: null, lastResult: null };
 
 	const prompt = [
 		`Demo title: ${title}`,
@@ -237,7 +279,7 @@ export async function runDemoBuilder(input: DemoBuilderInput, opts: DemoBuilderO
 		opts.onActivity?.("final verification");
 		let verify: DemoRunResult;
 		try {
-			verify = await headless.runDemo(state.html);
+			verify = await headless.runDemo(assembleDemoForVerification(state));
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
 			return { title, html: "", tested: true, notes: `FAILED: final verification crashed — ${msg}` };
@@ -253,5 +295,12 @@ export async function runDemoBuilder(input: DemoBuilderInput, opts: DemoBuilderO
 		}
 	}
 
-	return { title, html: state.html, tested: true, notes: notes(finalText) };
+	return {
+		title,
+		html: state.html,
+		tested: true,
+		notes: notes(finalText),
+		...(state.kits.length > 0 ? { kits: state.kits } : {}),
+		...(state.themeAware !== undefined ? { themeAware: state.themeAware } : {}),
+	};
 }

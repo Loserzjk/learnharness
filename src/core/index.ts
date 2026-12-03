@@ -84,6 +84,8 @@ export * from "./file-access.ts";
 export * from "./themes.ts";
 export * from "./visual-theme.ts";
 export * from "./visual-echarts.ts";
+export * from "./lh-visual-kit.ts";
+export * from "./visual-demo-assembler.ts";
 export * from "./dictation.ts";
 // graph-deletion.ts (wave 6): the whole module is PURE but storage-port
 // driven — the deletion RUNS server-side only. The shell needs exactly one

@@ -91,7 +91,7 @@ import {
 	paperLocalDirPath,
 } from "@/components/paper-outline-drawer";
 import { PlanMarginalia, planExists } from "@/components/plan-window";
-import { MermaidOverlay, SessionMermaidContext, type SessionImage } from "@/components/session-overlay";
+import { DemoOverlay, MermaidOverlay, SessionMermaidContext, type SessionDemo, type SessionImage } from "@/components/session-overlay";
 import { AbortTurnDialog, type AbortMode } from "@/components/abort-turn-dialog";
 import { ArrowRightIcon, BookOpenIcon, DumbbellIcon, MessageCircleQuestionIcon, WaypointsIcon } from "lucide-react";
 import type { PlanBlockData } from "@/src/core";
@@ -569,7 +569,7 @@ export function Chat({
 			const target = escAbortTarget({
 				abortAsk: abortAskRef.current !== null,
 				sideThread: sideThreadOpenRef.current,
-				mermaidFocus: mermaidFocusRef.current !== null || figureFocusRef.current !== null,
+				mermaidFocus: mermaidFocusRef.current !== null || figureFocusRef.current !== null || demoFocusRef.current !== null,
 				planOpen: planOpenRef.current,
 				setupOpen: setupOpenRef.current,
 				pending: pendingRef.current !== null || pluginQuestion !== null,
@@ -580,7 +580,7 @@ export function Chat({
 			else if (target === "question") { pluginAbortTarget.current = pluginQuestion; setAbortAsk("question"); }
 			else if (target === "problem") setAbortAsk("problem");
 			else if (target === "turn") setAbortAsk("turn");
-			else if (target === "mermaid") setMermaidFocus(null);
+			else if (target === "mermaid") { setMermaidFocus(null); setFigureFocus(null); setDemoFocus(null); }
 			else if (target === "plan") setPlanOpen(false);
 			// setup closes itself; null = nothing to do — both claimed.
 		};
@@ -1354,6 +1354,7 @@ export function Chat({
 	// overlay shell as mermaid, but carrying the raw svg + the card's invert
 	// state so the fullscreen view stays faithful to the toggled card.
 	const [figureFocus, setFigureFocus] = useState<{ svg: string; inverted: boolean; echartsSpec?: import("@/src/core").EChartsVisualSpec } | { image: SessionImage } | null>(null);
+	const [demoFocus, setDemoFocus] = useState<SessionDemo | null>(null);
 
 	// Overlay mirrors for the layered-Esc gate (owner 2026-10-04): the
 	// lh:kbd-abort-turn handler reads these at EVENT time — declared here
@@ -1365,6 +1366,8 @@ export function Chat({
 	// document level by the overlay itself); the window chain must stay out.
 	const figureFocusRef = useRef(figureFocus);
 	figureFocusRef.current = figureFocus;
+	const demoFocusRef = useRef(demoFocus);
+	demoFocusRef.current = demoFocus;
 	const planOpenRef = useRef(planOpen);
 	planOpenRef.current = planOpen;
 	const setupOpenRef = useRef(setupOpen);
@@ -1874,6 +1877,7 @@ export function Chat({
 				openMermaid: setMermaidFocus,
 				openFigure: (svg, inverted, echartsSpec) => setFigureFocus({ svg, inverted, echartsSpec }),
 				openImage: image => setFigureFocus({ image }),
+				openDemo: setDemoFocus,
 			}}
 		>
 		<JobsContext.Provider value={jobs}>
@@ -2663,6 +2667,9 @@ export function Chat({
 						{...figureFocus}
 						onClose={() => setFigureFocus(null)}
 					/>
+				)}
+				{demoFocus !== null && (
+					<DemoOverlay demo={demoFocus} onClose={() => setDemoFocus(null)} />
 				)}
 				{planOpen && <PlanPopup messages={messages} onClose={() => setPlanOpen(false)} />}
 				{paperOutlineOpen && ((sectionThreadsEnabled && paperDirectoryEntries.length > 0) || (paperOutline && paperOutlineStatuses)) && (

@@ -229,13 +229,20 @@ export interface DemoToolInput {
 	brief: string;
 }
 
+export const DEMO_KIT_IDS = ["elk", "mermaid", "echarts", "katex", "math-plot", "lh-visual-kit"] as const;
+export type DemoKitId = (typeof DEMO_KIT_IDS)[number];
+
 export interface DemoResult {
 	title: string;
-	/** Self-contained single-file HTML/JS document (sandboxed-iframe ready). */
+	/** Compact demo HTML/JS source (or full legacy single-file HTML for historical records). */
 	html: string;
 	/** The builder sub-agent headlessly executed the demo before delivery. */
 	tested: true;
 	notes?: string;
+	/** Declared offline kits to inline on demand (never persisted as library payloads). */
+	kits?: DemoKitId[];
+	/** True when the demo uses semantic --lh-* CSS vars and host theme sync. */
+	themeAware?: boolean;
 }
 
 export interface VisualToolInput {

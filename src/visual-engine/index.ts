@@ -3,6 +3,7 @@ export {
 	getOfflineKitManifest,
 	listOfflineKits,
 	resolveOfflineKitBundle,
+	resolveOfflineKitBundles,
 	type OfflineKitBundle,
 	type OfflineKitManifest,
 	type VisualKitId,

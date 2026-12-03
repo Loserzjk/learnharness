@@ -314,7 +314,7 @@ async function withBrowserPage<T>(fn: (page: import("puppeteer-core").Page) => P
 // any local file. As a second layer, requests for any other scheme (file:
 // included) are aborted while the page is loaded.
 
-const ISOLATED_PAGE_SCHEMES = new Set(["http:", "https:", "data:", "blob:", "about:"]);
+const ISOLATED_PAGE_SCHEMES = new Set(["data:", "blob:", "about:"]);
 
 /** Request filter for isolated pages (pure; exported for tests). */
 export function isIsolatedPageRequestAllowed(url: string): boolean {
@@ -383,7 +383,16 @@ export async function runDemoOnPage(page: import("puppeteer-core").Page, html: s
 		if (msg.type() === "error") consoleErrors.push(msg.text());
 	};
 	const onError = (err: unknown) => pageErrors.push(err instanceof Error ? err.message : String(err));
-	const onFailed = (req: import("puppeteer-core").HTTPRequest) => failedRequests.push(`${req.url()} (${req.failure()?.errorText ?? "failed"})`);
+	const onFailed = (req: import("puppeteer-core").HTTPRequest) => {
+		const url = req.url();
+		if (/^https?:/i.test(url)) {
+			failedRequests.push(
+				`${url} (blocked by offline sandbox — external http/https requests are forbidden; use built-in offline kits: lh-visual-kit, elk, mermaid, echarts, katex, math-plot)`,
+			);
+			return;
+		}
+		failedRequests.push(`${url} (${req.failure()?.errorText ?? "failed"})`);
+	};
 	page.on("console", onConsole);
 	page.on("pageerror", onError);
 	page.on("requestfailed", onFailed);
