@@ -38,6 +38,7 @@ const {
 	PaperOutlineError,
 	derivePaperOutlineStatuses,
 	derivePaperOutlineStatusesLh,
+	derivePaperSectionMessageIds,
 	derivedPaperSectionStatus,
 	latestPaperOutline,
 } = await import("../src/core/paper-outline.ts");
@@ -344,5 +345,37 @@ describe("hierarchical paper outline & explicit progress (Ticket 04)", () => {
 			view.some((m) => m.role === "user" && m.parts.some((p) => p.type === "data-paper-jump")),
 			"projectView emits data-paper-jump part",
 		);
+	});
+
+	it("maps visited/current sections to their explanation message ids via derivePaperSectionMessageIds", () => {
+		const outline = createPaperOutline([
+			{ id: "intro", title: "1. Intro", depth: 1 },
+			{ id: "method", title: "2. Method", depth: 1 },
+			{ id: "conclusion", title: "3. Conclusion", depth: 1 },
+		]);
+		const map = derivePaperSectionMessageIds(outline, [
+			{
+				id: "msg-intro",
+				parts: [
+					{ type: "tool-paper_advance_section", state: "output-available", input: { sectionId: "intro", action: "enter" }, output: { ok: true, sectionId: "intro", action: "enter" } },
+				],
+			},
+			{
+				id: "msg-method",
+				parts: [
+					{ type: "tool-paper_advance_section", state: "output-available", input: { sectionId: "intro", action: "complete" }, output: { ok: true, sectionId: "intro", action: "complete" } },
+					{ type: "tool-paper_advance_section", state: "output-available", input: { sectionId: "method", action: "enter" }, output: { ok: true, sectionId: "method", action: "enter" } },
+				],
+			},
+			{
+				id: "msg-err",
+				parts: [
+					{ type: "tool-paper_advance_section", state: "output-error", input: { sectionId: "conclusion", action: "enter" } },
+				],
+			},
+		]);
+		assert.equal(map.get("intro"), "msg-intro", "complete should not overwrite prior enter message id");
+		assert.equal(map.get("method"), "msg-method");
+		assert.equal(map.has("conclusion"), false, "errored tool call must not record a message id");
 	});
 });

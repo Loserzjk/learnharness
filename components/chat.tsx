@@ -59,6 +59,7 @@ import {
 	firstSourceTextParts,
 	cliContextWindowOf,
 	derivePaperOutlineStatuses,
+	derivePaperSectionMessageIds,
 	isPaperContinueReady,
 	latestPaperOutline,
 	messageAnchorId,
@@ -1342,6 +1343,10 @@ export function Chat({
 		() => (paperOutline ? derivePaperOutlineStatuses(paperOutline, messages) : null),
 		[paperOutline, messages],
 	);
+	const paperSectionMessageIds = useMemo(
+		() => (paperOutline ? derivePaperSectionMessageIds(paperOutline, messages) : undefined),
+		[paperOutline, messages],
+	);
 
 	const paperContinueReady = isPaperContinueReady({
 		kind,
@@ -1383,6 +1388,43 @@ export function Chat({
 			setComposerDraftRevision((r) => r + 1);
 		},
 		[recordComposerText],
+	);
+	const locatePaperSection = useCallback(
+		(sectionId: string) => {
+			const messageId = paperSectionMessageIds?.get(sectionId);
+			const container = transcriptElementRef.current;
+			const target = messageId
+				? (container?.querySelector(`[data-message-id="${messageId}"]`) as HTMLElement | null)
+				: null;
+			if (!target) {
+				const section = paperOutline?.sections.find((s) => s.id === sectionId);
+				if (busy || pending || pluginOwnsDock) {
+					if (section) stagePaperJump(section);
+				} else {
+					submitPaperJump(sectionId);
+				}
+				return;
+			}
+			setPaperOutlineOpen(false);
+			requestAnimationFrame(() => {
+				if (typeof target.scrollIntoView === "function") {
+					target.scrollIntoView({ behavior: "smooth", block: "center" });
+				}
+				target.classList.add("lh-source-highlight");
+				setTimeout(() => {
+					target.classList.remove("lh-source-highlight");
+				}, 1600);
+			});
+		},
+		[
+			busy,
+			paperOutline?.sections,
+			paperSectionMessageIds,
+			pending,
+			pluginOwnsDock,
+			stagePaperJump,
+			submitPaperJump,
+		],
 	);
 
 	// ── Session usage (wave-4 stats bar) ──
@@ -2432,10 +2474,12 @@ export function Chat({
 					<PaperOutlineDrawer
 						outline={paperOutline}
 						statuses={paperOutlineStatuses}
+						sectionMessageIds={paperSectionMessageIds}
 						chatId={chatId}
 						paperDirPath={paperLocalDirPath(paperState)}
 						busy={busy}
 						hasPendingCheck={Boolean(pending || pluginOwnsDock)}
+						onLocate={locatePaperSection}
 						onJump={submitPaperJump}
 						onStageJump={stagePaperJump}
 						onClose={() => setPaperOutlineOpen(false)}

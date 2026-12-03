@@ -130,6 +130,7 @@ export function paperOutlineToText(outline: PaperOutline | undefined, messages: 
 }
 
 interface PartsCarrier {
+	id?: string;
 	parts: Array<{ type: string; state?: string; input?: unknown; output?: unknown }>;
 }
 
@@ -220,6 +221,39 @@ export function derivePaperOutlineStatuses(
 	}
 
 	return state;
+}
+
+/**
+ * Map each sectionId in the outline to the assistant message id where its
+ * explanation lives (`paper_advance_section` with `action: "enter"` preferred;
+ * falls back to the first non-error `paper_advance_section` call if only
+ * `"complete"` was recorded).
+ */
+export function derivePaperSectionMessageIds(
+	outline: PaperOutline,
+	messages: readonly PartsCarrier[],
+): ReadonlyMap<string, string> {
+	const validIds = new Set(outline.sections.map((s) => s.id));
+	const result = new Map<string, string>();
+
+	for (const m of messages) {
+		if (!m.id) continue;
+		for (const part of m.parts) {
+			if (part.type !== "tool-paper_advance_section") continue;
+			if (part.state === "output-error") continue;
+			const input = part.input as { sectionId?: unknown; action?: unknown } | undefined;
+			const output = part.output as { sectionId?: unknown; action?: unknown; ok?: unknown } | undefined;
+			if (output && output.ok === false) continue;
+			const sectionId = output?.sectionId ?? input?.sectionId;
+			const action = output?.action ?? input?.action;
+			if (typeof sectionId !== "string" || !validIds.has(sectionId)) continue;
+			if (action !== "complete" || !result.has(sectionId)) {
+				result.set(sectionId, m.id);
+			}
+		}
+	}
+
+	return result;
 }
 
 export function derivePaperOutlineStatusesLh(

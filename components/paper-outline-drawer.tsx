@@ -192,20 +192,24 @@ export function PaperOutlineChip({
 export function PaperOutlineDrawer({
 	outline,
 	statuses,
+	sectionMessageIds,
 	chatId,
 	paperDirPath,
 	busy,
 	hasPendingCheck,
+	onLocate,
 	onJump,
 	onStageJump,
 	onClose,
 }: {
 	outline: PaperOutline;
 	statuses: DerivedPaperOutlineStatuses;
+	sectionMessageIds?: ReadonlyMap<string, string>;
 	chatId?: string;
 	paperDirPath?: string;
 	busy: boolean;
 	hasPendingCheck: boolean;
+	onLocate?: (sectionId: string) => void;
 	onJump: (sectionId: string) => void;
 	onStageJump: (section: PaperOutlineSection) => void;
 	onClose: () => void;
@@ -341,24 +345,16 @@ export function PaperOutlineDrawer({
 								const status = derivedPaperSectionStatus(statuses, section.id);
 								const pageRange = formatPageRange(section);
 								const indentPx = Math.max(0, section.depth - 1) * 16 + 10;
+								const hasRecordedExplanation = sectionMessageIds
+									? sectionMessageIds.has(section.id)
+									: status !== "upcoming";
+								const canLocate = Boolean(onLocate && hasRecordedExplanation);
 
 								return (
-									<button
+									<div
 										key={section.id}
-										type="button"
-										data-testid={`paper-outline-section-${section.id}`}
-										data-section-status={status}
-										style={{ paddingLeft: `${indentPx}px` }}
-										onClick={() => {
-											if (blocked) {
-												setStagedSection(section);
-												onStageJump(section);
-											} else {
-												onJump(section.id);
-											}
-										}}
 										className={cn(
-											"flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg py-2 pr-3 text-left text-sm transition-colors",
+											"flex w-full items-center gap-1 rounded-lg pr-1.5 transition-colors",
 											status === "current"
 												? "bg-primary/10 font-medium text-foreground ring-1 ring-primary/30"
 												: status === "visited"
@@ -366,37 +362,73 @@ export function PaperOutlineDrawer({
 													: "text-foreground/90 hover:bg-accent/70",
 										)}
 									>
-										<div className="flex min-w-0 items-center gap-2">
-											{status === "current" ? (
-												<CircleDotIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-											) : status === "visited" ? (
-												<CheckCircle2Icon className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-											) : (
-												<CircleIcon className="size-3.5 shrink-0 text-muted-foreground/60" aria-hidden="true" />
-											)}
-											<span className="truncate">{section.title}</span>
-											{section.source === "appendix" && (
-												<span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-													附录
-												</span>
-											)}
-										</div>
-										<div className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground">
-											{pageRange && <span className="font-mono">{pageRange}</span>}
-											<span
-												className={cn(
-													"rounded px-1.5 py-0.5 text-[10px] font-medium",
-													status === "current"
-														? "bg-primary/15 text-primary"
-														: status === "visited"
-															? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-															: "bg-muted text-muted-foreground",
+										<button
+											type="button"
+											data-testid={`paper-outline-section-${section.id}`}
+											data-section-status={status}
+											style={{ paddingLeft: `${indentPx}px` }}
+											onClick={() => {
+												if (canLocate) {
+													onLocate!(section.id);
+												} else if (blocked) {
+													setStagedSection(section);
+													onStageJump(section);
+												} else {
+													onJump(section.id);
+												}
+											}}
+											className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 py-2 pr-1.5 text-left text-sm"
+										>
+											<div className="flex min-w-0 items-center gap-2">
+												{status === "current" ? (
+													<CircleDotIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+												) : status === "visited" ? (
+													<CheckCircle2Icon className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+												) : (
+													<CircleIcon className="size-3.5 shrink-0 text-muted-foreground/60" aria-hidden="true" />
 												)}
+												<span className="truncate">{section.title}</span>
+												{section.source === "appendix" && (
+													<span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+														附录
+													</span>
+												)}
+											</div>
+											<div className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground">
+												{pageRange && <span className="font-mono">{pageRange}</span>}
+												<span
+													className={cn(
+														"rounded px-1.5 py-0.5 text-[10px] font-medium",
+														status === "current"
+															? "bg-primary/15 text-primary"
+															: status === "visited"
+																? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+																: "bg-muted text-muted-foreground",
+													)}
+												>
+													{status === "current" ? "当前" : status === "visited" ? "已读" : "未读"}
+												</span>
+											</div>
+										</button>
+										{canLocate && (
+											<button
+												type="button"
+												data-testid={`paper-outline-reexplain-${section.id}`}
+												title="让 AI 重新讲解该小节"
+												onClick={() => {
+													if (blocked) {
+														setStagedSection(section);
+														onStageJump(section);
+													} else {
+														onJump(section.id);
+													}
+												}}
+												className="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
 											>
-												{status === "current" ? "当前" : status === "visited" ? "已读" : "未读"}
-											</span>
-										</div>
-									</button>
+												重讲
+											</button>
+										)}
+									</div>
 								);
 							})}
 						</div>

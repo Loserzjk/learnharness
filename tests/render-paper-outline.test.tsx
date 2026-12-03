@@ -157,12 +157,12 @@ describe("PaperOutlineChip & PaperOutlineDrawer (Ticket 04)", () => {
 			const notice = dom.rootEl.querySelector('[data-testid="paper-outline-guard-notice"]');
 			assert.ok(notice, "busy guardrail notice should render");
 
-			const introBtn = dom.rootEl.querySelector('[data-testid="paper-outline-section-intro"]') as HTMLButtonElement;
+			const busyAppBtn = dom.rootEl.querySelector('[data-testid="paper-outline-section-app-a"]') as HTMLButtonElement;
 			await act(async () => {
-				introBtn.click();
+				busyAppBtn.click();
 			});
 			assert.deepEqual(jumped, ["app-a"], "must not jump while busy");
-			assert.deepEqual(staged, ["intro"], "should stage jump request into composer");
+			assert.deepEqual(staged, ["app-a"], "should stage jump request into composer");
 
 			// 3. Pending check -> onJump does NOT fire, guard notice shows, onStageJump fires
 			await act(async () => {
@@ -182,10 +182,10 @@ describe("PaperOutlineChip & PaperOutlineDrawer (Ticket 04)", () => {
 			});
 			assert.ok(dom.rootEl.querySelector('[data-testid="paper-outline-guard-notice"]'));
 			await act(async () => {
-				introBtn.click();
+				appBtn.click();
 			});
 			assert.deepEqual(jumped, ["app-a"], "must not jump while check is pending");
-			assert.deepEqual(staged, ["intro", "intro"]);
+			assert.deepEqual(staged, ["app-a", "app-a"]);
 
 			await act(async () => {
 				root.unmount();
@@ -406,6 +406,94 @@ describe("PaperOutlineChip & PaperOutlineDrawer (Ticket 04)", () => {
 		} finally {
 			g.Element = prevElement;
 			g.Event = prevEvent;
+			dom.cleanup();
+		}
+	});
+
+	it("locates existing explanation on visited/current section click (even when busy) and exposes re-explain button", async () => {
+		const dom = installDom();
+		try {
+			const located: string[] = [];
+			const jumped: string[] = [];
+			const staged: string[] = [];
+			const sectionMessageIds = new Map<string, string>([
+				["intro", "msg-intro"],
+				["method-attn", "msg-attn"],
+			]);
+			const root = createRoot(dom.rootEl);
+
+			await act(async () => {
+				root.render(
+					<InteractionLayersProvider>
+						<PaperOutlineDrawer
+							outline={SAMPLE_OUTLINE}
+							statuses={SAMPLE_STATUSES}
+							sectionMessageIds={sectionMessageIds}
+							busy={false}
+							hasPendingCheck={false}
+							onLocate={(id) => located.push(id)}
+							onJump={(id) => jumped.push(id)}
+							onStageJump={(sec) => staged.push(sec.id)}
+							onClose={() => {}}
+						/>
+					</InteractionLayersProvider>,
+				);
+			});
+
+			const introBtn = dom.rootEl.querySelector('[data-testid="paper-outline-section-intro"]') as HTMLButtonElement;
+			const introReexplainBtn = dom.rootEl.querySelector('[data-testid="paper-outline-reexplain-intro"]') as HTMLButtonElement;
+			assert.ok(introBtn && introReexplainBtn, "visited row should render locate button and re-explain button");
+			assert.equal(
+				dom.rootEl.querySelector('[data-testid="paper-outline-reexplain-app-a"]'),
+				null,
+				"upcoming row should not render re-explain button",
+			);
+
+			await act(async () => {
+				introBtn.click();
+			});
+			assert.deepEqual(located, ["intro"]);
+			assert.equal(jumped.length, 0);
+
+			await act(async () => {
+				introReexplainBtn.click();
+			});
+			assert.deepEqual(jumped, ["intro"]);
+
+			// Busy / pending check should still allow locating existing explanation directly
+			await act(async () => {
+				root.render(
+					<InteractionLayersProvider>
+						<PaperOutlineDrawer
+							outline={SAMPLE_OUTLINE}
+							statuses={SAMPLE_STATUSES}
+							sectionMessageIds={sectionMessageIds}
+							busy={true}
+							hasPendingCheck={true}
+							onLocate={(id) => located.push(id)}
+							onJump={(id) => jumped.push(id)}
+							onStageJump={(sec) => staged.push(sec.id)}
+							onClose={() => {}}
+						/>
+					</InteractionLayersProvider>,
+				);
+			});
+
+			await act(async () => {
+				introBtn.click();
+			});
+			assert.deepEqual(located, ["intro", "intro"], "locating visited section should work while busy/pending");
+			assert.equal(staged.length, 0);
+
+			await act(async () => {
+				introReexplainBtn.click();
+			});
+			assert.deepEqual(staged, ["intro"], "re-explain while busy should stage into composer");
+
+			await act(async () => {
+				root.unmount();
+			});
+		} finally {
 			dom.cleanup();
 		}
 	});
