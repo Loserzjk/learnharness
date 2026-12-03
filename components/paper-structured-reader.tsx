@@ -138,6 +138,7 @@ interface StructuredBilingualReaderProps {
 	onLocateExplanation?: (anchor: PaperParagraphTurnAnchor) => void;
 	activeFigureId?: string | null;
 	onPinFigure?: (fig: PaperDocumentFigure) => void;
+	onLocatePdfParagraph?: (paragraph: PaperWorkbenchParagraph) => void;
 }
 
 function InlineFigureReferenceBar({
@@ -224,6 +225,7 @@ function ParagraphBlock({
 	onLocateExplanation,
 	activeFigureId,
 	onPinFigure,
+	onLocatePdfParagraph,
 }: {
 	paragraph: PaperWorkbenchParagraph;
 	proseText: string;
@@ -246,6 +248,7 @@ function ParagraphBlock({
 	onLocateExplanation?: (anchor: PaperParagraphTurnAnchor) => void;
 	activeFigureId?: string | null;
 	onPinFigure?: (fig: PaperDocumentFigure) => void;
+	onLocatePdfParagraph?: (paragraph: PaperWorkbenchParagraph) => void;
 }) {
 	const headingMatch = HEADING_RE.exec(proseText.trim());
 	const isHeading = Boolean(headingMatch);
@@ -275,9 +278,24 @@ function ParagraphBlock({
 			)}
 		>
 			<div data-paper-paragraph-meta="true" className="mb-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground/70 select-none">
-				<span>
-					¶{paragraph.index} · p. {paragraph.page}
-				</span>
+				{onLocatePdfParagraph ? (
+					<button
+						type="button"
+						data-testid={`paper-paragraph-pdf-jump-${paragraph.id}`}
+						data-paragraph-pdf-jump="true"
+						onClick={() => onLocatePdfParagraph(paragraph)}
+						title={`在原版 PDF 第 ${paragraph.page} 页定位此段`}
+						className="inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-primary/10 hover:text-primary"
+					>
+						<span>
+							¶{paragraph.index} · p. {paragraph.page}
+						</span>
+					</button>
+				) : (
+					<span>
+						¶{paragraph.index} · p. {paragraph.page}
+					</span>
+				)}
 
 				<div className="flex items-center gap-1.5">
 					{!isHeading && explainedTurn && onLocateExplanation && (
@@ -469,6 +487,7 @@ export function StructuredBilingualReader({
 	onLocateExplanation,
 	activeFigureId,
 	onPinFigure,
+	onLocatePdfParagraph,
 }: StructuredBilingualReaderProps) {
 	const [isReaderNarrow, setIsReaderNarrow] = useState(false);
 
@@ -589,6 +608,7 @@ export function StructuredBilingualReader({
 									onLocateExplanation={onLocateExplanation}
 									activeFigureId={activeFigureId}
 									onPinFigure={onPinFigure}
+									onLocatePdfParagraph={onLocatePdfParagraph}
 								/>
 							);
 						})}

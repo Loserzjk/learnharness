@@ -731,3 +731,13 @@ body {
 	outline: 1px solid var(--border);
 	border-radius: 0.25rem;
 }
+
+.lh-pdf-paragraph-highlight {
+	background-color: color-mix(in oklab, var(--primary) 18%, transparent);
+	border-radius: 0.15rem;
+	transition: background-color 240ms ease, box-shadow 240ms ease;
+}
+
+.lh-pdf-paragraph-pulse {
+	box-shadow: 0 0 0 2px color-mix(in oklab, var(--primary) 42%, transparent);
+}

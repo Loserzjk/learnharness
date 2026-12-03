@@ -23,12 +23,13 @@ import type { BilingualDisplayMode, BilingualLayoutMode } from "@/components/pap
 import { comparePaperFigures, normalizeFigureRelativePath } from "@/src/core";
 import { cn } from "@/lib/utils";
 
-export type PaperReaderViewMode = "structured" | "pdf";
+export type PaperReaderViewMode = "structured" | "dual" | "pdf";
 
 interface PaperReaderToolbarProps {
 	document: PaperDocumentPayload | null;
 	viewMode: PaperReaderViewMode;
 	onChangeViewMode: (mode: PaperReaderViewMode) => void;
+	isNarrow?: boolean;
 	displayMode: BilingualDisplayMode;
 	onChangeDisplayMode: (mode: BilingualDisplayMode) => void;
 	bilingual: boolean;
@@ -51,6 +52,7 @@ export function PaperReaderToolbar({
 	document,
 	viewMode,
 	onChangeViewMode,
+	isNarrow = false,
 	displayMode,
 	onChangeDisplayMode,
 	bilingual,
@@ -169,8 +171,9 @@ export function PaperReaderToolbar({
 							{(
 								[
 									{ mode: "structured", label: "精排正文", testId: "paper-view-structured" },
+									...(!isNarrow ? [{ mode: "dual" as const, label: "双源对照", testId: "paper-view-dual" }] : []),
 									{ mode: "pdf", label: "原版 PDF", testId: "paper-view-pdf" },
-								] as const
+								] satisfies ReadonlyArray<{ mode: PaperReaderViewMode; label: string; testId: string }>
 							).map((item) => {
 								const active = viewMode === item.mode;
 								return (
@@ -195,7 +198,7 @@ export function PaperReaderToolbar({
 						</div>
 					)}
 
-					{viewMode === "structured" && bilingual && (
+					{(viewMode === "structured" || viewMode === "dual") && bilingual && (
 						<>
 							<div
 								data-testid="paper-bilingual-mode-toggle"
@@ -231,7 +234,7 @@ export function PaperReaderToolbar({
 									);
 								})}
 							</div>
-							{displayMode === "bilingual" && onChangeBilingualLayout && (
+							{viewMode === "structured" && displayMode === "bilingual" && onChangeBilingualLayout && (
 								<div
 									data-testid="paper-bilingual-layout-toggle"
 									role="group"

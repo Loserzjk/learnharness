@@ -8,6 +8,10 @@ import {
 	ZoomInIcon,
 	ZoomOutIcon,
 } from "lucide-react";
+import {
+	matchParagraphInTextLayer,
+	type ParagraphOrderInPage,
+} from "@/components/paper-pdf-text-matcher";
 import { cn } from "@/lib/utils";
 
 export interface PdfPageSize {
@@ -37,6 +41,10 @@ export type PdfDocumentLoader = (url: string) => Promise<PdfDocumentHandle> | Pd
 export interface PdfJumpRequest {
 	page: number;
 	nonce: number;
+	paragraphId?: string;
+	paragraphIndex?: number;
+	paragraphText?: string;
+	paragraphOrderInPage?: ParagraphOrderInPage;
 }
 
 const MIN_SCALE = 0.5;
@@ -195,11 +203,15 @@ function PdfPageItem({
 	pageNumber,
 	scale,
 	isLocated,
+	onTextLayerRendered,
+	onPageBlankClick,
 }: {
 	handle: PdfDocumentHandle;
 	pageNumber: number;
 	scale: number;
 	isLocated: boolean;
+	onTextLayerRendered?: (pageNumber: number) => void;
+	onPageBlankClick?: (pageNumber: number) => void;
 }) {
 	const canvasRef = useRef<HTMLCanvasElement | null>(null);
 	const textLayerRef = useRef<HTMLDivElement | null>(null);
@@ -252,6 +264,7 @@ function PdfPageItem({
 				if (typeof maybeCleanup === "function") {
 					cleanup = maybeCleanup;
 				}
+				onTextLayerRendered?.(pageNumber);
 			})
 			.catch(() => {});
 
@@ -259,7 +272,7 @@ function PdfPageItem({
 			controller.abort();
 			cleanup?.();
 		};
-	}, [handle, pageNumber, scale]);
+	}, [handle, onTextLayerRendered, pageNumber, scale]);
 
 	const scaledWidth = Math.round(size.width * scale);
 	const scaledHeight = Math.round(size.height * scale);
@@ -270,6 +283,13 @@ function PdfPageItem({
 			data-page-number={pageNumber}
 			data-page-located={isLocated ? "true" : undefined}
 			aria-label={`第 ${pageNumber} 页`}
+			onClick={(e) => {
+				const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+				if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+				const target = e.target as HTMLElement | null;
+				if (target?.closest('[data-testid="paper-pdf-text-layer"] span, button, input, a')) return;
+				onPageBlankClick?.(pageNumber);
+			}}
 			className={cn(
 				"mx-auto flex w-fit flex-col items-center rounded-lg border bg-card/40 p-2.5 shadow-xs transition-all duration-300",
 				isLocated ? "border-primary/60 bg-primary/[0.04] ring-2 ring-primary/30" : "border-border/60",
@@ -333,6 +353,33 @@ export function PaperPdfReader({
 	const [currentPage, setCurrentPage] = useState(1);
 	const [pageInput, setPageInput] = useState("1");
 	const [locatedPage, setLocatedPage] = useState<number | null>(null);
+	const [activeParagraphTarget, setActiveParagraphTarget] = useState<PdfJumpRequest | null>(null);
+	const [textLayerRevision, setTextLayerRevision] = useState(0);
+	const [fallbackNotice, setFallbackNotice] = useState<{ page: number; message: string } | null>(null);
+	const lastPulsedNonceRef = useRef<number | null>(null);
+	const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+	const clearParagraphHighlights = useCallback(() => {
+		const container = scrollerRef.current;
+		if (!container) return;
+		const highlighted = container.querySelectorAll(
+			'[data-testid="paper-pdf-text-layer"] span[data-paper-pdf-highlight="true"]',
+		);
+		for (const el of highlighted) {
+			el.removeAttribute("data-paper-pdf-highlight");
+			el.removeAttribute("data-paper-pdf-highlight-pulse");
+			el.classList.remove("lh-pdf-paragraph-highlight", "lh-pdf-paragraph-pulse");
+		}
+	}, []);
+
+	useEffect(() => {
+		return () => {
+			if (pulseTimerRef.current) {
+				clearTimeout(pulseTimerRef.current);
+				pulseTimerRef.current = null;
+			}
+		};
+	}, []);
 
 	useEffect(() => {
 		let cancelled = false;
@@ -415,8 +462,99 @@ export function PaperPdfReader({
 
 	useEffect(() => {
 		if (!jumpRequest || !handle) return;
+		if (jumpRequest.paragraphText) {
+			setActiveParagraphTarget(jumpRequest);
+			setFallbackNotice(null);
+			return scrollToPage(jumpRequest.page, true);
+		}
+		setActiveParagraphTarget(null);
+		setFallbackNotice(null);
+		clearParagraphHighlights();
 		return scrollToPage(jumpRequest.page, true);
-	}, [handle, jumpRequest, scrollToPage]);
+	}, [clearParagraphHighlights, handle, jumpRequest, scrollToPage]);
+
+	const handleTextLayerRendered = useCallback((_pageNumber: number) => {
+		setTextLayerRevision((n) => n + 1);
+	}, []);
+
+	const handlePageBlankClick = useCallback(() => {
+		setActiveParagraphTarget(null);
+		setFallbackNotice(null);
+		clearParagraphHighlights();
+	}, [clearParagraphHighlights]);
+
+	useEffect(() => {
+		if (!handle || !activeParagraphTarget || !activeParagraphTarget.paragraphText) return;
+		const container = scrollerRef.current;
+		if (!container) return;
+
+		const total = handle.pageCount || 1;
+		const targetPage = clampPage(activeParagraphTarget.page, total);
+		const textLayer = container.querySelector(
+			`[data-testid="paper-pdf-text-layer"][data-page-number="${targetPage}"]`,
+		) as HTMLElement | null;
+		if (!textLayer) return;
+
+		const spans = Array.from(textLayer.querySelectorAll("span")) as HTMLElement[];
+		if (spans.length === 0) {
+			clearParagraphHighlights();
+			setFallbackNotice({ page: targetPage, message: `已定位至第 ${targetPage} 页` });
+			return;
+		}
+
+		const match = matchParagraphInTextLayer(
+			activeParagraphTarget.paragraphText,
+			spans.map((s) => s.textContent ?? ""),
+			activeParagraphTarget.paragraphOrderInPage,
+		);
+
+		clearParagraphHighlights();
+
+		if (!match.matched) {
+			setFallbackNotice({ page: targetPage, message: `已定位至第 ${targetPage} 页` });
+			return;
+		}
+
+		setFallbackNotice(null);
+		setLocatedPage(targetPage);
+		const shouldPulse = lastPulsedNonceRef.current !== activeParagraphTarget.nonce;
+
+		for (let i = match.startSpanIndex; i <= match.endSpanIndex; i++) {
+			const span = spans[i];
+			if (!span) continue;
+			span.setAttribute("data-paper-pdf-highlight", "true");
+			span.classList.add("lh-pdf-paragraph-highlight");
+			if (shouldPulse) {
+				span.setAttribute("data-paper-pdf-highlight-pulse", "true");
+				span.classList.add("lh-pdf-paragraph-pulse");
+			}
+		}
+
+		if (shouldPulse) {
+			lastPulsedNonceRef.current = activeParagraphTarget.nonce;
+			if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
+			pulseTimerRef.current = setTimeout(() => {
+				for (const span of spans) {
+					span.removeAttribute("data-paper-pdf-highlight-pulse");
+					span.classList.remove("lh-pdf-paragraph-pulse");
+				}
+			}, 1600);
+
+			const firstSpan = spans[match.startSpanIndex];
+			return scheduleScroll(() => {
+				if (firstSpan && typeof firstSpan.scrollIntoView === "function") {
+					firstSpan.scrollIntoView({ behavior: "smooth", block: "center" });
+				} else {
+					const pageEl = container.querySelector(
+						`[data-testid="paper-pdf-page"][data-page-number="${targetPage}"]`,
+					) as HTMLElement | null;
+					if (pageEl && typeof pageEl.scrollIntoView === "function") {
+						pageEl.scrollIntoView({ behavior: "smooth", block: "start" });
+					}
+				}
+			});
+		}
+	}, [activeParagraphTarget, clearParagraphHighlights, handle, scrollToPage, textLayerRevision]);
 
 	const handleCommitPageInput = (rawValue = pageInput) => {
 		const parsed = Number.parseInt(rawValue.trim(), 10);
@@ -552,6 +690,22 @@ export function PaperPdfReader({
 				</div>
 			</div>
 
+			{fallbackNotice && (
+				<div
+					data-testid="paper-pdf-page-fallback-notice"
+					className="flex shrink-0 items-center justify-between border-b border-border/50 bg-primary/8 px-4 py-1 text-[11px] text-primary"
+				>
+					<span>{fallbackNotice.message}（该段落为公式、图表或无法匹配文本层，已定位至页首）</span>
+					<button
+						type="button"
+						onClick={() => setFallbackNotice(null)}
+						className="ml-2 rounded px-1.5 py-0.5 text-[10px] hover:bg-primary/15"
+					>
+						知道了
+					</button>
+				</div>
+			)}
+
 			<div
 				ref={scrollerRef}
 				data-testid="paper-pdf-reader"
@@ -585,6 +739,8 @@ export function PaperPdfReader({
 							pageNumber={pageNumber}
 							scale={scale}
 							isLocated={locatedPage === pageNumber}
+							onTextLayerRendered={handleTextLayerRendered}
+							onPageBlankClick={handlePageBlankClick}
 						/>
 					))}
 			</div>

@@ -13,6 +13,7 @@ import {
 	type PaperDocumentPayload,
 	type PaperParagraphTurnAnchor,
 	type PaperStageFigure,
+	type PaperWorkbenchParagraph,
 } from "@/components/paper-workbench-context";
 import { PaperFigureStage } from "@/components/paper-figure-stage";
 import type { PaperFigurePatchPayload } from "@/components/paper-figure-edit-form";
@@ -30,10 +31,14 @@ import { cn } from "@/lib/utils";
 const SPLIT_STORAGE_KEY = "lh-paper-workbench-split";
 const COLLAPSED_STORAGE_KEY = "lh-paper-workbench-collapsed";
 const BILINGUAL_LAYOUT_STORAGE_KEY = "lh-paper-bilingual-layout";
+const DUAL_SPLIT_STORAGE_KEY = "lh-paper-dual-split";
 const STAGE_HEIGHT_STORAGE_KEY = "lh-paper-figure-stage-height";
 const DEFAULT_SPLIT_PERCENT = 52;
 const MIN_SPLIT_PERCENT = 28;
 const MAX_SPLIT_PERCENT = 80;
+const DEFAULT_DUAL_SPLIT_PERCENT = 50;
+const MIN_DUAL_SPLIT_PERCENT = 25;
+const MAX_DUAL_SPLIT_PERCENT = 75;
 const DEFAULT_STAGE_HEIGHT_PERCENT = 42;
 const MIN_STAGE_HEIGHT_PERCENT = 22;
 const MAX_STAGE_HEIGHT_PERCENT = 75;
@@ -105,6 +110,18 @@ function readStoredBilingualLayout(): BilingualLayoutMode {
 	}
 }
 
+function computeParagraphOrderInPage(
+	paragraphs: ReadonlyArray<PaperWorkbenchParagraph>,
+	target: PaperWorkbenchParagraph,
+): { positionInPage: number; totalInPage: number } {
+	const samePage = paragraphs.filter((p) => p.page === target.page);
+	const pos = samePage.findIndex((p) => p.id === target.id);
+	return {
+		positionInPage: pos >= 0 ? pos : 0,
+		totalInPage: Math.max(1, samePage.length),
+	};
+}
+
 function scheduleScroll(fn: () => void): () => void {
 	if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
 		const id = window.requestAnimationFrame(fn);
@@ -141,6 +158,7 @@ export function PaperWorkbench({
 }: PaperWorkbenchProps) {
 	const rootRef = useRef<HTMLDivElement | null>(null);
 	const leftPaneRef = useRef<HTMLDivElement | null>(null);
+	const dualContainerRef = useRef<HTMLDivElement | null>(null);
 	const leftScrollRef = useRef<HTMLDivElement | null>(null);
 	const rightPaneRef = useRef<HTMLDivElement | null>(null);
 	const savedRightScrollTopRef = useRef<number | null>(null);
@@ -180,7 +198,9 @@ export function PaperWorkbench({
 	const [stageLocked, setStageLocked] = useState(false);
 	const [queuedNotice, setQueuedNotice] = useState<string | null>(null);
 	const [stageHeightPercent, setStageHeightPercent] = useState<number>(DEFAULT_STAGE_HEIGHT_PERCENT);
+	const [dualSplitPercent, setDualSplitPercent] = useState<number>(DEFAULT_DUAL_SPLIT_PERCENT);
 	const [readerViewMode, setReaderViewMode] = useState<PaperReaderViewMode>("structured");
+	const [lastSingleViewMode, setLastSingleViewMode] = useState<"structured" | "pdf">("structured");
 	const [bilingualDisplayMode, setBilingualDisplayMode] = useState<BilingualDisplayMode>("bilingual");
 	const [bilingualLayout, setBilingualLayout] = useState<BilingualLayoutMode>("side-by-side");
 	const [pdfJumpRequest, setPdfJumpRequest] = useState<PdfJumpRequest | null>(null);
@@ -196,6 +216,7 @@ export function PaperWorkbench({
 		setTranslationErrors({});
 		inFlightIdsRef.current.clear();
 		setReaderViewMode("structured");
+		setLastSingleViewMode("structured");
 		setPdfJumpRequest(null);
 		setFollowState("following");
 		setCurrentReadingRange(null);
@@ -205,7 +226,7 @@ export function PaperWorkbench({
 	}, [chatId]);
 
 	useEffect(() => {
-		if (doc && !doc.hasPdf && readerViewMode === "pdf") {
+		if (doc && !doc.hasPdf && readerViewMode !== "structured") {
 			setReaderViewMode("structured");
 		}
 	}, [doc, readerViewMode]);
@@ -264,6 +285,14 @@ export function PaperWorkbench({
 	useEffect(() => {
 		setSplitPercent(
 			readStoredClampedNumber(SPLIT_STORAGE_KEY, DEFAULT_SPLIT_PERCENT, MIN_SPLIT_PERCENT, MAX_SPLIT_PERCENT),
+		);
+		setDualSplitPercent(
+			readStoredClampedNumber(
+				DUAL_SPLIT_STORAGE_KEY,
+				DEFAULT_DUAL_SPLIT_PERCENT,
+				MIN_DUAL_SPLIT_PERCENT,
+				MAX_DUAL_SPLIT_PERCENT,
+			),
 		);
 		setLeftCollapsed(readStoredCollapsed());
 		setBilingualLayout(readStoredBilingualLayout());
@@ -446,6 +475,28 @@ export function PaperWorkbench({
 			}
 		},
 		[handleToggleCollapse, leftCollapsed],
+	);
+
+	const handleChangeViewMode = useCallback((mode: PaperReaderViewMode) => {
+		setReaderViewMode(mode);
+		if (mode === "structured" || mode === "pdf") {
+			setLastSingleViewMode(mode);
+		}
+	}, []);
+
+	const handleDualResizePointerDown = useCallback(
+		(e: React.PointerEvent<HTMLDivElement>) => {
+			startPointerResize(e, {
+				container: dualContainerRef.current,
+				axis: "x",
+				initialValue: dualSplitPercent,
+				min: MIN_DUAL_SPLIT_PERCENT,
+				max: MAX_DUAL_SPLIT_PERCENT,
+				storageKey: DUAL_SPLIT_STORAGE_KEY,
+				onUpdate: setDualSplitPercent,
+			});
+		},
+		[dualSplitPercent],
 	);
 
 	const handleChangeBilingualLayout = useCallback((next: BilingualLayoutMode) => {
@@ -641,6 +692,7 @@ export function PaperWorkbench({
 			if (!doc?.hasPdf) return;
 			const clamped = Math.max(1, Math.min(doc.pageCount || page, Math.trunc(page)));
 			setReaderViewMode("pdf");
+			setLastSingleViewMode("pdf");
 			setStageFullPane(false);
 			if (leftCollapsed) {
 				handleToggleCollapse(false);
@@ -695,6 +747,59 @@ export function PaperWorkbench({
 		}
 	}, [doc, followState, liveExcerpt.latestExcerptRange, liveExcerpt.latestExcerptTurnKey, readerViewMode, scrollLeftToParagraph]);
 
+	const followTargetRange = currentReadingRange ?? activeParagraphRange;
+	const effectiveViewMode: PaperReaderViewMode = !doc?.hasPdf
+		? "structured"
+		: readerViewMode === "dual" && isNarrow
+			? lastSingleViewMode
+			: readerViewMode;
+
+	const triggerPdfParagraphJump = useCallback(
+		(para: PaperWorkbenchParagraph | undefined, fallbackPage = 1) => {
+			if (!doc?.hasPdf) return;
+			pdfJumpNonceRef.current += 1;
+			if (!para) {
+				setPdfJumpRequest({ page: fallbackPage, nonce: pdfJumpNonceRef.current });
+				return;
+			}
+			setPdfJumpRequest({
+				page: para.page,
+				nonce: pdfJumpNonceRef.current,
+				paragraphId: para.id,
+				paragraphIndex: para.index,
+				paragraphText: para.text,
+				paragraphOrderInPage: computeParagraphOrderInPage(doc.paragraphs, para),
+			});
+		},
+		[doc?.hasPdf, doc?.paragraphs],
+	);
+
+	const handleLocatePdfParagraph = useCallback(
+		(paragraph: PaperWorkbenchParagraph) => {
+			if (!doc?.hasPdf) return;
+			setFollowState("following");
+			setActiveParagraphRange({ start: paragraph.index, end: paragraph.index });
+			setPulsingRange({ start: paragraph.index, end: paragraph.index });
+			if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
+			pulseTimerRef.current = setTimeout(() => {
+				if (mountedRef.current) setPulsingRange(null);
+			}, 1600);
+
+			if (effectiveViewMode === "structured") {
+				if (isNarrow) {
+					setReaderViewMode("pdf");
+					setLastSingleViewMode("pdf");
+				} else {
+					setReaderViewMode("dual");
+					scrollLeftToParagraph(paragraph.index);
+				}
+			}
+
+			triggerPdfParagraphJump(paragraph);
+		},
+		[doc?.hasPdf, effectiveViewMode, isNarrow, scrollLeftToParagraph, triggerPdfParagraphJump],
+	);
+
 	const locateParagraphRange = useCallback(
 		(start: number, end: number) => {
 			setFollowState("following");
@@ -710,17 +815,30 @@ export function PaperWorkbench({
 			}
 			jumpToNarrowPaperFromChat();
 
-			if (readerViewMode === "pdf" && doc?.hasPdf) {
-				const para = doc.paragraphs.find((p) => p.index === start);
-				const targetPage = para?.page ?? 1;
-				pdfJumpNonceRef.current += 1;
-				setPdfJumpRequest({ page: targetPage, nonce: pdfJumpNonceRef.current });
+			const para = doc?.paragraphs.find((p) => p.index === start);
+			if (effectiveViewMode === "pdf" && doc?.hasPdf) {
+				triggerPdfParagraphJump(para, para?.page ?? 1);
+				return;
+			}
+
+			if (effectiveViewMode === "dual" && doc?.hasPdf) {
+				scrollLeftToParagraph(start);
+				triggerPdfParagraphJump(para, para?.page ?? 1);
 				return;
 			}
 
 			scrollLeftToParagraph(start);
 		},
-		[doc?.hasPdf, doc?.paragraphs, handleToggleCollapse, jumpToNarrowPaperFromChat, leftCollapsed, readerViewMode, scrollLeftToParagraph],
+		[
+			doc?.hasPdf,
+			doc?.paragraphs,
+			effectiveViewMode,
+			handleToggleCollapse,
+			jumpToNarrowPaperFromChat,
+			leftCollapsed,
+			scrollLeftToParagraph,
+			triggerPdfParagraphJump,
+		],
 	);
 
 	const locatePaperCitation = useCallback(
@@ -989,11 +1107,8 @@ export function PaperWorkbench({
 		],
 	);
 
-	const followTargetRange = currentReadingRange ?? activeParagraphRange;
-	const effectiveViewMode: PaperReaderViewMode = doc?.hasPdf && readerViewMode === "pdf" ? "pdf" : "structured";
-
 	useEffect(() => {
-		if (effectiveViewMode !== "structured" || !doc) return;
+		if ((effectiveViewMode !== "structured" && effectiveViewMode !== "dual") || !doc) return;
 		const scroller = leftScrollRef.current;
 		if (!scroller) return;
 
@@ -1040,7 +1155,8 @@ export function PaperWorkbench({
 			<PaperReaderToolbar
 				document={doc}
 				viewMode={effectiveViewMode}
-				onChangeViewMode={setReaderViewMode}
+				onChangeViewMode={handleChangeViewMode}
+				isNarrow={isNarrow}
 				displayMode={bilingualDisplayMode}
 				onChangeDisplayMode={setBilingualDisplayMode}
 				bilingual={effectiveBilingual}
@@ -1064,6 +1180,53 @@ export function PaperWorkbench({
 					jumpRequest={pdfJumpRequest}
 					pdfLoader={pdfLoader}
 				/>
+			) : effectiveViewMode === "dual" ? (
+				<div ref={dualContainerRef} data-testid="paper-dual-view" className="flex min-h-0 flex-1 overflow-hidden">
+					<div style={{ width: `${dualSplitPercent}%` }} className="flex min-h-0 shrink-0 flex-col">
+						<PaperPdfReader
+							pdfUrl={pdfAssetUrl}
+							jumpRequest={pdfJumpRequest}
+							pdfLoader={pdfLoader}
+						/>
+					</div>
+					<div
+						data-testid="paper-dual-resizer"
+						role="separator"
+						aria-orientation="vertical"
+						aria-label="调整原版 PDF 与精排正文宽度"
+						aria-valuemin={MIN_DUAL_SPLIT_PERCENT}
+						aria-valuemax={MAX_DUAL_SPLIT_PERCENT}
+						aria-valuenow={Math.round(dualSplitPercent)}
+						onPointerDown={handleDualResizePointerDown}
+						className="w-1 shrink-0 cursor-col-resize bg-border/40 transition-colors hover:bg-primary/40 active:bg-primary/60"
+					/>
+					<div className="flex min-h-0 min-w-0 flex-1 flex-col">
+						<StructuredBilingualReader
+							document={doc}
+							loading={loading}
+							error={error}
+							onRetry={() => setFetchNonce((n) => n + 1)}
+							translations={mergedTranslations}
+							bilingual={effectiveBilingual}
+							displayMode={bilingualDisplayMode}
+							bilingualLayout={bilingualLayout}
+							forceStacked={true}
+							activeRange={activeParagraphRange}
+							pulsingRange={pulsingRange}
+							scrollContainerRef={leftScrollRef}
+							translatingIds={translatingIds}
+							translationErrors={translationErrors}
+							onTranslateParagraph={(paragraphId) => void requestTranslation(paragraphId, [paragraphId])}
+							onTranslateSection={(sectionId, paragraphIds) => void requestTranslation(sectionId, paragraphIds)}
+							onRetryTranslation={(targetKey, paragraphIds) => void requestTranslation(targetKey, paragraphIds)}
+							explainedTurns={paragraphTurnMap}
+							onLocateExplanation={locateExplanationTurn}
+							activeFigureId={stageCollapsed ? null : activeFigureId}
+							onPinFigure={handlePinCatalogFigure}
+							onLocatePdfParagraph={doc?.hasPdf ? handleLocatePdfParagraph : undefined}
+						/>
+					</div>
+				</div>
 			) : (
 				<StructuredBilingualReader
 					document={doc}
@@ -1086,6 +1249,7 @@ export function PaperWorkbench({
 					onLocateExplanation={locateExplanationTurn}
 					activeFigureId={stageCollapsed ? null : activeFigureId}
 					onPinFigure={handlePinCatalogFigure}
+					onLocatePdfParagraph={doc?.hasPdf ? handleLocatePdfParagraph : undefined}
 				/>
 			)}
 			{followState === "detached" && followTargetRange && (
