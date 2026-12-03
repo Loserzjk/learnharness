@@ -176,3 +176,51 @@ test("runDevPreflight is a fast no-op when root, plugins, and dev cache are heal
 		fs.rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("inspectDependencyTree detects missing .bin shims for top-level packages with bin entries", () => {
+	const root = makeTempProject();
+	try {
+		seedLockAndNodeModules(root, { "node_modules/next": "16.4.6" });
+		const lockPath = path.join(root, "package-lock.json");
+		const lock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+		lock.packages["node_modules/next"].bin = { next: "dist/bin/next" };
+		fs.writeFileSync(lockPath, JSON.stringify(lock, null, 2));
+
+		const missingBinReport = inspectDependencyTree(root);
+		assert.equal(missingBinReport.ok, false);
+		assert.ok(missingBinReport.missing.includes("node_modules/.bin/next"));
+
+		const binDir = path.join(root, "node_modules", ".bin");
+		fs.mkdirSync(binDir, { recursive: true });
+		fs.writeFileSync(path.join(binDir, process.platform === "win32" ? "next.cmd" : "next"), "");
+		const healthyBinReport = inspectDependencyTree(root);
+		assert.equal(healthyBinReport.ok, true);
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("repairDependencyTree uses incremental npm install instead of full npm ci when .package-lock.json is missing without version mismatches", () => {
+	const root = makeTempProject();
+	try {
+		seedLockAndNodeModules(root, { "node_modules/next": "16.4.6" });
+		fs.rmSync(path.join(root, "node_modules", ".package-lock.json"));
+		fs.rmSync(path.join(root, "node_modules", "next"), { recursive: true, force: true });
+		const report = inspectDependencyTree(root);
+		assert.equal(report.missingInstalledLock, true);
+
+		const calls: string[][] = [];
+		repairDependencyTree(root, report, {
+			run: (args: string[]) => {
+				calls.push(args);
+				if (args[0] === "install") {
+					writeJson(path.join(root, "node_modules", "next", "package.json"), { name: "next", version: "16.4.6" });
+				}
+			},
+		});
+		assert.equal(calls.length, 1);
+		assert.equal(calls[0]?.[0], "install");
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});

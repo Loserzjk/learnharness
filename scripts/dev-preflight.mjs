@@ -31,7 +31,9 @@ function runNpmCommand(args, cwd) {
 	const npmExec = process.env.npm_execpath;
 	const result = npmExec
 		? spawnSync(process.execPath, [npmExec, ...args], { cwd, stdio: "inherit" })
-		: spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", args, { cwd, stdio: "inherit" });
+		: process.platform === "win32"
+			? spawnSync("cmd.exe", ["/d", "/s", "/c", "npm", ...args], { cwd, stdio: "inherit" })
+			: spawnSync("npm", args, { cwd, stdio: "inherit" });
 	if (result.error) throw result.error;
 	if (result.status !== 0) {
 		throw new Error(`${path.basename(cwd)}: npm ${args.join(" ")} failed (${result.signal ?? result.status})`);
@@ -69,10 +71,28 @@ export function inspectDependencyTree(directory) {
 			const pkgJsonPath = path.join(directory, pkgPath, "package.json");
 			if (!fs.existsSync(pkgJsonPath)) {
 				missing.push(pkgPath);
-			} else if (missingInstalledLock && typeof meta.version === "string") {
-				const pkgJson = readJson(pkgJsonPath);
-				if (typeof pkgJson?.version === "string" && pkgJson.version !== meta.version) {
-					mismatched.push(pkgPath);
+			} else {
+				if (missingInstalledLock && typeof meta.version === "string") {
+					const pkgJson = readJson(pkgJsonPath);
+					if (typeof pkgJson?.version === "string" && pkgJson.version !== meta.version) {
+						mismatched.push(pkgPath);
+					}
+				}
+				const isTopLevelPkg = pkgPath.startsWith("node_modules/") && !pkgPath.slice("node_modules/".length).includes("/node_modules/");
+				if (isTopLevelPkg && meta.bin) {
+					const binNames = typeof meta.bin === "string"
+						? [pkgPath.slice("node_modules/".length).split("/").pop()]
+						: typeof meta.bin === "object" && meta.bin !== null
+							? Object.keys(meta.bin)
+							: [];
+					for (const binName of binNames) {
+						if (!binName) continue;
+						const binPath = path.join(directory, "node_modules", ".bin", binName);
+						const cmdPath = path.join(directory, "node_modules", ".bin", `${binName}.cmd`);
+						if (!fs.existsSync(binPath) && !(process.platform === "win32" && fs.existsSync(cmdPath))) {
+							missing.push(`node_modules/.bin/${binName}`);
+						}
+					}
 				}
 			}
 		}
@@ -103,7 +123,7 @@ export function repairDependencyTree(directory, report, { run = runNpmCommand } 
 	].join("; ");
 	console.log(`[dev-preflight] repairing dependencies in ${path.basename(directory)} (${detail})`);
 
-	if (report.missingInstalledLock || report.mismatched.length > 0) {
+	if (report.mismatched.length > 0) {
 		run(["ci", "--no-audit", "--no-fund", "--prefer-offline", "--loglevel=error"], directory);
 		return true;
 	}
