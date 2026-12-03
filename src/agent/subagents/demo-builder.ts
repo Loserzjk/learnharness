@@ -70,7 +70,7 @@ Runtime contract (the document runs in a strict OFFLINE sandboxed iframe, sandbo
   * "elk": window.ELK for layered graph/architecture layout.
   * "mermaid": window.mermaid for flowcharts/sequence/state diagrams.
   * "katex": window.katex (+ offline fonts/CSS) for LaTeX math.
-  * "math-plot": coordinate helper metadata.
+  * "math-plot": standalone coordinate & plotting helpers (window.LHMathPlot / window.LH.coords: coords, setupHiDPICanvas, drawGrid, drawAxes, drawCurve, drawParametric, drawTangent, drawVector, drawPoint, shadeArea).
 - Set \`themeAware: true\` when your demo uses semantic --lh-* CSS vars or LHVisualKit.onTheme(...) so it natively adapts to LearnHarness light/dark themes.
 - NO localStorage, sessionStorage, or document.cookie — the sandbox makes them throw.
 - The parent sizes the iframe to the document height automatically; just build normal flowing layout.
@@ -80,7 +80,7 @@ Build quality:
 - The demo must directly serve the brief: every control named in the brief must exist and do the thing.
 - Controls need labels; sliders/inputs need current-value readouts. A learner should operate it unguided.
 - Smooth enough interaction; requestAnimationFrame for animation, not setInterval when it matters.
-- Dark-mode neutral: pick a clean light background for the demo area so it reads on any card.
+- Native theme adaptation: style backgrounds, surfaces, borders, and text using semantic \`--lh-*\` CSS variables (\`--lh-bg\`, \`--lh-surface\`, \`--lh-border\`, \`--lh-fg\`, \`--lh-muted\`, \`--lh-accent\`) or \`LHVisualKit.theme()\` / \`LHVisualKit.onTheme(...)\` so the demo adapts natively to both light and dark modes (never hardcode a fixed light background).
 
 THE HOUSE RULE — never deliver untested:
 1. Call write_demo with the complete HTML document.

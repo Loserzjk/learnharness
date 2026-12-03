@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
+import { LH_MATH_PLOT_JS } from "../core/lh-math-plot.ts";
 import { LH_VISUAL_KIT_CSS, LH_VISUAL_KIT_JS } from "../core/lh-visual-kit.ts";
 
 export type VisualKitId = "elk" | "mermaid" | "echarts" | "katex" | "math-plot" | "lh-visual-kit";
@@ -109,7 +110,7 @@ export function resolveOfflineKitBundle(id: VisualKitId): OfflineKitBundle {
 	} else if (id === "lh-visual-kit") {
 		bundle = { id, js: LH_VISUAL_KIT_JS, css: LH_VISUAL_KIT_CSS };
 	} else {
-		bundle = { id: "math-plot", js: "" };
+		bundle = { id: "math-plot", js: LH_MATH_PLOT_JS };
 	}
 
 	bundleCache.set(id, bundle);

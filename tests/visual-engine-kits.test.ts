@@ -5,6 +5,7 @@ import {
 	listOfflineKits,
 	resolveOfflineKitBundle,
 } from "../src/visual-engine/index.ts";
+import { assembleDemoDocument } from "../src/core/index.ts";
 
 describe("Visual Engine — offline kit manifest & bundles", () => {
 	it("registers elk, mermaid, echarts, katex, math-plot, and lh-visual-kit in the offline kit manifest", () => {
@@ -49,5 +50,20 @@ describe("Visual Engine — offline kit manifest & bundles", () => {
 		}
 		assert.doesNotMatch(lhKit.js.replace(/http:\/\/www\.w3\.org\/2000\/svg/g, ""), /https?:\/\//i);
 		assert.doesNotMatch(lhKit.css, /https?:\/\//i);
+
+		const mathPlotKit = resolveOfflineKitBundle("math-plot");
+		assert.ok(mathPlotKit.js.length > 500, "math-plot JS should provide standalone coordinate & plotting helpers");
+		assert.ok(mathPlotKit.js.includes("LHMathPlot"), "math-plot JS should expose window.LHMathPlot");
+		for (const api of ["coords", "setupHiDPICanvas", "drawGrid", "drawAxes", "drawCurve", "drawParametric", "drawTangent", "drawVector", "drawPoint", "shadeArea"]) {
+			assert.ok(mathPlotKit.js.includes(api), `math-plot JS should provide ${api}`);
+		}
+		assert.doesNotMatch(mathPlotKit.js, /https?:\/\//i, "math-plot JS must contain zero external network URLs");
+
+		const assembled = assembleDemoDocument({
+			html: "<!doctype html><html><head></head><body><canvas id='c'></canvas></body></html>",
+			kits: ["math-plot"],
+		});
+		assert.match(assembled, /data-lh-kit="math-plot"/);
+		assert.match(assembled, /LHMathPlot/);
 	});
 });

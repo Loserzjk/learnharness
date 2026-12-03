@@ -1,4 +1,5 @@
 import katex from "katex";
+import { escapeXml } from "./xml.ts";
 
 interface MmlNode {
 	tag: string;
@@ -16,15 +17,6 @@ function decodeXmlEntities(s: string): string {
 		.replace(/&#39;/g, "'")
 		.replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
 		.replace(/&#(\d+);/g, (_m, dec: string) => String.fromCodePoint(Number.parseInt(dec, 10)));
-}
-
-function escapeXml(value: string): string {
-	return value
-		.replace(/&/g, "&amp;")
-		.replace(/</g, "&lt;")
-		.replace(/>/g, "&gt;")
-		.replace(/"/g, "&quot;")
-		.replace(/'/g, "&#39;");
 }
 
 function parseMathMl(xml: string): MmlNode | null {

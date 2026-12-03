@@ -1,7 +1,8 @@
 import { DEMO_KIT_IDS, type DemoKitId } from "./contracts/jobs.ts";
+import { LH_MATH_PLOT_JS } from "./lh-math-plot.ts";
 import { LH_VISUAL_KIT_CSS, LH_VISUAL_KIT_JS } from "./lh-visual-kit.ts";
 import type { RenderedMode } from "./themes.ts";
-import { resolveVisualThemePalette, type VisualThemePalette } from "./visual-theme.ts";
+import { resolveVisualThemePalette, visualThemeCssVars, type VisualThemePalette } from "./visual-theme.ts";
 
 export const OFFLINE_SANDBOX_CSP =
 	"default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; style-src 'unsafe-inline' data: blob:; img-src data: blob:; font-src data: blob:; connect-src 'none';";
@@ -89,7 +90,7 @@ export function normalizeDemoKits(kits?: readonly string[]): DemoKitId[] {
 }
 
 function buildThemeStyleBlock(mode: RenderedMode, p: VisualThemePalette): string {
-	const css = `:root{--lh-bg:${p.bg};--lh-surface:${p.surface};--lh-border:${p.border};--lh-fg:${p.fg};--lh-muted:${p.muted};--lh-edge:${p.edge};--lh-accent:${p.accent};--lh-accent-soft:${p.accentSoft};--lh-muted-soft:${p.mutedSoft};--lh-success:${p.success};--lh-success-soft:${p.successSoft};--lh-warn:${p.warn};--lh-warn-soft:${p.warnSoft};}`;
+	const css = visualThemeCssVars(p);
 	return `<style data-lh-theme="1">${css}</style><script data-lh-theme-init="1">document.documentElement.dataset.lhTheme=${JSON.stringify(mode)};</script>`;
 }
 
@@ -102,7 +103,11 @@ function buildKitHeadTags(kits: readonly DemoKitId[], kitBundles?: Partial<Recor
 						css: kitBundles?.["lh-visual-kit"]?.css ?? LH_VISUAL_KIT_CSS,
 						js: kitBundles?.["lh-visual-kit"]?.js ?? LH_VISUAL_KIT_JS,
 					}
-				: kitBundles?.[id];
+				: id === "math-plot"
+					? {
+							js: kitBundles?.["math-plot"]?.js || LH_MATH_PLOT_JS,
+						}
+					: kitBundles?.[id];
 		if (!payload) continue;
 		if (payload.css) {
 			parts.push(`<style data-lh-kit="${id}">${escapeInlineStyle(payload.css)}</style>`);

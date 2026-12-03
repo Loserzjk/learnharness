@@ -51,11 +51,14 @@ export function resolveVisualThemePalette(mode: RenderedMode, colors?: Partial<T
 	};
 }
 
+export function visualThemeCssVars(p: VisualThemePalette): string {
+	return `:root{--lh-bg:${p.bg};--lh-surface:${p.surface};--lh-border:${p.border};--lh-fg:${p.fg};--lh-muted:${p.muted};--lh-edge:${p.edge};--lh-accent:${p.accent};--lh-accent-soft:${p.accentSoft};--lh-muted-soft:${p.mutedSoft};--lh-success:${p.success};--lh-success-soft:${p.successSoft};--lh-warn:${p.warn};--lh-warn-soft:${p.warnSoft};}`;
+}
+
 /** Inject semantic CSS variables into an SVG root so data-URI <img> documents
  *  and fullscreen overlays natively follow LearnHarness's light/dark theme. */
 export function applyVisualThemeToSvg(svg: string, mode: RenderedMode, colors?: Partial<ThemeColors>): string {
-	const p = resolveVisualThemePalette(mode, colors);
-	const css = `:root{--lh-bg:${p.bg};--lh-surface:${p.surface};--lh-border:${p.border};--lh-fg:${p.fg};--lh-muted:${p.muted};--lh-edge:${p.edge};--lh-accent:${p.accent};--lh-accent-soft:${p.accentSoft};--lh-muted-soft:${p.mutedSoft};--lh-success:${p.success};--lh-success-soft:${p.successSoft};--lh-warn:${p.warn};--lh-warn-soft:${p.warnSoft};}`;
+	const css = visualThemeCssVars(resolveVisualThemePalette(mode, colors));
 	const styleTag = `<style data-lh-theme="1">${css}</style>`;
 	const openTagMatch = /<svg\b[^>]*>/i.exec(svg);
 	if (!openTagMatch) return svg;

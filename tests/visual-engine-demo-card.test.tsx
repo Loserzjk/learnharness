@@ -132,4 +132,99 @@ describe("Visual Engine — DemoOutputCard & DemoOverlay", () => {
 			});
 		});
 	});
+
+	it("disables download and fullscreen while heavy kits are loading and surfaces failed kit fetch cleanly", async () => {
+		const originalFetch = globalThis.fetch;
+		try {
+			await withDom(async (rootEl) => {
+				let rejectFetch!: (reason?: unknown) => void;
+				globalThis.fetch = (() =>
+					new Promise((_, reject) => {
+						rejectFetch = reject;
+					})) as typeof fetch;
+
+				const root = createRoot(rootEl);
+				await act(async () => {
+					root.render(
+						<SessionMermaidContext.Provider
+							value={{
+								openMermaid: () => {},
+								openFigure: () => {},
+								openDemo: () => {},
+							}}
+						>
+							<DemoOutputCard
+								output={{
+									title: "ELK Graph",
+									html: "<!doctype html><html><head></head><body><div id='g'></div></body></html>",
+									tested: true,
+									kits: ["elk"],
+								}}
+							/>
+						</SessionMermaidContext.Provider>,
+					);
+				});
+
+				const dlPending = rootEl.querySelector('[data-testid="demo-download"]') as HTMLButtonElement | null;
+				const openPending = rootEl.querySelector('[data-testid="demo-open"]') as HTMLButtonElement | null;
+				assert.ok(dlPending?.disabled, "download button should be disabled while kits are loading");
+				assert.ok(openPending?.disabled, "fullscreen button should be disabled while kits are loading");
+				assert.equal(rootEl.querySelector('[data-testid="demo-iframe"]'), null, "iframe should not mount while kits are loading");
+
+				await act(async () => {
+					rejectFetch(new Error("offline kit 500"));
+					await new Promise((r) => setTimeout(r, 10));
+				});
+
+				const dlFailed = rootEl.querySelector('[data-testid="demo-download"]') as HTMLButtonElement | null;
+				const openFailed = rootEl.querySelector('[data-testid="demo-open"]') as HTMLButtonElement | null;
+				assert.ok(dlFailed?.disabled, "download button must remain disabled when kit fetch fails");
+				assert.ok(openFailed?.disabled, "fullscreen button must remain disabled when kit fetch fails");
+				assert.equal(rootEl.querySelector('[data-testid="demo-iframe"]'), null, "iframe must not mount when kit fetch fails");
+				const errEl = rootEl.querySelector('[data-testid="demo-kit-error"]');
+				assert.ok(errEl, "kit fetch error should be surfaced cleanly");
+				assert.match(errEl.textContent ?? "", /offline kit 500/);
+
+				globalThis.fetch = (async () =>
+					new Response(JSON.stringify({ bundles: { elk: { js: "window.ELK=function(){};" } } }), {
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					})) as typeof fetch;
+
+				await act(async () => {
+					root.render(
+						<SessionMermaidContext.Provider
+							value={{
+								openMermaid: () => {},
+								openFigure: () => {},
+								openDemo: () => {},
+							}}
+						>
+							<DemoOutputCard
+								output={{
+									title: "ELK Graph Reload",
+									html: "<!doctype html><html><head></head><body><div id='g'></div></body></html>",
+									tested: true,
+									kits: ["elk"],
+								}}
+							/>
+						</SessionMermaidContext.Provider>,
+					);
+					await new Promise((r) => setTimeout(r, 10));
+				});
+
+				const dlReady = rootEl.querySelector('[data-testid="demo-download"]') as HTMLButtonElement | null;
+				const openReady = rootEl.querySelector('[data-testid="demo-open"]') as HTMLButtonElement | null;
+				assert.equal(dlReady?.disabled, false, "download button should enable once kits load");
+				assert.equal(openReady?.disabled, false, "fullscreen button should enable once kits load");
+				assert.ok(rootEl.querySelector('[data-testid="demo-iframe"]'), "iframe should mount once kits load");
+
+				await act(async () => {
+					root.unmount();
+				});
+			});
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	});
 });

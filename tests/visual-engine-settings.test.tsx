@@ -41,6 +41,8 @@ describe("Visual Engine settings group", () => {
 		assert.ok(html.includes('data-testid="visual-engine-role-visualMaker"'), "visualMaker row");
 		assert.ok(html.includes('data-testid="visual-engine-role-demoBuilder"'), "demoBuilder row");
 		assert.ok(html.includes('data-testid="demo-vision-review-row"'), "demoVisionReview row");
+		assert.doesNotMatch(html, /research, build demos, and grade/, "cheap slot hint should not claim demo building");
+		assert.match(html, /sessions and interactive demos/, "strong slot hint should reflect interactive demos");
 	});
 
 	it("persists demoVisionReview toggle and demoBuilder model override through SettingsDialogProvider", async () => {
