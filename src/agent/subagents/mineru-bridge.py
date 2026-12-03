@@ -661,12 +661,13 @@ def _render_layout_pages(pages: Any, source_path: Path, staging_dir: Path, ext: 
                 except (AttributeError, ValueError, IndexError):
                     can_index = False
             parts: list[str] = []
+            image_renderer = image_renderer_for_page(page_no) if image_renderer_for_page is not None else None
             for fallback_index, block in enumerate(page.blocks):
                 if str(getattr(block, "type", "")) in _NOISE_BLOCK_TYPES:
                     continue
                 kwargs = {"delimiters": LatexDelimitersConfig(), "asset_base_url": ""}
-                if image_renderer_for_page is not None:
-                    kwargs["image_renderer"] = image_renderer_for_page(page_no)
+                if image_renderer is not None:
+                    kwargs["image_renderer"] = image_renderer
                 rendered = render_single_block(block, **kwargs)
                 if not rendered or not rendered.strip():
                     continue

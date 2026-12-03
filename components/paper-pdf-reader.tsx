@@ -521,6 +521,13 @@ export function PaperPdfReader({
 		setRegionScrollTarget(null);
 	}, []);
 
+	const applyManualZoom = useCallback((delta: number) => {
+		cancelRegionScroll();
+		fitWidthRevisionRef.current++;
+		setFitWidthMode(false);
+		setScale((value) => clampScale(value + delta));
+	}, [cancelRegionScroll]);
+
 	const clearParagraphHighlights = useCallback(() => {
 		const container = scrollerRef.current;
 		if (!container) return;
@@ -661,14 +668,11 @@ export function PaperPdfReader({
 		const onWheel = (event: WheelEvent) => {
 			if (!(event.ctrlKey || event.metaKey) || event.deltaY === 0) return;
 			event.preventDefault();
-			cancelRegionScroll();
-			fitWidthRevisionRef.current++;
-			setFitWidthMode(false);
-			setScale((value) => clampScale(value + (event.deltaY < 0 ? SCALE_STEP : -SCALE_STEP)));
+			applyManualZoom(event.deltaY < 0 ? SCALE_STEP : -SCALE_STEP);
 		};
 		container.addEventListener("wheel", onWheel, { passive: false });
 		return () => container.removeEventListener("wheel", onWheel);
-	}, [cancelRegionScroll, handle]);
+	}, [applyManualZoom, handle]);
 
 	const scrollToPage = useCallback(
 		(targetPage: number, highlight: boolean) => {
@@ -1041,12 +1045,7 @@ export function PaperPdfReader({
 						type="button"
 						data-testid="paper-pdf-zoom-out"
 						disabled={!handle || scale <= MIN_SCALE}
-						onClick={() => {
-							cancelRegionScroll();
-							fitWidthRevisionRef.current++;
-							setFitWidthMode(false);
-							setScale((s) => clampScale(s - SCALE_STEP));
-						}}
+						onClick={() => applyManualZoom(-SCALE_STEP)}
 						title="缩小"
 						aria-label="缩小 PDF"
 						className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
@@ -1065,12 +1064,7 @@ export function PaperPdfReader({
 						type="button"
 						data-testid="paper-pdf-zoom-in"
 						disabled={!handle || scale >= MAX_SCALE}
-						onClick={() => {
-							cancelRegionScroll();
-							fitWidthRevisionRef.current++;
-							setFitWidthMode(false);
-							setScale((s) => clampScale(s + SCALE_STEP));
-						}}
+						onClick={() => applyManualZoom(SCALE_STEP)}
 						title="放大"
 						aria-label="放大 PDF"
 						className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"

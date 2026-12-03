@@ -47,6 +47,9 @@ function inline(value: unknown): string {
 		return text;
 	}).join("");
 }
+function annotations(value: unknown): string {
+	return (Array.isArray(value) ? value : [value]).map(inline).filter(Boolean).join("\n\n");
+}
 function renderBlock(b: JsonObject): string {
 	const type = String(b.type ?? "text");
 	const children = list(b.blocks ?? b.content).filter(v => object(v).bbox !== undefined || object(v).lines !== undefined || Number.isInteger(object(v).index));
@@ -55,16 +58,17 @@ function renderBlock(b: JsonObject): string {
 	if (type === "text" && typeof b.text_level === "number" && b.text_level > 0) return `${"#".repeat(Math.min(6, b.text_level))} ${text}`;
 	if (canonicalType(type) === "heading") return `${"#".repeat(Math.min(6, Math.max(1, Number(b.level ?? 1))))} ${text}`;
 	if (["equation", "interline_equation"].includes(type)) return `$$\n${text}\n$$`;
-	if (["code_body", "code"].includes(type) && !children.length) return `\`\`\`\n${text}\n\`\`\``;
+	if (["code_body", "code"].includes(type) && !children.length) {
+		return [annotations(b.code_caption), `\`\`\`\n${typeof b.code_body === "string" ? b.code_body : text}\n\`\`\``, annotations(b.code_footnote)].filter(Boolean).join("\n\n");
+	}
 	const imagePath = b.image_path ?? b.img_path ?? list(b.lines).flatMap(l => list(object(l).spans)).map(v => object(v).image_path).find(Boolean);
 	if (typeof imagePath === "string" && ["image", "image_body", "chart_body"].includes(type)) {
-		const captions = list(b.img_caption).map(inline).join("\n\n");
-		return `![](${imagePath})${captions ? `\n\n${captions}` : ""}`;
+		return [`![](${imagePath})`, annotations(b.image_caption ?? b.img_caption), annotations(b.image_footnote)].filter(Boolean).join("\n\n");
 	}
 	if (type === "list" && children.length) return children.map(v => `- ${renderBlock(object(v)).replace(/\n/g, "\n  ")}`).join("\n");
 	if (children.length) return children.map(v => renderBlock(object(v))).filter(Boolean).join("\n\n");
 	if (type === "list" && Array.isArray(b.list_items)) return b.list_items.map(v => `- ${inline(v)}`).join("\n");
-	if (typeof b.table_body === "string") return b.table_body;
+	if (typeof b.table_body === "string") return [annotations(b.table_caption), b.table_body, annotations(b.table_footnote)].filter(Boolean).join("\n\n");
 	return text;
 }
 

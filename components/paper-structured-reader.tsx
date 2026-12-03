@@ -17,7 +17,7 @@ export type BilingualDisplayMode = "bilingual" | "original" | "translation";
 export type BilingualLayoutMode = "side-by-side" | "stacked";
 export const BILINGUAL_SIDE_BY_SIDE_MIN_WIDTH = 560;
 
-const HEADING_RE = /^(#{1,6})\s+(.+?)\s*$/;
+const HEADING_RE = /^(?:<a\b[^>]*>\s*<\/a>\s*)*(#{1,6})\s+(.+?)\s*$/i;
 const MARKDOWN_IMAGE_REF_RE = /!\[([^\]]*)\]\(([^)\s]+)\)|<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*\/?>/gi;
 const UNSAFE_OR_REMOTE_REF_RE = /^(?:https?:|data:|blob:|javascript:|\/\/)/i;
 

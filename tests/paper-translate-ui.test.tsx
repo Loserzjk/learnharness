@@ -93,6 +93,43 @@ const BILINGUAL_DOC = {
 };
 
 describe("On-demand paragraph & section translation UI (Ticket 04)", () => {
+	it("treats anchored native headings as section controls and excludes them from translation requests", async () => {
+		const { dom, restore } = installDom();
+		const document = {
+			...BILINGUAL_DOC,
+			paragraphs: BILINGUAL_DOC.paragraphs.map(p => p.id === "p1" ? { ...p, text: '<a id="introduction"></a>\n## 1 Introduction' } : p),
+		};
+		const requests: unknown[] = [];
+		globalThis.fetch = async (input, init) => {
+			if (String(input).endsWith("/paper/document")) return Response.json(document);
+			if (String(input).endsWith("/paper/translate")) {
+				requests.push(JSON.parse(String(init?.body)));
+				return Response.json({ translations: { p3: "引言译文。" }, cached: false });
+			}
+			return new Response("Not found", { status: 404 });
+		};
+		let root: ReturnType<typeof createRoot> | undefined;
+		try {
+			const { PaperWorkbench } = await import("../components/paper-workbench.tsx");
+			const container = dom.document.getElementById("root")!;
+			root = createRoot(container);
+			await act(async () => root!.render(
+				<PaperWorkbench chatId="anchored-heading" paperState={{ source: { kind: "pdf", sourcePath: "/tmp/a.pdf" }, status: "ready" }} messages={[]}>
+					<div>Discussion</div>
+				</PaperWorkbench>,
+			));
+			assert.ok(!container.querySelector('[data-testid="paper-translate-paragraph-p1"]'), "A heading must not offer paragraph translation");
+			const sectionButton = container.querySelector('[data-testid="paper-translate-section-sec-1"]') as HTMLButtonElement;
+			assert.ok(sectionButton);
+			await act(async () => sectionButton.click());
+			assert.deepEqual(requests, [{ paragraphId: "p3" }]);
+			assert.equal(container.querySelector('[data-testid="paper-translate-section-sec-1"]'), null);
+		} finally {
+			await act(async () => root?.unmount());
+			restore();
+		}
+	});
+
 	it("shows 「译此段」/「译本节」 in cross-language sessions, prevents duplicate submits while loading, and renders translations", async () => {
 		const { dom, restore } = installDom();
 		const translateCalls: Array<{ url: string; body: unknown }> = [];

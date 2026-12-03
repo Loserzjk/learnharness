@@ -63,6 +63,27 @@ it("cache-only probe and materialization never parse, and preserve all archive t
 	assert.equal(JSON.parse(await fs.readFile(path.join(stagingDir, "blocks.json"), "utf8")).blocks.length, 6);
 });
 
+it("cache-only materialization preserves distinct archived images on the same page", async () => {
+	const sourcePath = path.join(root, "multi-image.pdf");
+	const stagingDir = path.join(root, "multi-image");
+	const source = "%PDF multiple image fixture";
+	await fs.mkdir(path.join(stagingDir, "images"), { recursive: true });
+	await fs.writeFile(sourcePath, source);
+	for (const image of ["first.png", "second.png"]) await fs.writeFile(path.join(stagingDir, "images", image), "fixture");
+	const originalPages = JSON.stringify({ pages: [{ page: 1, markdown: "Historical image captions", images: ["images/first.png", "images/second.png"] }] });
+	await fs.writeFile(path.join(stagingDir, "pages.json"), originalPages);
+	const result = await spawnMineruBridge({ sourcePath, stagingDir, tier: "standard", preferServer: false, autoStartServer: false,
+		mode: "materialize-layout", expectedPageCount: 1, sha256: createHash("sha256").update(source).digest("hex") }, {
+		pythonPath: process.env.PYTHON || "python", scriptPath: path.resolve("tests/fixtures/mineru-layout-fixture.py"),
+	});
+	assert.equal(result.ok && result.layoutAvailable, true, JSON.stringify(result));
+	const index = JSON.parse(await fs.readFile(path.join(stagingDir, "blocks.json"), "utf8"));
+	assert.deepEqual(index.blocks.filter((block: { blockType: string }) => block.blockType === "image").map((block: { images: string[] }) => block.images), [
+		["images/first.png"], ["images/second.png"],
+	]);
+	assert.equal(await fs.readFile(path.join(stagingDir, "pages.json"), "utf8"), originalPages);
+});
+
 it("unavailable or incomplete doclib caches degrade without parsing or publishing an index", async () => {
 	for (const [name, expectedPageCount] of [["missing", 1], ["partial", 2]] as const) {
 		const sourcePath = path.join(root, `${name}.pdf`);
