@@ -28,13 +28,9 @@ import { cn } from "@/lib/utils";
 
 const SPLIT_STORAGE_KEY = "lh-paper-workbench-split";
 const COLLAPSED_STORAGE_KEY = "lh-paper-workbench-collapsed";
-const STAGE_HEIGHT_STORAGE_KEY = "lh-paper-figure-stage-height";
 const DEFAULT_SPLIT_PERCENT = 52;
 const MIN_SPLIT_PERCENT = 28;
 const MAX_SPLIT_PERCENT = 72;
-const DEFAULT_STAGE_HEIGHT_PERCENT = 42;
-const MIN_STAGE_HEIGHT_PERCENT = 22;
-const MAX_STAGE_HEIGHT_PERCENT = 75;
 const NARROW_BREAKPOINT = 960;
 
 function readStoredClampedNumber(key: string, fallback: number, min: number, max: number): number {
@@ -164,11 +160,12 @@ export function PaperWorkbench({
 
 	const [stageQueue, setStageQueue] = useState<PaperStageFigure[]>([]);
 	const [activeFigureId, setActiveFigureId] = useState<string | null>(null);
-	const [stageCollapsed, setStageCollapsed] = useState(false);
-	const [stageFullPane, setStageFullPane] = useState(false);
+	const [stageVisibility, setStageVisibility] = useState<"never-opened" | "open" | "user-collapsed">("never-opened");
+	const [hasUnreadNewFigure, setHasUnreadNewFigure] = useState(false);
+	const [stageMaximized, setStageMaximized] = useState(false);
 	const [stageLocked, setStageLocked] = useState(false);
 	const [queuedNotice, setQueuedNotice] = useState<string | null>(null);
-	const [stageHeightPercent, setStageHeightPercent] = useState<number>(DEFAULT_STAGE_HEIGHT_PERCENT);
+	const stageCollapsed = stageVisibility !== "open";
 	const [readerViewMode, setReaderViewMode] = useState<PaperReaderViewMode>("structured");
 	const [bilingualDisplayMode, setBilingualDisplayMode] = useState<BilingualDisplayMode>("bilingual");
 	const [pdfJumpRequest, setPdfJumpRequest] = useState<PdfJumpRequest | null>(null);
@@ -189,6 +186,14 @@ export function PaperWorkbench({
 		setCurrentReadingRange(null);
 		setShowNarrowReturn(false);
 		lastExcerptTurnKeyRef.current = null;
+		setStageQueue([]);
+		setActiveFigureId(null);
+		setStageVisibility("never-opened");
+		setHasUnreadNewFigure(false);
+		setStageMaximized(false);
+		setStageLocked(false);
+		setQueuedNotice(null);
+		lastTurnKeyRef.current = null;
 	}, [chatId]);
 
 	useEffect(() => {
@@ -253,14 +258,6 @@ export function PaperWorkbench({
 			readStoredClampedNumber(SPLIT_STORAGE_KEY, DEFAULT_SPLIT_PERCENT, MIN_SPLIT_PERCENT, MAX_SPLIT_PERCENT),
 		);
 		setLeftCollapsed(readStoredCollapsed());
-		setStageHeightPercent(
-			readStoredClampedNumber(
-				STAGE_HEIGHT_STORAGE_KEY,
-				DEFAULT_STAGE_HEIGHT_PERCENT,
-				MIN_STAGE_HEIGHT_PERCENT,
-				MAX_STAGE_HEIGHT_PERCENT,
-			),
-		);
 	}, []);
 
 	useEffect(() => {
@@ -319,6 +316,12 @@ export function PaperWorkbench({
 				const additions = latestTurnFigures.filter((f) => !existingIds.has(f.id));
 				if (additions.length === 0) return prev;
 				setQueuedNotice(`已锁图：已将 ${additions.length} 张新图加入切换条`);
+				if (stageVisibility === "user-collapsed") {
+					setHasUnreadNewFigure(true);
+				} else if (stageVisibility === "never-opened") {
+					setStageVisibility("open");
+					setHasUnreadNewFigure(false);
+				}
 				return [...prev, ...additions];
 			});
 			return;
@@ -326,9 +329,14 @@ export function PaperWorkbench({
 
 		setStageQueue(latestTurnFigures);
 		setActiveFigureId(latestTurnFigures[0]!.id);
-		setStageCollapsed(false);
 		setQueuedNotice(null);
-	}, [showImageTurns, stageLocked]);
+		if (stageVisibility === "user-collapsed") {
+			setHasUnreadNewFigure(true);
+		} else {
+			setStageVisibility("open");
+			setHasUnreadNewFigure(false);
+		}
+	}, [showImageTurns, stageLocked, stageVisibility]);
 
 	const mergedTranslations = useMemo(
 		() => ({
@@ -605,7 +613,7 @@ export function PaperWorkbench({
 			if (!doc?.hasPdf) return;
 			const clamped = Math.max(1, Math.min(doc.pageCount || page, Math.trunc(page)));
 			setReaderViewMode("pdf");
-			setStageFullPane(false);
+			setStageMaximized(false);
 			if (leftCollapsed) {
 				handleToggleCollapse(false);
 			}
@@ -730,21 +738,6 @@ export function PaperWorkbench({
 		}
 	}, [isNarrow, rightOverlay]);
 
-	const handleStageResizePointerDown = useCallback(
-		(e: React.PointerEvent<HTMLDivElement>) => {
-			startPointerResize(e, {
-				container: leftPaneRef.current,
-				axis: "y",
-				initialValue: stageHeightPercent,
-				min: MIN_STAGE_HEIGHT_PERCENT,
-				max: MAX_STAGE_HEIGHT_PERCENT,
-				storageKey: STAGE_HEIGHT_STORAGE_KEY,
-				onUpdate: setStageHeightPercent,
-			});
-		},
-		[stageHeightPercent],
-	);
-
 	const pinFigure = useCallback(
 		(figure: PaperStageFigure) => {
 			setStageQueue((prev) => {
@@ -752,14 +745,11 @@ export function PaperWorkbench({
 				return [...prev, figure];
 			});
 			setActiveFigureId(figure.id);
-			setStageCollapsed(false);
+			setStageVisibility("open");
+			setHasUnreadNewFigure(false);
 			setQueuedNotice(null);
-			if (leftCollapsed) {
-				handleToggleCollapse(false);
-			}
-			jumpToNarrowPaperFromChat();
 		},
-		[handleToggleCollapse, jumpToNarrowPaperFromChat, leftCollapsed],
+		[],
 	);
 
 	const pinFigureGroup = useCallback(
@@ -771,14 +761,11 @@ export function PaperWorkbench({
 				return [...remaining, ...figures];
 			});
 			setActiveFigureId(figures[0]!.id);
-			setStageCollapsed(false);
+			setStageVisibility("open");
+			setHasUnreadNewFigure(false);
 			setQueuedNotice(null);
-			if (leftCollapsed) {
-				handleToggleCollapse(false);
-			}
-			jumpToNarrowPaperFromChat();
 		},
-		[handleToggleCollapse, jumpToNarrowPaperFromChat, leftCollapsed],
+		[],
 	);
 
 	const handlePinCatalogFigure = useCallback(
@@ -1011,7 +998,11 @@ export function PaperWorkbench({
 				onCollapseLeft={isNarrow ? undefined : () => handleToggleCollapse(true)}
 				stageCollapsed={stageCollapsed}
 				hasStageFigures={hasStageFigures}
-				onReopenStage={() => setStageCollapsed(false)}
+				hasUnreadNewFigure={hasUnreadNewFigure}
+				onReopenStage={() => {
+					setStageVisibility("open");
+					setHasUnreadNewFigure(false);
+				}}
 				onPinCatalogFigure={handlePinCatalogFigure}
 				onViewPdfPage={jumpToPdfPage}
 				onRecalibrateAll={() => void handleRecalibrate()}
@@ -1063,48 +1054,36 @@ export function PaperWorkbench({
 		</div>
 	);
 
-	const leftPaneNode = (
-		<>
-			{showStage && (
-				<PaperFigureStage
-					queue={enrichedStageQueue}
-					activeFigureId={activeFigureId}
-					onSelectFigure={(id) => {
-						setActiveFigureId(id);
-						setQueuedNotice(null);
-					}}
-					locked={stageLocked}
-					onToggleLock={() => setStageLocked((v) => !v)}
-					fullPane={stageFullPane}
-					onToggleFullPane={() => setStageFullPane((v) => !v)}
-					onCollapse={() => {
-						setStageFullPane(false);
-						setStageCollapsed(true);
-					}}
-					queuedNotice={queuedNotice}
-					onDismissNotice={() => setQueuedNotice(null)}
-					heightPercent={stageHeightPercent}
-					hasPdf={Boolean(doc?.hasPdf)}
-					onViewPdfPage={jumpToPdfPage}
-					onEditFigure={handleEditFigure}
-				/>
-			)}
-			{showStage && !stageFullPane && (
-				<div
-					data-testid="paper-figure-stage-resizer"
-					role="separator"
-					aria-orientation="horizontal"
-					aria-label="调整图表对照台与正文高度"
-					aria-valuemin={MIN_STAGE_HEIGHT_PERCENT}
-					aria-valuemax={MAX_STAGE_HEIGHT_PERCENT}
-					aria-valuenow={Math.round(stageHeightPercent)}
-					onPointerDown={handleStageResizePointerDown}
-					className="h-1 shrink-0 cursor-row-resize bg-transparent transition-colors hover:bg-primary/25 active:bg-primary/40"
-				/>
-			)}
-			{(!showStage || !stageFullPane) && readerNode}
-		</>
-	);
+	const leftPaneNode = readerNode;
+
+	const floatingStageNode = showStage ? (
+		<PaperFigureStage
+			queue={enrichedStageQueue}
+			activeFigureId={activeFigureId}
+			onSelectFigure={(id) => {
+				setActiveFigureId(id);
+				setQueuedNotice(null);
+			}}
+			locked={stageLocked}
+			onToggleLock={() => setStageLocked((v) => !v)}
+			maximized={stageMaximized}
+			onToggleMaximize={() => setStageMaximized((v) => !v)}
+			onCollapse={() => {
+				setStageMaximized(false);
+				setStageVisibility("user-collapsed");
+			}}
+			queuedNotice={queuedNotice}
+			onDismissNotice={() => setQueuedNotice(null)}
+			boundsRef={rootRef}
+			hasPdf={Boolean(doc?.hasPdf)}
+			onViewPdfPage={(page) => {
+				setStageMaximized(false);
+				setStageVisibility("user-collapsed");
+				jumpToPdfPage(page);
+			}}
+			onEditFigure={handleEditFigure}
+		/>
+	) : null;
 
 	return (
 		<PaperWorkbenchContext.Provider value={ctxValue}>
@@ -1238,6 +1217,7 @@ export function PaperWorkbench({
 						</section>
 					</div>
 				)}
+				{floatingStageNode}
 			</div>
 		</PaperWorkbenchContext.Provider>
 	);

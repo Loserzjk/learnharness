@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
 	ChevronUpIcon,
 	FileTextIcon,
@@ -14,8 +14,25 @@ import {
 	ZoomOutIcon,
 } from "lucide-react";
 import { useImageSnapshot } from "@/components/artifacts/use-image-snapshot";
+import {
+	bringFloatingOverlayToFront,
+	useFloatingOverlayZIndex,
+} from "@/components/floating-overlay-order";
+import { useOptionalInteractionLayers } from "@/components/interaction-layers";
+import { isInteractionScopeEligible } from "@/components/plugin-input-focus";
 import { fitGraphView, fitZoomFor, zoomedGraphView, type Viewport } from "@/components/pan-zoom";
 import { PaperFigureEditForm, type PaperFigurePatchPayload } from "@/components/paper-figure-edit-form";
+import {
+	clampFigureStageDrag,
+	fitFigureStageFrame,
+	maximizedFigureStageFrame,
+	readStoredFigureStageFrame,
+	resizeFigureStage,
+	writeStoredFigureStageFrame,
+	type FigureStageBounds,
+	type FigureStageFrame,
+	type FigureStageResizeEdge,
+} from "@/components/paper-figure-float";
 import { getFigureStatusBadge, type PaperStageFigure } from "@/components/paper-workbench-context";
 import { cn } from "@/lib/utils";
 
@@ -86,18 +103,45 @@ function StageCanvasImage({
 	);
 }
 
+const RESIZE_HANDLES: { edge: FigureStageResizeEdge; className: string }[] = [
+	{ edge: "n", className: "inset-x-3 top-0 h-2 cursor-ns-resize" },
+	{ edge: "s", className: "inset-x-3 bottom-0 h-2 cursor-ns-resize" },
+	{ edge: "w", className: "inset-y-3 left-0 w-2 cursor-ew-resize" },
+	{ edge: "e", className: "inset-y-3 right-0 w-2 cursor-ew-resize" },
+	{ edge: "nw", className: "left-0 top-0 size-3 cursor-nwse-resize" },
+	{ edge: "ne", className: "right-0 top-0 size-3 cursor-nesw-resize" },
+	{ edge: "sw", className: "bottom-0 left-0 size-3 cursor-nesw-resize" },
+	{ edge: "se", className: "bottom-0 right-0 size-3 cursor-nwse-resize" },
+];
+
+function measureWorkbenchBounds(el: HTMLElement | null): FigureStageBounds {
+	const rect = el?.getBoundingClientRect?.();
+	if (rect && rect.width > 0 && rect.height > 0) {
+		return { width: rect.width, height: rect.height };
+	}
+	if (el && el.clientWidth > 0 && el.clientHeight > 0) {
+		return { width: el.clientWidth, height: el.clientHeight };
+	}
+	return {
+		width: (typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : 1280),
+		height: (typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 800),
+	};
+}
+
 interface PaperFigureStageProps {
 	queue: ReadonlyArray<PaperStageFigure>;
 	activeFigureId: string | null;
 	onSelectFigure: (id: string) => void;
 	locked: boolean;
 	onToggleLock: () => void;
-	fullPane: boolean;
-	onToggleFullPane: () => void;
+	maximized: boolean;
+	onToggleMaximize: () => void;
 	onCollapse: () => void;
 	queuedNotice: string | null;
 	onDismissNotice: () => void;
-	heightPercent: number;
+	boundsRef: React.RefObject<HTMLElement | null>;
+	zIndex?: number;
+	onBringToFront?: () => void;
 	hasPdf?: boolean;
 	onViewPdfPage?: (page: number) => void;
 	onEditFigure?: (patch: PaperFigurePatchPayload) => Promise<void>;
@@ -109,18 +153,36 @@ export function PaperFigureStage({
 	onSelectFigure,
 	locked,
 	onToggleLock,
-	fullPane,
-	onToggleFullPane,
+	maximized,
+	onToggleMaximize,
 	onCollapse,
 	queuedNotice,
 	onDismissNotice,
-	heightPercent,
+	boundsRef,
+	zIndex,
+	onBringToFront,
 	hasPdf,
 	onViewPdfPage,
 	onEditFigure,
 }: PaperFigureStageProps) {
+	const controller = useOptionalInteractionLayers();
+	const coordinatedZIndex = useFloatingOverlayZIndex("figure-stage");
+	const effectiveZIndex = zIndex ?? coordinatedZIndex;
 	const [editingStageFigure, setEditingStageFigure] = useState(false);
+
+	useEffect(() => {
+		bringFloatingOverlayToFront("figure-stage");
+	}, []);
+	const stageRef = useRef<HTMLElement | null>(null);
 	const viewportRef = useRef<HTMLDivElement | null>(null);
+	const [bounds, setBounds] = useState<FigureStageBounds>(() => measureWorkbenchBounds(boundsRef.current));
+	const [frame, setFrame] = useState<FigureStageFrame>(() =>
+		readStoredFigureStageFrame(measureWorkbenchBounds(boundsRef.current)),
+	);
+	const frameRef = useRef(frame);
+	frameRef.current = frame;
+	const boundsStateRef = useRef(bounds);
+	boundsStateRef.current = bounds;
 	const activeFigure = useMemo(
 		() => queue.find((f) => f.id === activeFigureId) ?? queue[0] ?? null,
 		[activeFigureId, queue],
@@ -153,6 +215,41 @@ export function PaperFigureStage({
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [activeFigure?.id]);
 
+	useLayoutEffect(() => {
+		const updateBounds = () => {
+			const nextBounds = measureWorkbenchBounds(boundsRef.current);
+			setBounds((prev) =>
+				prev.width === nextBounds.width && prev.height === nextBounds.height ? prev : nextBounds,
+			);
+			setFrame((prev) => {
+				const fitted = fitFigureStageFrame(prev, nextBounds);
+				if (
+					fitted.x === prev.x &&
+					fitted.y === prev.y &&
+					fitted.width === prev.width &&
+					fitted.height === prev.height
+				) {
+					return prev;
+				}
+				return fitted;
+			});
+		};
+		updateBounds();
+		const el = boundsRef.current;
+		const obs = el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(updateBounds) : null;
+		if (el && obs) obs.observe(el);
+		window.addEventListener("resize", updateBounds);
+		return () => {
+			obs?.disconnect();
+			window.removeEventListener("resize", updateBounds);
+		};
+	}, [boundsRef]);
+
+	const activeFrame = useMemo(
+		() => (maximized ? maximizedFigureStageFrame(bounds) : fitFigureStageFrame(frame, bounds)),
+		[bounds, frame, maximized],
+	);
+
 	useEffect(() => {
 		const el = viewportRef.current;
 		if (!el) return;
@@ -168,7 +265,7 @@ export function PaperFigureStage({
 			return () => obs.disconnect();
 		}
 		return undefined;
-	}, [fullPane, heightPercent]);
+	}, [maximized, activeFrame.width, activeFrame.height]);
 
 	const handleDimensions = useCallback((w: number, h: number) => {
 		setBox((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
@@ -220,6 +317,99 @@ export function PaperFigureStage({
 		[view.x, view.y],
 	);
 
+	const trackPointer = useCallback(
+		(
+			event: React.PointerEvent<HTMLElement>,
+			onMove: (ev: PointerEvent) => FigureStageFrame,
+		) => {
+			const handle = event.currentTarget;
+			handle.setPointerCapture?.(event.pointerId);
+			let latest = frameRef.current;
+			const move = (ev: Event) => {
+				latest = onMove(ev as PointerEvent);
+				setFrame(latest);
+			};
+			const end = () => {
+				handle.removeEventListener("pointermove", move);
+				handle.removeEventListener("pointerup", end);
+				handle.removeEventListener("pointercancel", end);
+				window.removeEventListener("pointermove", move);
+				window.removeEventListener("pointerup", end);
+				window.removeEventListener("pointercancel", end);
+				writeStoredFigureStageFrame(latest);
+			};
+			handle.addEventListener("pointermove", move);
+			handle.addEventListener("pointerup", end);
+			handle.addEventListener("pointercancel", end);
+			window.addEventListener("pointermove", move);
+			window.addEventListener("pointerup", end);
+			window.addEventListener("pointercancel", end);
+		},
+		[],
+	);
+
+	const startWindowDrag = useCallback(
+		(event: React.PointerEvent<HTMLElement>) => {
+			if (event.button !== 0 || maximized) return;
+			if ((event.target as Element).closest("button, input, textarea, select, a")) return;
+			event.preventDefault();
+			onBringToFront?.();
+			const currentBounds = measureWorkbenchBounds(boundsRef.current);
+			const start = fitFigureStageFrame(frameRef.current, currentBounds);
+			const dx = event.clientX - start.x;
+			const dy = event.clientY - start.y;
+			trackPointer(event, (move) => {
+				const pos = clampFigureStageDrag(
+					{ x: move.clientX - dx, y: move.clientY - dy },
+					{ width: start.width, height: start.height },
+					currentBounds,
+				);
+				return { ...start, x: pos.x, y: pos.y };
+			});
+		},
+		[boundsRef, maximized, onBringToFront, trackPointer],
+	);
+
+	const startWindowResize = useCallback(
+		(event: React.PointerEvent<HTMLElement>, edge: FigureStageResizeEdge) => {
+			if (event.button !== 0 || maximized) return;
+			event.preventDefault();
+			event.stopPropagation();
+			onBringToFront?.();
+			const currentBounds = measureWorkbenchBounds(boundsRef.current);
+			const start = fitFigureStageFrame(frameRef.current, currentBounds);
+			const origin = { x: event.clientX, y: event.clientY };
+			trackPointer(event, (move) =>
+				resizeFigureStage(
+					start,
+					edge,
+					{ x: move.clientX - origin.x, y: move.clientY - origin.y },
+					currentBounds,
+				),
+			);
+		},
+		[boundsRef, maximized, onBringToFront, trackPointer],
+	);
+
+	useEffect(() => {
+		const el = stageRef.current;
+		if (!el) return;
+		const onKeyDown = (e: KeyboardEvent) => {
+			if (e.key !== "Escape") return;
+			if (!isInteractionScopeEligible(el, controller)) return;
+			e.preventDefault();
+			e.stopPropagation();
+			e.stopImmediatePropagation?.();
+			if (editingStageFigure) {
+				setEditingStageFigure(false);
+				return;
+			}
+			onCollapse();
+		};
+		el.addEventListener("keydown", onKeyDown);
+		return () => el.removeEventListener("keydown", onKeyDown);
+	}, [controller, editingStageFigure, onCollapse]);
+
 	if (!activeFigure) return null;
 
 	const zoomPct = Math.round(view.zoom * 100);
@@ -228,16 +418,33 @@ export function PaperFigureStage({
 
 	return (
 		<section
+			ref={stageRef}
+			tabIndex={-1}
 			data-testid="paper-figure-stage"
-			data-full-pane={fullPane ? "true" : "false"}
+			data-maximized={maximized ? "true" : "false"}
 			aria-label="图表对照台"
-			style={fullPane ? undefined : { height: `${heightPercent}%` }}
-			className={cn(
-				"flex min-h-0 flex-col border-b border-border/60 bg-muted/20",
-				fullPane ? "flex-1" : "shrink-0",
-			)}
+			onPointerDownCapture={() => {
+				bringFloatingOverlayToFront("figure-stage");
+				onBringToFront?.();
+			}}
+			style={{
+				position: "absolute",
+				left: activeFrame.x,
+				top: activeFrame.y,
+				width: activeFrame.width,
+				height: activeFrame.height,
+				zIndex: effectiveZIndex,
+			}}
+			className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-border/80 bg-background/95 shadow-xl backdrop-blur-md"
 		>
-			<div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/50 bg-background/90 px-3 py-1.5">
+			<div
+				data-testid="paper-figure-stage-header"
+				onPointerDown={startWindowDrag}
+				className={cn(
+					"flex shrink-0 items-center justify-between gap-2 border-b border-border/50 bg-background/90 px-3 py-1.5 select-none",
+					!maximized && "cursor-grab active:cursor-grabbing",
+				)}
+			>
 				<div className="flex min-w-0 items-center gap-2">
 					<span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
 						图表对照台
@@ -346,13 +553,13 @@ export function PaperFigureStage({
 					<button
 						type="button"
 						data-testid="paper-figure-expand-toggle"
-						aria-pressed={fullPane}
-						onClick={onToggleFullPane}
-						title={fullPane ? "还原分屏" : "占满论文阅读区"}
-						aria-label={fullPane ? "还原分屏" : "占满论文阅读区"}
+						aria-pressed={maximized}
+						onClick={onToggleMaximize}
+						title={maximized ? "还原悬浮窗" : "放大至工作台内区"}
+						aria-label={maximized ? "还原悬浮窗" : "放大至工作台内区"}
 						className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
 					>
-						{fullPane ? <Minimize2Icon className="size-3.5" /> : <Maximize2Icon className="size-3.5" />}
+						{maximized ? <Minimize2Icon className="size-3.5" /> : <Maximize2Icon className="size-3.5" />}
 					</button>
 
 					<button
@@ -459,6 +666,18 @@ export function PaperFigureStage({
 					})}
 				</div>
 			)}
+
+			{!maximized &&
+				RESIZE_HANDLES.map(({ edge, className }) => (
+					<div
+						key={edge}
+						aria-hidden="true"
+						data-figure-resize={edge}
+						data-testid={`paper-figure-resize-${edge}`}
+						onPointerDown={(e) => startWindowResize(e, edge)}
+						className={`absolute touch-none ${className}`}
+					/>
+				))}
 		</section>
 	);
 }

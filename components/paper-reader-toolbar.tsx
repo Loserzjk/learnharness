@@ -35,6 +35,7 @@ interface PaperReaderToolbarProps {
 	onCollapseLeft?: () => void;
 	stageCollapsed?: boolean;
 	hasStageFigures?: boolean;
+	hasUnreadNewFigure?: boolean;
 	onReopenStage?: () => void;
 	onPinCatalogFigure?: (fig: PaperDocumentFigure) => void;
 	onViewPdfPage?: (page: number) => void;
@@ -55,6 +56,7 @@ export function PaperReaderToolbar({
 	onCollapseLeft,
 	stageCollapsed,
 	hasStageFigures,
+	hasUnreadNewFigure,
 	onReopenStage,
 	onPinCatalogFigure,
 	onViewPdfPage,
@@ -118,12 +120,26 @@ export function PaperReaderToolbar({
 						<button
 							type="button"
 							data-testid="paper-figure-reopen-button"
+							data-has-unread={hasUnreadNewFigure ? "true" : "false"}
 							onClick={onReopenStage}
-							title="展开图表对照台"
-							className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+							title={hasUnreadNewFigure ? "展开图表对照台（有新图）" : "展开图表对照台"}
+							className={cn(
+								"inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors",
+								hasUnreadNewFigure
+									? "border-primary/60 bg-primary/10 text-primary hover:bg-primary/15"
+									: "border-border/70 bg-muted/40 text-foreground hover:bg-muted",
+							)}
 						>
 							<PanelTopOpenIcon className="size-3" />
 							<span>图表对照台</span>
+							{hasUnreadNewFigure && (
+								<span
+									data-testid="paper-figure-unread-badge"
+									className="ml-0.5 inline-flex items-center rounded-full bg-primary px-1.5 py-0.2 text-[9px] font-semibold leading-tight text-primary-foreground"
+								>
+									新图
+								</span>
+							)}
 						</button>
 					)}
 

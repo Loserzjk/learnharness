@@ -660,13 +660,14 @@ describe("PaperWorkbench bidirectional linking, inline anchors & smart follow (T
 			assert.equal(chatTab.getAttribute("aria-selected"), "true");
 			assert.equal(container.querySelector('[data-testid="paper-narrow-return"]'), null);
 
-			// Also verify figure chip triggers 「返回精读」
+			// Clicking figure chip on narrow viewport opens floating stage over active 精读 tab without switching tabs
 			const figChip = container.querySelector('[data-testid="paper-figure-chip"]') as HTMLButtonElement;
 			await act(async () => {
 				figChip.click();
 			});
-			assert.equal(paperTab.getAttribute("aria-selected"), "true");
-			assert.ok(container.querySelector('[data-testid="paper-narrow-return"]'));
+			assert.equal(chatTab.getAttribute("aria-selected"), "true");
+			assert.equal(paperTab.getAttribute("aria-selected"), "false");
+			assert.ok(container.querySelector('[data-testid="paper-figure-stage"]'));
 
 			await act(async () => {
 				root.unmount();
