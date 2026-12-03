@@ -28,7 +28,8 @@ import { isSubscriptionProvider } from "../agent/subscription-connections.ts";
 import { setFileAccessPolicy } from "../agent/tools/file-access.ts";
 import { loadPaperDocument, relocatePaperArtifactsIfStale } from "../agent/tools/paper-document.ts";
 import type { ChatSettings } from "../core/contracts.ts";
-import { collectPaperTranslationsFromMessages, inferPaperBilingual } from "../core/paper-excerpt.ts";
+import { inferPaperBilingual } from "../core/paper-excerpt.ts";
+import { collectPaperWorkbenchArtifacts } from "../core/paper-workbench-projection.ts";
 import {
 	PAPER_FIGURE_INDEX_VERSION,
 	fusePaperFiguresWithIndex,
@@ -197,7 +198,7 @@ export async function getPaperDocumentResponse(chatId: string): Promise<Response
 			`/api/chats/${encodeURIComponent(chatId)}/paper/asset?kind=image&path=${encodeURIComponent(relPath)}`;
 		const { figures, ignoredFigures } = fusePaperFiguresWithIndex(doc.figures, persistedIndex, assetUrlForPath);
 
-		const excerptStats = collectPaperTranslationsFromMessages(chat.messages);
+		const { excerptStats, paragraphTurnMap, shownFigures } = collectPaperWorkbenchArtifacts(paper, chat.messages);
 		const bilingual = inferPaperBilingual({
 			language: artifacts.language,
 			excerptStats,
@@ -219,6 +220,8 @@ export async function getPaperDocumentResponse(chatId: string): Promise<Response
 			ignoredFigures,
 			figureCalibration: calibration.snapshot,
 			translations,
+			paragraphTurnMap,
+			shownFigures,
 		});
 	} catch (err) {
 		return paperErrorResponse(err, "Paper markdown file not found");

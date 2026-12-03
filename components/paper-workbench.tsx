@@ -3,7 +3,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeftIcon, LocateFixedIcon, PanelLeftOpenIcon, PanelRightCloseIcon, PanelRightOpenIcon } from "lucide-react";
 import type { LhViewMessage, PaperSessionState, TutorCitation } from "@/src/core";
-import { comparePaperFigures, messageAnchorId } from "@/src/core";
+import {
+	collectPaperWorkbenchArtifacts,
+	comparePaperFigures,
+	messageAnchorId,
+	PAPER_OVERVIEW_SECTION_ID,
+	PAPER_SYNTHESIS_SECTION_ID,
+	resolveActivePaperSectionId,
+} from "@/src/core";
 import {
 	PaperWorkbenchContext,
 	extractParagraphTurnMapFromUiMessages,
@@ -149,6 +156,7 @@ interface PaperWorkbenchProps {
 	pdfLoader?: PdfDocumentLoader;
 	rightScrollElement?: HTMLElement | null;
 	calibrationPollIntervalMs?: number;
+	onSelectSection?: (sectionId: string) => void;
 	onRegisterLeftPane?: (element: HTMLElement | null) => void;
 	onRegisterCitationLocator?: (locator: ((citation: TutorCitation) => boolean) | null) => void;
 }
@@ -162,6 +170,7 @@ export function PaperWorkbench({
 	pdfLoader,
 	rightScrollElement,
 	calibrationPollIntervalMs = 1500,
+	onSelectSection,
 	onRegisterLeftPane,
 	onRegisterCitationLocator,
 }: PaperWorkbenchProps) {
@@ -178,6 +187,8 @@ export function PaperWorkbench({
 	const cancelScrollRef = useRef<(() => void) | null>(null);
 	const lastTurnKeyRef = useRef<string | null>(null);
 	const lastExcerptTurnKeyRef = useRef<string | null>(null);
+	const pendingLocateAnchorRef = useRef<PaperParagraphTurnAnchor | null>(null);
+	const prevActiveSectionIdRef = useRef<string | undefined>(undefined);
 
 	const [doc, setDoc] = useState<PaperDocumentPayload | null>(null);
 	const [loading, setLoading] = useState(true);
@@ -241,6 +252,7 @@ export function PaperWorkbench({
 		setShowNarrowReturn(false);
 		setRightCollapsed(false);
 		lastExcerptTurnKeyRef.current = null;
+		prevActiveSectionIdRef.current = undefined;
 		setStageQueue([]);
 		setActiveFigureId(null);
 		setStageVisibility("never-opened");
@@ -365,9 +377,26 @@ export function PaperWorkbench({
 		};
 	}, []);
 
+	const sectionThreadsEnabled = paperState.sectionMode === "threads";
+	const activeSectionId = sectionThreadsEnabled ? resolveActivePaperSectionId(paperState) : undefined;
+	const sectionedArtifacts = useMemo(
+		() => (sectionThreadsEnabled && paperState.sections ? collectPaperWorkbenchArtifacts(paperState, []) : null),
+		[paperState, sectionThreadsEnabled],
+	);
 	const liveExcerpt = useMemo(() => extractTranslationsFromUiMessages(messages), [messages]);
 	const showImageTurns = useMemo(() => extractShowImageTurnsFromUiMessages(messages), [messages]);
-	const paragraphTurnMap = useMemo(() => extractParagraphTurnMapFromUiMessages(messages), [messages]);
+	const liveParagraphTurnMap = useMemo(
+		() => extractParagraphTurnMapFromUiMessages(messages, activeSectionId),
+		[activeSectionId, messages],
+	);
+	const paragraphTurnMap = useMemo(
+		() => ({
+			...(doc?.paragraphTurnMap ?? {}),
+			...(sectionedArtifacts?.paragraphTurnMap ?? {}),
+			...liveParagraphTurnMap,
+		}),
+		[doc?.paragraphTurnMap, liveParagraphTurnMap, sectionedArtifacts?.paragraphTurnMap],
+	);
 
 	useEffect(() => {
 		const { latestTurnKey, latestTurnFigures } = showImageTurns;
@@ -406,10 +435,11 @@ export function PaperWorkbench({
 	const mergedTranslations = useMemo(
 		() => ({
 			...(doc?.translations ?? {}),
+			...(sectionedArtifacts?.excerptStats.translations ?? {}),
 			...onDemandTranslations,
 			...liveExcerpt.translations,
 		}),
-		[doc?.translations, onDemandTranslations, liveExcerpt.translations],
+		[doc?.translations, liveExcerpt.translations, onDemandTranslations, sectionedArtifacts?.excerptStats.translations],
 	);
 
 	const requestTranslation = useCallback(
@@ -683,12 +713,8 @@ export function PaperWorkbench({
 		setNarrowTab("paper");
 	}, [isNarrow, narrowTab, rightScrollElement]);
 
-	const locateExplanationTurn = useCallback(
+	const scrollAndHighlightTurn = useCallback(
 		(anchor: PaperParagraphTurnAnchor) => {
-			if (isNarrow) {
-				setNarrowTab("chat");
-				setShowNarrowReturn(false);
-			}
 			scheduleScroll(() => {
 				const container = rightScrollElement ?? rightPaneRef.current;
 				if (!container) return;
@@ -714,8 +740,36 @@ export function PaperWorkbench({
 				}, 1600);
 			});
 		},
-		[isNarrow, rightScrollElement],
+		[rightScrollElement],
 	);
+
+	const locateExplanationTurn = useCallback(
+		(anchor: PaperParagraphTurnAnchor) => {
+			if (isNarrow) {
+				setNarrowTab("chat");
+				setShowNarrowReturn(false);
+			}
+			if (rightCollapsed) {
+				setRightCollapsed(false);
+			}
+			if (anchor.sectionId && anchor.sectionId !== activeSectionId && onSelectSection) {
+				pendingLocateAnchorRef.current = anchor;
+				onSelectSection(anchor.sectionId);
+				return;
+			}
+			pendingLocateAnchorRef.current = null;
+			scrollAndHighlightTurn(anchor);
+		},
+		[activeSectionId, isNarrow, onSelectSection, rightCollapsed, scrollAndHighlightTurn],
+	);
+
+	useEffect(() => {
+		const pendingAnchor = pendingLocateAnchorRef.current;
+		if (!pendingAnchor) return;
+		if (pendingAnchor.sectionId && pendingAnchor.sectionId !== activeSectionId) return;
+		pendingLocateAnchorRef.current = null;
+		scrollAndHighlightTurn(pendingAnchor);
+	}, [activeSectionId, messages, scrollAndHighlightTurn]);
 
 	const handleNarrowReturnToChat = useCallback(() => {
 		setNarrowTab("chat");
@@ -815,6 +869,85 @@ export function PaperWorkbench({
 		},
 		[doc?.hasPdf, doc?.paragraphs],
 	);
+
+	// Restrained right -> left sync on section switch:
+	// - Body/appendix section switches align left pane when followState === "following".
+	// - Manual scroll lock (followState === "detached") is respected.
+	// - Overview and synthesis leave left scroll untouched.
+	useEffect(() => {
+		if (!sectionThreadsEnabled || !activeSectionId) return;
+		if (prevActiveSectionIdRef.current === undefined) {
+			prevActiveSectionIdRef.current = activeSectionId;
+			return;
+		}
+		if (prevActiveSectionIdRef.current === activeSectionId) return;
+		prevActiveSectionIdRef.current = activeSectionId;
+		lastExcerptTurnKeyRef.current = liveExcerpt.latestExcerptTurnKey;
+
+		if (activeSectionId === PAPER_OVERVIEW_SECTION_ID || activeSectionId === PAPER_SYNTHESIS_SECTION_ID) {
+			return;
+		}
+		if (!doc) return;
+
+		const outlineMeta = paperState.outline?.sections.find((s) => s.id === activeSectionId);
+		const threadMeta = paperState.sections?.[activeSectionId];
+		const targetTitle = (outlineMeta?.title ?? threadMeta?.title ?? "").trim().toLowerCase();
+		const pageStart = outlineMeta?.pageStart ?? threadMeta?.pageStart;
+
+		const matchedDocSection =
+			doc.sections.find((s) => s.id === activeSectionId) ??
+			(targetTitle ? doc.sections.find((s) => s.title.trim().toLowerCase() === targetTitle) : undefined);
+
+		let targetParagraph =
+			matchedDocSection !== undefined
+				? doc.paragraphs.find((p) => p.index === matchedDocSection.paragraphStart)
+				: undefined;
+		if (!targetParagraph && pageStart !== undefined) {
+			targetParagraph = doc.paragraphs.find((p) => p.page >= pageStart);
+		}
+		if (!targetParagraph) {
+			let minStart: number | null = null;
+			for (const anchor of Object.values(paragraphTurnMap)) {
+				if (anchor.sectionId === activeSectionId) {
+					minStart = minStart === null ? anchor.paragraphStart : Math.min(minStart, anchor.paragraphStart);
+				}
+			}
+			if (minStart !== null) {
+				targetParagraph = doc.paragraphs.find((p) => p.index === minStart);
+			}
+		}
+
+		if (targetParagraph) {
+			setCurrentReadingRange({ start: targetParagraph.index, end: targetParagraph.index });
+		}
+		if (followState !== "following") return;
+
+		if (targetParagraph) {
+			setActiveParagraphRange({ start: targetParagraph.index, end: targetParagraph.index });
+			if (effectiveViewMode === "pdf" && doc.hasPdf) {
+				triggerPdfParagraphJump(targetParagraph, targetParagraph.page);
+			} else if (effectiveViewMode === "dual" && doc.hasPdf) {
+				scrollLeftToParagraph(targetParagraph.index);
+				triggerPdfParagraphJump(targetParagraph, targetParagraph.page);
+			} else {
+				scrollLeftToParagraph(targetParagraph.index);
+			}
+		} else if (pageStart !== undefined && doc.hasPdf && (effectiveViewMode === "pdf" || effectiveViewMode === "dual")) {
+			triggerPdfParagraphJump(undefined, pageStart);
+		}
+	}, [
+		activeSectionId,
+		doc,
+		effectiveViewMode,
+		followState,
+		liveExcerpt.latestExcerptTurnKey,
+		paperState.outline?.sections,
+		paperState.sections,
+		paragraphTurnMap,
+		scrollLeftToParagraph,
+		sectionThreadsEnabled,
+		triggerPdfParagraphJump,
+	]);
 
 	const pulseParagraph = useCallback((index: number) => {
 		setFollowState("following");
@@ -996,7 +1129,12 @@ export function PaperWorkbench({
 
 	const shownFigureIndex = useMemo(() => {
 		const map = new Map<string, PaperStageFigure>();
-		for (const fig of showImageTurns.orderedShowImages) {
+		const combined = [
+			...(doc?.shownFigures ?? []),
+			...(sectionedArtifacts?.shownFigures ?? []),
+			...showImageTurns.orderedShowImages,
+		];
+		for (const fig of combined) {
 			const page = resolveFigurePage(fig);
 			const enriched = page && page !== fig.page ? { ...fig, page } : fig;
 			for (const key of extractFigureCanonicalKeys(enriched)) {
@@ -1005,7 +1143,7 @@ export function PaperWorkbench({
 			}
 		}
 		return map;
-	}, [resolveFigurePage, showImageTurns.orderedShowImages]);
+	}, [doc?.shownFigures, resolveFigurePage, sectionedArtifacts?.shownFigures, showImageTurns.orderedShowImages]);
 
 	const shownFigureKeys = useMemo(() => Array.from(shownFigureIndex.keys()), [shownFigureIndex]);
 
@@ -1161,14 +1299,15 @@ export function PaperWorkbench({
 		const onScroll = () => {
 			if (isProgrammaticScrollRef.current) return;
 			const targetRange = currentReadingRange ?? activeParagraphRange;
-			if (!targetRange) return;
-			const targetEl = scroller.querySelector(`[data-paper-paragraph-id="p${targetRange.start}"]`) as HTMLElement | null;
-			if (targetEl && typeof targetEl.getBoundingClientRect === "function" && typeof scroller.getBoundingClientRect === "function") {
-				const sRect = scroller.getBoundingClientRect();
-				const tRect = targetEl.getBoundingClientRect();
-				if (sRect.height > 0 && tRect.height > 0) {
-					const inView = tRect.bottom >= sRect.top + 8 && tRect.top <= sRect.bottom - 8;
-					if (inView) return;
+			if (targetRange) {
+				const targetEl = scroller.querySelector(`[data-paper-paragraph-id="p${targetRange.start}"]`) as HTMLElement | null;
+				if (targetEl && typeof targetEl.getBoundingClientRect === "function" && typeof scroller.getBoundingClientRect === "function") {
+					const sRect = scroller.getBoundingClientRect();
+					const tRect = targetEl.getBoundingClientRect();
+					if (sRect.height > 0 && tRect.height > 0) {
+						const inView = tRect.bottom >= sRect.top + 8 && tRect.top <= sRect.bottom - 8;
+						if (inView) return;
+					}
 				}
 			}
 			setFollowState("detached");

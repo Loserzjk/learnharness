@@ -1364,8 +1364,29 @@ export function Chat({
 	const selectPaperSection = useCallback(
 		(sectionId: string) => {
 			if (!sectionThreadsEnabled || !paperState) return;
-			const nextMessages = paperState.sections?.[sectionId]?.messages ?? [];
-			setPaperState((prev) => (prev ? { ...prev, activeSectionId: sectionId } : prev));
+			const prevSectionId = activePaperSectionId;
+			const nextMessages =
+				sectionId === prevSectionId
+					? nativeMessages
+					: (paperState.sections?.[sectionId]?.messages ?? []);
+			setPaperState((prev) => {
+				if (!prev) return prev;
+				const nextSections =
+					prevSectionId && prevSectionId !== sectionId && prev.sections?.[prevSectionId]
+						? {
+								...prev.sections,
+								[prevSectionId]: {
+									...prev.sections[prevSectionId]!,
+									messages: [...nativeMessages],
+								},
+							}
+						: prev.sections;
+				return {
+					...prev,
+					activeSectionId: sectionId,
+					...(nextSections ? { sections: nextSections } : {}),
+				};
+			});
 			switchSectionMessages(sectionId, nextMessages);
 			void fetch(`/api/chats/${encodeURIComponent(chatId)}/paper`, {
 				method: "PATCH",
@@ -1373,7 +1394,7 @@ export function Chat({
 				body: JSON.stringify({ activeSectionId: sectionId }),
 			}).catch(() => {});
 		},
-		[chatId, paperState, sectionThreadsEnabled, switchSectionMessages],
+		[activePaperSectionId, chatId, nativeMessages, paperState, sectionThreadsEnabled, switchSectionMessages],
 	);
 	const paperOutlineStatuses = useMemo(
 		() => (paperOutline ? derivePaperOutlineStatuses(paperOutline, messages) : null),
@@ -1903,10 +1924,12 @@ export function Chat({
 					{/* The plan chip (owner, plan-placement round): session-level
 					    structure beside the phase chip — access to the full-DAG popup
 					    at every width; the marginalia is the wide-screen glance view. */}
-					{kind === "paper" && paperOutline && paperOutlineStatuses ? (
+					{kind === "paper" && ((sectionThreadsEnabled && paperDirectoryEntries.length > 0) || (paperOutline && paperOutlineStatuses)) ? (
 						<PaperOutlineChip
 							outline={paperOutline}
 							statuses={paperOutlineStatuses}
+							directoryEntries={sectionThreadsEnabled ? paperDirectoryEntries : undefined}
+							activeSectionId={sectionThreadsEnabled ? activePaperSectionId : undefined}
 							open={paperOutlineOpen}
 							onClick={() => setPaperOutlineOpen((v) => !v)}
 						/>
@@ -2475,6 +2498,7 @@ export function Chat({
 									messages={messages}
 									rightOverlay={sidePanelNode}
 									rightScrollElement={transcriptElement}
+									onSelectSection={sectionThreadsEnabled ? selectPaperSection : undefined}
 									onRegisterLeftPane={setPaperLeftPane}
 									onRegisterCitationLocator={(locator) => {
 										paperCitationLocatorRef.current = locator;
@@ -2525,16 +2549,19 @@ export function Chat({
 					/>
 				)}
 				{planOpen && <PlanPopup messages={messages} onClose={() => setPlanOpen(false)} />}
-				{paperOutlineOpen && paperOutline && paperOutlineStatuses && (
+				{paperOutlineOpen && ((sectionThreadsEnabled && paperDirectoryEntries.length > 0) || (paperOutline && paperOutlineStatuses)) && (
 					<PaperOutlineDrawer
 						outline={paperOutline}
 						statuses={paperOutlineStatuses}
+						directoryEntries={sectionThreadsEnabled ? paperDirectoryEntries : undefined}
+						activeSectionId={sectionThreadsEnabled ? activePaperSectionId : undefined}
 						sectionMessageIds={paperSectionMessageIds}
 						chatId={chatId}
 						paperDirPath={paperLocalDirPath(paperState)}
 						busy={busy}
 						hasPendingCheck={Boolean(pending || pluginOwnsDock)}
 						onLocate={locatePaperSection}
+						onSelectSection={sectionThreadsEnabled ? selectPaperSection : undefined}
 						onJump={submitPaperJump}
 						onStageJump={stagePaperJump}
 						onClose={() => setPaperOutlineOpen(false)}
