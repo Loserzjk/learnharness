@@ -233,3 +233,78 @@ describe("tutor citations in session markdown", () => {
 		assert.equal(md, "### Learner · u1\n\nsee \n\n> Tutor quote:\n> x y\n\nComment: why");
 	});
 });
+
+describe("visual and demo artifacts in session markdown", () => {
+	it("renders declarative visual spec, title, engine, notes, and structured spec excerpt without placeholder", () => {
+		const messages: LhMessage[] = [
+			callMsg("a1", "call-v1", "visual", { brief: "Attention flow diagram" }),
+			result("r1", "call-v1", "visual", {
+				svg: "<svg viewBox=\"0 0 100 50\"><rect width=\"100\" height=\"50\"/></svg>",
+				notes: "Shows Q/K/V projection into scaled dot-product.",
+				renderMeta: { engine: "elk", themeAware: true },
+				spec: {
+					kind: "elk",
+					title: "Scaled Dot-Product Attention",
+					nodes: [{ id: "q", label: "Query" }, { id: "attn", label: "Softmax" }],
+					edges: [{ from: "q", to: "attn" }],
+				},
+			}),
+		];
+		const md = sessionMarkdown(messages, { anchors: false });
+		assert.ok(!md.includes("*visual result delivered*"), "no generic visual placeholder");
+		assert.match(md, /Scaled Dot-Product Attention/);
+		assert.match(md, /Shows Q\/K\/V projection into scaled dot-product\./);
+		assert.match(md, /elk/i);
+		assert.match(md, /```json[\s\S]*"kind": "elk"/);
+	});
+
+	it("renders legacy SVG-only visual records with brief/notes and SVG source excerpt", () => {
+		const messages: LhMessage[] = [
+			callMsg("a1", "call-v2", "visual", { brief: "Unit circle with sine projection" }),
+			result("r1", "call-v2", "visual", {
+				svg: "<svg viewBox=\"0 0 200 200\"><circle cx=\"100\" cy=\"100\" r=\"80\"/></svg>",
+				notes: "Vertical segment marks sin(theta).",
+			}),
+		];
+		const md = sessionMarkdown(messages, { anchors: false });
+		assert.ok(!md.includes("*visual result delivered*"));
+		assert.match(md, /Unit circle with sine projection/);
+		assert.match(md, /Vertical segment marks sin\(theta\)\./);
+		assert.match(md, /```svg[\s\S]*<circle cx="100"/);
+	});
+
+	it("renders steer-delivered interactive demo with title, kits, notes, and HTML excerpt without placeholder", () => {
+		const steer: LhMessage = {
+			id: "steer_job1",
+			role: "custom",
+			customType: "subagent-steer",
+			content: "Demo delivered",
+			display: false,
+			timestamp: Date.now(),
+			details: {
+				jobId: "job1",
+				kind: "demo",
+				toolCallId: "call-d1",
+				result: {
+					title: "Damped Harmonic Oscillator",
+					html: "<div id=\"app\"></div><script>window.LHVisualKit.slider('zeta', { min: 0, max: 2 });</script>",
+					tested: true,
+					notes: "Drag damping ratio zeta from underdamped to overdamped.",
+					kits: ["lh-visual-kit", "math-plot"],
+					themeAware: true,
+				},
+			},
+		} as never;
+		const messages: LhMessage[] = [
+			callMsg("a1", "call-d1", "demo", { title: "Damped Harmonic Oscillator", brief: "Interactive damping slider" }),
+			result("r1", "call-d1", "demo", null),
+			steer,
+		];
+		const md = sessionMarkdown(messages, { anchors: false });
+		assert.ok(!md.includes("*demo result delivered*"), "no generic demo placeholder");
+		assert.match(md, /Damped Harmonic Oscillator/);
+		assert.match(md, /lh-visual-kit/);
+		assert.match(md, /Drag damping ratio zeta from underdamped to overdamped\./);
+		assert.match(md, /```html[\s\S]*LHVisualKit\.slider/);
+	});
+});

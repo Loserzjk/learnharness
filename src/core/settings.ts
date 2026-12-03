@@ -338,7 +338,7 @@ export const ROLE_SLOT: Readonly<Record<ModelRole, ModelSlotName>> = {
 	prober: "strong",
 	teacher: "strong",
 	researcher: "cheap",
-	demoBuilder: "cheap",
+	demoBuilder: "strong",
 	extractor: "cheap",
 	auditor: "cheap",
 	visualMaker: "vision",
