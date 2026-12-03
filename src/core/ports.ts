@@ -32,6 +32,7 @@ import type {
 	NotesSource,
 } from "./contracts.ts";
 import type { UserSettings } from "./settings.ts";
+import type { PaperFigureIndex } from "./paper-figures.ts";
 import type { Theme, ThemeFile } from "./themes.ts";
 
 // ─── Plugin sessions — plugin-owned data, separate from core chats ──────────
@@ -72,6 +73,11 @@ export interface ChatStore {
 	savePaperState(id: string, paper: import("./contracts.ts").PaperSessionState): void;
 	/** Atomically merge on-demand paragraph translations into `record.paper.translations`. */
 	mergePaperTranslations(id: string, translations: Record<string, string>): Record<string, string> | null;
+	/** Atomically read-modify-write `record.paper.figureIndex` for external paper sessions. */
+	updatePaperFigureIndex(
+		id: string,
+		update: (current: PaperFigureIndex | undefined) => PaperFigureIndex | undefined,
+	): PaperFigureIndex | null;
 	/** Append one usage entry to the record's turn log (the money channel,
 	 * 2026-09): idempotent per turn id — each request carries its own, so
 	 * a turn persisted twice appends once while continuation turns (which

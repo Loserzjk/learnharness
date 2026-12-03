@@ -9,6 +9,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { LhMessage } from "../native-messages.ts";
 import type { Phase3 } from "../phases.ts";
 import type { MineruTier } from "../mineru.ts";
+import type { PaperFigureIndex } from "../paper-figures.ts";
 import type { PlanNodeStatus, PlanTree } from "./plan.ts";
 import type { EmissionStats } from "./graph.ts";
 
@@ -71,6 +72,8 @@ export interface PaperSessionState {
 	outline?: PaperOutline;
 	/** On-demand paragraph translations keyed by paragraphId (`p1`, `p2`, ...). */
 	translations?: Record<string, string>;
+	/** Persisted figure index for external papers without a managed MinerU archive. */
+	figureIndex?: PaperFigureIndex;
 }
 
 /** One persisted native session under data/chats/<id>.json. Messages retain

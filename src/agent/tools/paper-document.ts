@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { PaperArtifacts } from "../../core/contracts.ts";
 import { isMineruPdfPath, isValidMineruCacheKey } from "../../core/mineru.ts";
+import { normalizeFigureRelativePath, stableFigureId } from "../../core/paper-figures.ts";
 import { resolveMineruArchiveArtifacts, type MineruPageEntry } from "../subagents/mineru.ts";
 import { resolveSourcePath } from "./fs-shared.ts";
 
@@ -144,7 +145,6 @@ function buildFigureCatalog(
 ): PaperFigurePageGroup[] {
 	const seenPaths = new Set<string>();
 	const byPage = new Map<number, PaperDocumentFigure[]>();
-	let counter = 0;
 
 	for (let i = 0; i < paragraphs.length; i++) {
 		const p = paragraphs[i]!;
@@ -168,18 +168,18 @@ function buildFigureCatalog(
 				continue;
 			}
 
-			const relPath =
+			const relPath = normalizeFigureRelativePath(
 				opts.imagesDir && !cleaned.startsWith("images/") && !path.isAbsolute(cleaned)
 					? `images/${cleaned}`
-					: cleaned;
-			if (seenPaths.has(relPath)) continue;
+					: cleaned,
+			);
+			if (!relPath || seenPaths.has(relPath)) continue;
 			seenPaths.add(relPath);
 
-			counter += 1;
 			const caption = findHeuristicCaption(paragraphs, i, alt) || path.basename(relPath);
 			const labelMatch = CAPTION_LABEL_RE.exec(caption);
 			const item: PaperDocumentFigure = {
-				id: `fig-${counter}`,
+				id: stableFigureId(relPath),
 				page: p.page,
 				path: relPath,
 				caption,
