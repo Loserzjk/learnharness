@@ -485,6 +485,7 @@ export interface PaperDirectoryEntry {
 	pageStart?: number;
 	pageEnd?: number;
 	source?: "body" | "appendix";
+	parentId?: string;
 	parentTitle?: string;
 }
 
@@ -519,7 +520,7 @@ export function derivePaperDirectoryEntries(
 				pageStart: sec.pageStart,
 				pageEnd: sec.pageEnd,
 				source: sec.source,
-				...(sec.parentId ? { parentTitle: byId.get(sec.parentId)?.title } : {}),
+				...(sec.parentId ? { parentId: sec.parentId, parentTitle: byId.get(sec.parentId)?.title } : {}),
 			});
 		}
 	}
@@ -551,5 +552,62 @@ export function derivePaperDirectoryEntries(
 	}
 
 	return entries;
+}
+
+function filterHierarchicalSections<T extends { id: string; title: string; parentId?: string }>(
+	items: readonly T[],
+	query: string,
+): T[] {
+	const needle = query.trim().toLowerCase();
+	if (!needle) return [...items];
+
+	const byId = new Map(items.map((item) => [item.id, item]));
+	const childrenByParent = new Map<string, T[]>();
+	for (const item of items) {
+		if (!item.parentId) continue;
+		const list = childrenByParent.get(item.parentId) ?? [];
+		list.push(item);
+		childrenByParent.set(item.parentId, list);
+	}
+
+	const keep = new Set<string>();
+	const addAncestors = (item: T) => {
+		let parentId = item.parentId;
+		while (parentId) {
+			if (keep.has(parentId)) break;
+			keep.add(parentId);
+			parentId = byId.get(parentId)?.parentId;
+		}
+	};
+	const addDescendants = (id: string) => {
+		for (const child of childrenByParent.get(id) ?? []) {
+			if (keep.has(child.id)) continue;
+			keep.add(child.id);
+			addDescendants(child.id);
+		}
+	};
+
+	for (const item of items) {
+		if (!item.title.toLowerCase().includes(needle)) continue;
+		keep.add(item.id);
+		addAncestors(item);
+		addDescendants(item.id);
+	}
+
+	return items.filter((item) => keep.has(item.id));
+}
+
+export function filterPaperDirectoryEntries(
+	entries: readonly PaperDirectoryEntry[],
+	query: string,
+): PaperDirectoryEntry[] {
+	return filterHierarchicalSections(entries, query);
+}
+
+export function filterPaperOutlineSections(
+	sections: readonly PaperOutlineSection[],
+	query: string,
+): PaperOutlineSection[] {
+	return filterHierarchicalSections(sections, query);
 }
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
 	CheckCircle2Icon,
 	ChevronDownIcon,
@@ -9,9 +9,11 @@ import {
 	CircleDotIcon,
 	CircleIcon,
 	ListTreeIcon,
+	SearchIcon,
+	XIcon,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import type { PaperDirectoryEntry, PaperSectionStatus } from "@/src/core";
+import { filterPaperDirectoryEntries, type PaperDirectoryEntry, type PaperSectionStatus } from "@/src/core";
 
 function formatPageRange(entry: Pick<PaperDirectoryEntry, "pageStart" | "pageEnd">): string | null {
 	if (entry.pageStart === undefined) return null;
@@ -41,12 +43,20 @@ export function PaperSectionSwitcher({
 	entries,
 	activeSectionId,
 	onSelectSection,
+	onOpenFind,
 }: {
 	entries: PaperDirectoryEntry[];
 	activeSectionId: string;
 	onSelectSection: (sectionId: string) => void;
+	onOpenFind?: () => void;
 }) {
 	const [open, setOpen] = useState(false);
+	const [filterQuery, setFilterQuery] = useState("");
+
+	const filteredEntries = useMemo(
+		() => filterPaperDirectoryEntries(entries, filterQuery),
+		[entries, filterQuery],
+	);
 
 	const clickableEntries = entries.filter((e) => e.clickable);
 	const currentIndex = clickableEntries.findIndex((e) => e.id === activeSectionId);
@@ -92,6 +102,18 @@ export function PaperSectionSwitcher({
 				</button>
 
 				<div className="flex shrink-0 items-center gap-1 pr-7">
+					{onOpenFind && (
+						<button
+							type="button"
+							data-testid="paper-section-find-trigger"
+							title="跨分节检索 (Ctrl+F)"
+							aria-label="跨分节检索"
+							onClick={onOpenFind}
+							className="inline-flex h-6 cursor-pointer items-center justify-center rounded border border-border/70 px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+						>
+							<SearchIcon className="size-3" aria-hidden="true" />
+						</button>
+					)}
 					<button
 						type="button"
 						data-testid="paper-section-prev"
@@ -134,8 +156,38 @@ export function PaperSectionSwitcher({
 					data-testid="paper-section-directory"
 					className="absolute right-3 left-3 top-full z-30 mt-1 max-h-80 overflow-y-auto rounded-lg border border-border bg-popover p-1.5 shadow-lg"
 				>
+					<div className="sticky top-0 z-10 mb-1.5 flex items-center gap-1.5 rounded-md border border-border/70 bg-background px-2 py-1">
+						<SearchIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+						<input
+							type="text"
+							data-testid="paper-section-directory-filter"
+							aria-label="筛选分节标题"
+							placeholder="筛选分节标题…"
+							value={filterQuery}
+							onChange={(e) => setFilterQuery(e.target.value)}
+							spellCheck={false}
+							className="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-muted-foreground"
+						/>
+						{filterQuery && (
+							<button
+								type="button"
+								aria-label="清空筛选"
+								onClick={() => setFilterQuery("")}
+								className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+							>
+								<XIcon className="size-3" aria-hidden="true" />
+							</button>
+						)}
+					</div>
 					<div className="space-y-0.5">
-						{entries.map((entry) => {
+						{filteredEntries.length === 0 ? (
+							<div
+								data-testid="paper-section-directory-empty"
+								className="px-2 py-4 text-center text-xs text-muted-foreground"
+							>
+								未找到匹配的分节
+							</div>
+						) : filteredEntries.map((entry) => {
 							const indentPx = Math.max(0, entry.depth - 1) * 14;
 							const pages = formatPageRange(entry);
 							if (!entry.clickable) {

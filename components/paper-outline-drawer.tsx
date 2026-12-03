@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
 	CheckCircle2Icon,
 	CircleDotIcon,
@@ -8,11 +8,13 @@ import {
 	CopyIcon,
 	FolderOpenIcon,
 	ListTreeIcon,
+	SearchIcon,
 	XIcon,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
 	derivedPaperSectionStatus,
+	filterPaperOutlineSections,
 	type DerivedPaperOutlineStatuses,
 	type PaperOutline,
 	type PaperOutlineSection,
@@ -216,9 +218,14 @@ export function PaperOutlineDrawer({
 }) {
 	const [stagedSection, setStagedSection] = useState<PaperOutlineSection | null>(null);
 	const [folderStatus, setFolderStatus] = useState<string | null>(null);
+	const [filterQuery, setFilterQuery] = useState("");
 	const rootRef = useRef<HTMLDivElement>(null);
 	const blocked = busy || hasPendingCheck;
 	const { covered, total } = progressSummary(outline, statuses);
+	const filteredSections = useMemo(
+		() => filterPaperOutlineSections(outline.sections, filterQuery),
+		[outline.sections, filterQuery],
+	);
 
 	const layer = useInteractionLayer({
 		kind: "view",
@@ -339,9 +346,42 @@ export function PaperOutlineDrawer({
 						</div>
 					)}
 
+					<div className="border-b border-border/70 px-3 py-2">
+						<div className="flex items-center gap-1.5 rounded-md border border-border/70 bg-background px-2 py-1">
+							<SearchIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+							<input
+								type="text"
+								data-testid="paper-outline-filter"
+								aria-label="筛选分节标题"
+								placeholder="筛选分节标题…"
+								value={filterQuery}
+								onChange={(e) => setFilterQuery(e.target.value)}
+								spellCheck={false}
+								className="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-muted-foreground"
+							/>
+							{filterQuery && (
+								<button
+									type="button"
+									aria-label="清空筛选"
+									onClick={() => setFilterQuery("")}
+									className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+								>
+									<XIcon className="size-3" aria-hidden="true" />
+								</button>
+							)}
+						</div>
+					</div>
+
 					<div className="flex-1 overflow-y-auto px-2 py-2">
 						<div className="flex flex-col gap-0.5">
-							{outline.sections.map((section) => {
+							{filteredSections.length === 0 ? (
+								<div
+									data-testid="paper-outline-empty"
+									className="px-3 py-6 text-center text-xs text-muted-foreground"
+								>
+									未找到匹配的分节
+								</div>
+							) : filteredSections.map((section) => {
 								const status = derivedPaperSectionStatus(statuses, section.id);
 								const pageRange = formatPageRange(section);
 								const indentPx = Math.max(0, section.depth - 1) * 16 + 10;
