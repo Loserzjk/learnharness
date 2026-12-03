@@ -13,6 +13,7 @@ import {
 	type PaperParagraphTurnAnchor,
 	type PaperStageFigure,
 	type PaperRegion,
+	type PaperLayoutPage,
 } from "@/src/core";
 
 export type { PaperParagraphTurnAnchor, PaperStageFigure };
@@ -45,6 +46,7 @@ export interface PaperWorkbenchSection {
 }
 
 export interface PaperDocumentFigure {
+	regions?: PaperRegion[];
 	id: string;
 	page: number;
 	path: string;
@@ -72,6 +74,10 @@ export interface PaperDocumentPayload {
 	title: string;
 	pageCount: number;
 	hasPdf: boolean;
+	hasLayoutIndex?: boolean;
+	canUpgradeLayoutIndex?: boolean;
+	canUpgradeLayoutIndexFromCache?: boolean;
+	layoutPages?: PaperLayoutPage[];
 	bilingual: boolean;
 	sections: PaperWorkbenchSection[];
 	paragraphs: PaperWorkbenchParagraph[];

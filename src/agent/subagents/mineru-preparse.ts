@@ -26,6 +26,7 @@ import { isWithin, resolvePolicy, type ResolvedFileAccessPolicy } from "../tools
 import { resolveSourcePath, walkFiles } from "../tools/fs-shared.ts";
 import {
 	inspectMineruPathCache,
+	hashFileSha256,
 	listMineruCacheEntries,
 	mineruRunnerOverride,
 	prepareMineruDocument,
@@ -641,7 +642,7 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 		return { ok: true, enqueued, deduplicated: [], skipped, errors };
 	}
 
-	async function reparseCacheEntry(cacheKey: string, tier?: MineruTier): Promise<EnqueuePreparseResult> {
+	async function reparseCacheEntry(cacheKey: string, tier?: MineruTier, options?: { archivedOriginalOnly: true }): Promise<EnqueuePreparseResult> {
 		const resolvedArchive = await resolveMineruArchiveArtifacts(cacheKey, deps.cacheDir);
 		if (!resolvedArchive) {
 			return { ok: false, reason: "invalid", error: "Cache entry not found." };
@@ -663,6 +664,13 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 		// Prefer the self-contained archived original so uploads and moved/deleted local files can re-parse directly.
 		if (originalPath && isMineruSupportedPath(originalPath)) {
 			try {
+				if (options?.archivedOriginalOnly) {
+					const real = await fs.realpath(originalPath);
+					const archive = await fs.realpath(resolvedArchive.cacheDir);
+					if (!isWithin(real, archive)) throw new Error("Archived original is outside the archive");
+					resolveSourcePath(real, getPolicy());
+					if (await hashFileSha256(real) !== meta.sha256) throw new Error("Archived original hash does not match the archive");
+				}
 				const st = await fs.stat(originalPath);
 				if (st.isFile() && st.size > 0) {
 					const submittedName = meta.submittedName ?? path.basename(originalPath);
@@ -672,6 +680,9 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 					const tmpPath = path.join(tempDir, safeBase);
 					try {
 						await fs.copyFile(originalPath, tmpPath);
+						if (options?.archivedOriginalOnly && await hashFileSha256(tmpPath) !== meta.sha256) {
+							throw new Error("Archived original changed while copying");
+						}
 					} catch (err) {
 						await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
 						return { ok: false, reason: "invalid", error: err instanceof Error ? err.message : String(err) };
@@ -703,10 +714,12 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 					pumpQueue();
 					return { ok: true, enqueued: [toSnapshot(job)], deduplicated: [], skipped: [], errors: [] };
 				}
-			} catch {
+			} catch (error) {
+				if (options?.archivedOriginalOnly) return { ok: false, reason: "invalid", error: error instanceof Error ? error.message : String(error) };
 				/* fall back to external sourcePaths below */
 			}
 		}
+		if (options?.archivedOriginalOnly) return { ok: false, reason: "invalid", error: "Archived original is unavailable" };
 
 		let policy: ResolvedFileAccessPolicy;
 		try {

@@ -240,6 +240,7 @@ function PdfPageItem({
 	onPageBlankClick,
 	onTextLayerClick,
 	onTextLayerDoubleClick,
+	onCoordinateLocate,
 }: {
 	handle: PdfDocumentHandle;
 	pageNumber: number;
@@ -252,6 +253,7 @@ function PdfPageItem({
 	onPageBlankClick?: (pageNumber: number) => void;
 	onTextLayerClick?: (pageNumber: number, clickedSpanIndex: number, spans: HTMLElement[]) => void;
 	onTextLayerDoubleClick?: (pageNumber: number, clickedSpanIndex: number, spans: HTMLElement[]) => void;
+	onCoordinateLocate?: (page: number, x: number, y: number, doubleClick: boolean) => boolean;
 }) {
 	const canvasRef = useRef<HTMLCanvasElement | null>(null);
 	const textLayerRef = useRef<HTMLDivElement | null>(null);
@@ -343,7 +345,7 @@ function PdfPageItem({
 			onClick={(e) => {
 				if (hasNonEmptyTextSelection()) return;
 				const target = e.target as HTMLElement | null;
-				if (target?.closest('[data-testid="paper-pdf-text-layer"] span, button, input, a')) return;
+				if (target?.closest('[data-testid="paper-pdf-surface"], button, input, a')) return;
 				onPageBlankClick?.(pageNumber);
 			}}
 			className={cn(
@@ -373,6 +375,21 @@ function PdfPageItem({
 
 			<div
 				data-testid="paper-pdf-surface"
+				onClick={(e) => {
+					if (hasNonEmptyTextSelection()) return;
+					const rect = e.currentTarget.getBoundingClientRect();
+					if (rect.width && rect.height && onCoordinateLocate?.(pageNumber, (e.clientX - rect.left) / rect.width, (e.clientY - rect.top) / rect.height, false)) return;
+					const hit = resolveClickedSpan(e);
+					if (hit) onTextLayerClick?.(pageNumber, hit.idx, hit.spans);
+					else onPageBlankClick?.(pageNumber);
+				}}
+				onDoubleClick={(e) => {
+					if (hasNonEmptyTextSelection()) return;
+					const rect = e.currentTarget.getBoundingClientRect();
+					if (rect.width && rect.height && onCoordinateLocate?.(pageNumber, (e.clientX - rect.left) / rect.width, (e.clientY - rect.top) / rect.height, true)) return;
+					const hit = resolveClickedSpan(e);
+					if (hit) onTextLayerDoubleClick?.(pageNumber, hit.idx, hit.spans);
+				}}
 				className="relative overflow-hidden rounded-xs bg-white shadow-xs"
 				style={{ width: `${scaledWidth}px`, height: `${scaledHeight}px` }}
 			>
@@ -399,14 +416,6 @@ function PdfPageItem({
 							ref={textLayerRef}
 							data-testid="paper-pdf-text-layer"
 							data-page-number={pageNumber}
-							onClick={(e) => {
-								const hit = resolveClickedSpan(e);
-								if (hit) onTextLayerClick?.(pageNumber, hit.idx, hit.spans);
-							}}
-							onDoubleClick={(e) => {
-								const hit = resolveClickedSpan(e);
-								if (hit) onTextLayerDoubleClick?.(pageNumber, hit.idx, hit.spans);
-							}}
 							className="textLayer lh-pdf-text-layer lh-source-passage select-text"
 							style={{
 								"--scale-factor": String(scale),
@@ -428,7 +437,7 @@ interface PaperPdfReaderProps {
 	jumpRequest?: PdfJumpRequest | null;
 	syncScrollTarget?: PdfJumpRequest | null;
 	pdfLoader?: PdfDocumentLoader;
-	paragraphs?: ReadonlyArray<ReverseParagraphCandidate>;
+	paragraphs?: ReadonlyArray<ReverseParagraphCandidate & { regions?: PaperRegion[] }>;
 	reverseLocateMode?: "direct" | "pill";
 	onReverseLocateParagraph?: (paragraph: ReverseParagraphCandidate) => void;
 	scrollContainerRef?: RefObject<HTMLDivElement | null>;
@@ -797,6 +806,27 @@ export function PaperPdfReader({
 	const handleTextLayerRendered = useCallback((_pageNumber: number) => {
 		setTextLayerRevision((n) => n + 1);
 	}, []);
+	const handleCoordinateLocate = useCallback((page: number, x: number, y: number, doubleClick: boolean) => {
+		const hits = (paragraphs ?? []).flatMap((paragraph) => (paragraph.regions ?? [])
+			.filter((region) => region.page === page && x >= region.bbox[0] && x <= region.bbox[2] && y >= region.bbox[1] && y <= region.bbox[3])
+			.map((region) => ({ paragraph, region, area: (region.bbox[2] - region.bbox[0]) * (region.bbox[3] - region.bbox[1]) })));
+		hits.sort((a, b) => a.area - b.area || a.paragraph.index - b.paragraph.index || a.region.blockIndex - b.region.blockIndex);
+		const hit = hits[0];
+		if (!hit) return false;
+		regionJumpRevisionRef.current++;
+		setRegionScrollTarget(null);
+		setActiveParagraphTarget(null);
+		clearParagraphHighlights();
+		setFallbackNotice(null);
+		setLocatedPage(page);
+		setActiveRegions(hit.paragraph.regions ?? []);
+		setRegionPulse(false);
+		if (reverseLocateMode === "direct" || doubleClick) {
+			setPendingReverseTarget(null);
+			onReverseLocateParagraph?.(hit.paragraph);
+		} else setPendingReverseTarget(hit.paragraph);
+		return true;
+	}, [clearParagraphHighlights, onReverseLocateParagraph, paragraphs, reverseLocateMode]);
 
 	const handlePageBlankClick = useCallback(() => {
 		regionJumpRevisionRef.current++;
@@ -1126,6 +1156,7 @@ export function PaperPdfReader({
 							regionPulse={regionPulse}
 							onTextLayerRendered={handleTextLayerRendered}
 							onPageBlankClick={handlePageBlankClick}
+							onCoordinateLocate={handleCoordinateLocate}
 							onTextLayerClick={handleTextLayerClick}
 							onTextLayerDoubleClick={handleTextLayerDoubleClick}
 						/>

@@ -141,7 +141,7 @@ interface PaperFigureStageProps {
 	onDismissNotice: () => void;
 	boundsRef: React.RefObject<HTMLElement | null>;
 	hasPdf?: boolean;
-	onViewPdfPage?: (page: number) => void;
+	onViewPdfPage?: (page: number, figure: PaperStageFigure) => void;
 	onEditFigure?: (patch: PaperFigurePatchPayload) => Promise<void>;
 }
 
@@ -516,7 +516,7 @@ export function PaperFigureStage({
 							type="button"
 							data-testid="paper-figure-view-pdf-page"
 							data-page={activeFigure.page}
-							onClick={() => onViewPdfPage(activeFigure.page!)}
+							onClick={() => onViewPdfPage(activeFigure.page!, activeFigure)}
 							title={`查看原版 PDF 第 ${activeFigure.page} 页`}
 							className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/10"
 						>

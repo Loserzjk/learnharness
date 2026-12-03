@@ -194,6 +194,13 @@ export function PaperWorkbench({
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
 	const [fetchNonce, setFetchNonce] = useState(0);
+	const [layoutUpgrading, setLayoutUpgrading] = useState(false);
+	const [layoutUpgradeProgress, setLayoutUpgradeProgress] = useState("");
+	const [layoutUpgradeError, setLayoutUpgradeError] = useState<string | null>(null);
+	const layoutUpgradeControllerRef = useRef<AbortController | null>(null);
+	const paperBinding = JSON.stringify([chatId, paperState.source, paperState.artifacts?.cacheKey, paperState.artifacts?.markdownPath]);
+	const currentPaperBindingRef = useRef(paperBinding);
+	currentPaperBindingRef.current = paperBinding;
 
 	const [splitPercent, setSplitPercent] = useState<number>(DEFAULT_SPLIT_PERCENT);
 	const [leftCollapsed, setLeftCollapsed] = useState<boolean>(false);
@@ -296,14 +303,60 @@ export function PaperWorkbench({
 		};
 	}, [chatId, artifactKey, fetchNonce]);
 
-	const refreshDocument = useCallback(async () => {
-		const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}/paper/document`);
-		if (!res.ok) return;
+	const refreshDocument = useCallback(async (signal?: AbortSignal) => {
+		const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}/paper/document`, { signal });
+		if (!res.ok) {
+			const data = await res.json().catch(() => null);
+			throw new Error(data?.error || `刷新论文失败 (${res.status})`);
+		}
 		const payload = (await res.json()) as PaperDocumentPayload;
-		if (mountedRef.current) {
+		if (mountedRef.current && currentPaperBindingRef.current === paperBinding && !signal?.aborted) {
 			setDoc(payload);
 		}
-	}, [chatId]);
+		return payload;
+	}, [chatId, paperBinding]);
+
+	useEffect(() => {
+		setLayoutUpgrading(false);
+		setLayoutUpgradeError(null);
+		return () => layoutUpgradeControllerRef.current?.abort();
+	}, [paperBinding]);
+
+	const upgradeLayout = useCallback(async () => {
+		if (layoutUpgrading) return;
+		const controller = new AbortController();
+		layoutUpgradeControllerRef.current = controller;
+		setLayoutUpgrading(true);
+		setLayoutUpgradeError(null);
+		setLayoutUpgradeProgress("正在补齐版面区块索引…");
+		try {
+			let method = "POST";
+			while (!controller.signal.aborted) {
+				const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}/paper/layout`, { method, signal: controller.signal });
+				const payload = await res.json();
+				if (!res.ok || payload.status === "error") throw new Error(payload.error || `升级失败 (${res.status})`);
+				if (controller.signal.aborted || currentPaperBindingRef.current !== paperBinding) return;
+				if (payload.status === "ready") {
+					const refreshed = await refreshDocument(controller.signal);
+					if (!refreshed.hasLayoutIndex) throw new Error("索引尚未就绪，请重试升级");
+					return;
+				}
+				if (payload.status !== "running") throw new Error("升级任务未就绪，请重试");
+				const progress = payload.progress;
+				setLayoutUpgradeProgress(progress?.label ? `${progress.label}${typeof progress.percent === "number" ? ` (${progress.percent}%)` : ""}` : "正在重新解析归档原件…");
+				await new Promise<void>((resolve) => {
+					const onAbort = () => { clearTimeout(timer); resolve(); };
+					const timer = setTimeout(() => { controller.signal.removeEventListener("abort", onAbort); resolve(); }, 1000);
+					controller.signal.addEventListener("abort", onAbort, { once: true });
+				});
+				method = "GET";
+			}
+		} catch (error) {
+			if (!controller.signal.aborted && currentPaperBindingRef.current === paperBinding) setLayoutUpgradeError(error instanceof Error ? error.message : String(error));
+		} finally {
+			if (!controller.signal.aborted && currentPaperBindingRef.current === paperBinding) setLayoutUpgrading(false);
+		}
+	}, [chatId, layoutUpgrading, paperBinding, refreshDocument]);
 
 	useEffect(() => {
 		if (doc?.figureCalibration?.status !== "running") return;
@@ -681,6 +734,15 @@ export function PaperWorkbench({
 		[resolveDocFigure],
 	);
 
+	const resolveFigureRegions = useCallback((fig: PaperStageFigure) => {
+		const item = resolveDocFigure(fig);
+		if (!item) return undefined;
+		const figurePath = fig.path.replace(/\\/g, "/");
+		const documentPath = item.path.replace(/\\/g, "/");
+		// Basename lookup can enrich labels, but only a matching path grants geometry.
+		return figurePath === documentPath || figurePath.endsWith(`/${documentPath}`) ? item.regions : undefined;
+	}, [resolveDocFigure]);
+
 	const enrichedStageQueue = useMemo(
 		() =>
 			stageQueue.map((fig) => {
@@ -784,7 +846,7 @@ export function PaperWorkbench({
 	}, [rightScrollElement]);
 
 	const jumpToPdfPage = useCallback(
-		(page: number) => {
+		(page: number, figure?: PaperStageFigure) => {
 			if (!doc?.hasPdf) return;
 			const clamped = Math.max(1, Math.min(doc.pageCount || page, Math.trunc(page)));
 			setReaderViewMode("pdf");
@@ -795,9 +857,9 @@ export function PaperWorkbench({
 			}
 			jumpToNarrowPaperFromChat();
 			pdfJumpNonceRef.current += 1;
-			setPdfJumpRequest({ page: clamped, nonce: pdfJumpNonceRef.current });
+			setPdfJumpRequest({ page: clamped, nonce: pdfJumpNonceRef.current, regions: figure ? resolveFigureRegions(figure) : undefined });
 		},
-		[doc?.hasPdf, doc?.pageCount, handleToggleCollapse, jumpToNarrowPaperFromChat, leftCollapsed],
+		[doc?.hasPdf, doc?.pageCount, handleToggleCollapse, jumpToNarrowPaperFromChat, leftCollapsed, resolveFigureRegions],
 	);
 
 	const scrollLeftToParagraph = useCallback((start: number) => {
@@ -1042,10 +1104,6 @@ export function PaperWorkbench({
 				return true;
 			}
 			if (citation.page && citation.page > 0) {
-				if (doc?.hasPdf && readerViewMode === "pdf") {
-					jumpToPdfPage(citation.page);
-					return true;
-				}
 				const para = doc?.paragraphs.find((p) => p.page === citation.page);
 				if (para) {
 					locateParagraphRange(para.index, para.index);
@@ -1058,7 +1116,7 @@ export function PaperWorkbench({
 			}
 			return false;
 		},
-		[doc?.hasPdf, doc?.paragraphs, jumpToPdfPage, locateParagraphRange, readerViewMode],
+		[doc?.hasPdf, doc?.paragraphs, jumpToPdfPage, locateParagraphRange],
 	);
 
 	useEffect(() => {
@@ -1223,22 +1281,34 @@ export function PaperWorkbench({
 
 	const openFigureByKey = useCallback(
 		(key: string) => {
+			const locateFigure = (figure: PaperStageFigure) => {
+				if (effectiveViewMode !== "dual" && effectiveViewMode !== "pdf") return;
+				const item = resolveDocFigure(figure);
+				const regions = resolveFigureRegions(figure);
+				const page = regions?.[0]?.page ?? figure.page ?? item?.page;
+				if (!page) return;
+				pdfJumpNonceRef.current += 1;
+				setPdfJumpRequest({ page, nonce: pdfJumpNonceRef.current, regions });
+			};
 			const verified = verifiedDocFigureIndex.get(key);
 			if (verified) {
 				pinFigure(verified);
+				locateFigure(verified);
 				return;
 			}
 			const subpanels = parentSubpanelsIndex.get(key);
 			if (subpanels && subpanels.length > 1) {
 				pinFigureGroup(subpanels);
+				locateFigure(subpanels[0]!);
 				return;
 			}
 			const fallback = findFigureByKey(key);
 			if (fallback) {
 				pinFigure(fallback);
+				locateFigure(fallback);
 			}
 		},
-		[findFigureByKey, parentSubpanelsIndex, pinFigure, pinFigureGroup, verifiedDocFigureIndex],
+		[effectiveViewMode, findFigureByKey, parentSubpanelsIndex, pinFigure, pinFigureGroup, resolveDocFigure, resolveFigureRegions, verifiedDocFigureIndex],
 	);
 
 	const getParagraphPreview = useCallback(
@@ -1550,6 +1620,15 @@ export function PaperWorkbench({
 				calibrationError={calibrationError}
 				onEditFigure={handleEditFigure}
 			/>
+			{doc && !doc.hasLayoutIndex && doc.canUpgradeLayoutIndex && (
+				<div data-testid="paper-layout-upgrade-notice" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground" role="status">
+					<span>{layoutUpgrading ? layoutUpgradeProgress : "此档案尚无版面区块索引，当前使用文字或页级定位。"}</span>
+					<button type="button" data-testid="paper-layout-upgrade" disabled={layoutUpgrading} onClick={() => void upgradeLayout()} className="rounded border border-border px-2 py-1 font-medium text-primary hover:bg-primary/10 disabled:opacity-50">
+						{layoutUpgrading ? "正在升级…" : "升级精准分区定位"}
+					</button>
+					{layoutUpgradeError && <span role="alert" className="text-destructive">{layoutUpgradeError}</span>}
+				</div>
+			)}
 			{effectiveViewMode === "pdf" ? (
 				<PaperPdfReader
 					pdfUrl={pdfAssetUrl}
@@ -1627,10 +1706,10 @@ export function PaperWorkbench({
 			onDismissNotice={() => setQueuedNotice(null)}
 			boundsRef={rootRef}
 			hasPdf={Boolean(doc?.hasPdf)}
-			onViewPdfPage={(page) => {
+			onViewPdfPage={(page, figure) => {
 				setStageMaximized(false);
 				setStageVisibility("user-collapsed");
-				jumpToPdfPage(page);
+				jumpToPdfPage(page, figure);
 			}}
 			onEditFigure={handleEditFigure}
 		/>

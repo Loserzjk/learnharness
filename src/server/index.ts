@@ -7,6 +7,7 @@
 export * from "./chat-handler.ts";
 export * from "./paper.ts";
 export * from "./paper-figures.ts";
+export { getPaperLayoutUpgradeResponse, upgradePaperLayoutResponse } from "./paper-layout-upgrade.ts";
 export * from "./events-stream.ts";
 export * from "./chats.ts";
 export * from "./graph.ts";
