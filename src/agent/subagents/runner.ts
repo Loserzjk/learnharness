@@ -103,12 +103,18 @@ export interface JobRunnerDeps {
 	mineruCacheDir?: string;
 }
 
+export interface RunJobOptions {
+	/** Skip async steer delivery when the caller awaits completion inline. */
+	inlineDelivery?: boolean;
+}
+
 export interface JobRunner {
 	/** Run one job's sub-agent loop to completion (background; never throws).
 	 *  The tool input rides along from dispatch (the spawn fires mid-stream,
 	 *  before the tool part is persisted). Recovery reads saved job input,
-	 *  with transcript fallback for legacy jobs. Delivery is not awaited. */
-	runJob(jobId: string, input?: JobToolInput): Promise<void>;
+	 *  with transcript fallback for legacy jobs. Delivery is not awaited
+	 *  unless the caller awaits runJob with inlineDelivery. */
+	runJob(jobId: string, input?: JobToolInput, options?: RunJobOptions): Promise<void>;
 }
 
 /** One job loop's injected machinery: the kill switch (real abort, 2026-09
@@ -140,6 +146,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 	/** Running usage totals per live job (the loop's onUsage folds here,
 	 * then writes through the job store so the poll sees progress). */
 	const usageTotals = new Map<string, JobUsage>();
+	const inlineJobs = new Set<string>();
 
 	function makeLoopContext(jobId: string, engine: PiEngine): LoopContext {
 		const chatId = jobStore.getJob(jobId)?.chatId;
@@ -197,15 +204,21 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 		pdf: (jobId, engine, input, loop) => runPdfJob(jobId, engine, input, loop),
 	};
 
-	async function runJob(jobId: string, input?: JobToolInput): Promise<void> {
+	async function runJob(jobId: string, input?: JobToolInput, options?: RunJobOptions): Promise<void> {
+		if (options?.inlineDelivery) inlineJobs.add(jobId);
 		const job = jobStore.getJob(jobId);
 		if (!job) {
+			inlineJobs.delete(jobId);
 			console.error(`[job ${jobId}] not found — nothing to run`);
 			return;
 		}
-		if (job.status !== "running" || !isBuiltinJobKind(job.kind)) return; // plugin tasks never enter the core runner
+		if (job.status !== "running" || !isBuiltinJobKind(job.kind)) {
+			inlineJobs.delete(jobId);
+			return; // plugin tasks never enter the core runner
+		}
 		const run = KIND_RUNNERS[job.kind];
 		if (!run) {
+			inlineJobs.delete(jobId);
 			console.error(`[job ${jobId}] unknown kind: ${job.kind}`);
 			jobStore.updateJob(jobId, { status: "error", error: `unknown kind ${job.kind}`, activity: "failed" });
 			return;
@@ -270,6 +283,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 		try {
 			await run(jobId, engine, input, makeLoopContext(jobId, engine));
 		} finally {
+			inlineJobs.delete(jobId);
 			unregisterJobAbort(jobId);
 			// The last usage write may have been mid-flight when the loop died;
 			// persist what was folded (the abort path patches only status, so
@@ -317,12 +331,14 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 		// the record and queues the abort steer itself.
 		if (job.status !== "running") return;
 		const failed = isSubagentFailure(job.kind, result);
+		const inline = inlineJobs.has(jobId);
 		jobStore.updateJob(jobId, {
 			result,
 			status: failed ? "error" : "done",
 			activity: failed ? "failed" : "finished",
-			delivery: { kind: "result", status: "pending" },
+			delivery: { kind: "result", status: inline ? "delivered" : "pending" },
 		});
+		if (inline) return;
 		// The saved result now belongs to the session. Do not keep the worker,
 		// abort registration, or temporary resources alive behind a question.
 		void deliver(buildSubagentSteer(job, result)).catch((err: unknown) => {

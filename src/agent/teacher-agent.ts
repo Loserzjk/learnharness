@@ -250,6 +250,11 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 	// the normal no-observer path (tests, env-off).
 	const providerEvents = opts.chatId ? providerEventObserver(opts.chatId, kind) : undefined;
 	const seenInputs = new Set((opts.messages ?? []).map((m) => (m as { id?: string }).id).filter(Boolean));
+	const allTools = contributions ? [...builtinTools, ...contributions.tools, ...(questionLedger?.tools ?? []), ...problemTools] : builtinTools;
+	const hasCheckTool = allTools.some((t) => t.name === "quiz" || t.name === "explain") || (questionLedger?.tools.length ?? 0) > 0;
+	const initialMessageCount = (opts.messages ?? []).length;
+	const nudgedSteerKeys = new Set<string>();
+	let pendingFollowUpCheckNudge = false;
 	const agent = new Agent({
 		identity: APP_IDENTITY,
 		sessionId: opts.chatId,
@@ -257,7 +262,7 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 			systemPrompt,
 			model: engine.model,
 			thinkingLevel: engine.level,
-			tools: contributions ? [...builtinTools, ...contributions.tools, ...(questionLedger?.tools ?? []), ...problemTools] : builtinTools,
+			tools: allTools,
 			messages: opts.messages ?? [],
 		},
 		streamFn: engine.streamFn,
@@ -278,7 +283,49 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 		// exits BEFORE the steering poll — the parked-marker stranding our
 		// Wave C registerLiveAgent-before-runPiTurn design depends on.
 		// undefined preserves normal scheduling (the old boolean false).
-		finishTurn: (turn) => (turn.toolResults.some(result => questionLedger?.isAcknowledgment(result) || (kind === "practice" && isPluginProblemPoseAcknowledgment(result))) || stopper(turn) ? { action: "end" } : undefined),
+		finishTurn: (turn) => {
+			if (turn.toolResults.some(result => questionLedger?.isAcknowledgment(result) || (kind === "practice" && isPluginProblemPoseAcknowledgment(result))) || stopper(turn)) {
+				return { action: "end" };
+			}
+			if (
+				kind === "teacher" &&
+				hasCheckTool &&
+				turn.message.stopReason !== "error" &&
+				turn.message.stopReason !== "aborted" &&
+				!turn.message.content.some((c) => c.type === "toolCall")
+			) {
+				const msgs = turn.context.messages;
+				let lastSteerIdx = -1;
+				for (let i = msgs.length - 1; i >= initialMessageCount; i--) {
+					const m = msgs[i]!;
+					if (m.role === "user" && nativeInputCause(m, msgs.slice(0, i)) === "learner") {
+						lastSteerIdx = i;
+						break;
+					}
+				}
+				if (lastSteerIdx !== -1) {
+					const steerMsg = msgs[lastSteerIdx]!;
+					const steerKey = (steerMsg as { id?: string }).id ?? `idx:${lastSteerIdx}`;
+					const questionToolNames = new Set([
+						"quiz",
+						"explain",
+						...(questionLedger?.tools.map((t) => t.name) ?? []),
+					]);
+					const posedAfterSteer = msgs.slice(lastSteerIdx + 1).some(
+						(m) =>
+							m.role === "assistant" &&
+							Array.isArray(m.content) &&
+							m.content.some((c) => c.type === "toolCall" && typeof c.name === "string" && questionToolNames.has(c.name)),
+					);
+					if (!posedAfterSteer && !nudgedSteerKeys.has(steerKey)) {
+						nudgedSteerKeys.add(steerKey);
+						pendingFollowUpCheckNudge = true;
+						return { action: "continue" };
+					}
+				}
+			}
+			return undefined;
+		},
 		// Wave C (2026-09-26, owner correction same day): markers handed to a
 		// live run drain from pi's STEERING queue — the lesson loop is one
 		// continuous teach→quiz→teach run, so delivery must inject at turn
@@ -314,12 +361,32 @@ function baseAgentOptions(kind: AgentKind, opts: AgentBuildOptions, tools: Agent
 				if (automatic) opts.callPurpose.background = true;
 				else if (learner) opts.callPurpose.background = false;
 			}
-			opts.requestCycle?.prepare(request);
-			try { opts.validateContext?.(request.context.messages); }
+			let nextRequest = request;
+			if (pendingFollowUpCheckNudge) {
+				pendingFollowUpCheckNudge = false;
+				const nudge: AgentMessage = {
+					role: "user",
+					content: [{
+						type: "text",
+						text: "You just answered the learner's follow-up question(s). Before ending your turn, pose a brief comprehension check (`quiz` or `explain`) covering the newly explained content so the learner can verify their understanding.",
+					}],
+					timestamp: Date.now(),
+				};
+				nextRequest = {
+					...request,
+					context: {
+						...request.context,
+						messages: [...request.context.messages, nudge],
+					},
+				};
+			}
+			opts.requestCycle?.prepare(nextRequest);
+			try { opts.validateContext?.(nextRequest.context.messages); }
 			catch (error) {
 				opts.requestCycle?.rejectLocalRequest();
 				throw error;
 			}
+			if (nextRequest !== request) return { context: nextRequest.context };
 		},
 	});
 	questionLedger?.bind(agent);

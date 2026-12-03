@@ -37,7 +37,13 @@ export function svgNaturalWidth(svg: string): number | null {
 }
 
 export function VisualCard({ part }: ArtifactPartProps) {
-	if (part.state !== "output-available") return null;
+	if (part.state !== "output-available") {
+		return <DispatchCard toolCallId={part.toolCallId} kind="visual" />;
+	}
+	const output = part.output as VisualResult | null | undefined;
+	if (output && typeof output === "object" && typeof output.svg === "string") {
+		return <VisualOutputCard output={output} />;
+	}
 	return <DispatchCard toolCallId={part.toolCallId} kind="visual" />;
 }
 
