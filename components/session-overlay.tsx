@@ -1,7 +1,7 @@
 "use client";
 
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { MaximizeIcon, MinusIcon, PlusIcon, XIcon } from "lucide-react";
+import { MaximizeIcon, MinusIcon, PlusIcon, RotateCcwIcon, XIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { fitGraphView, fitZoomFor, zoomedGraphView, type Viewport } from "@/components/pan-zoom";
 import { renderMermaid } from "@/components/mermaid-render";
@@ -9,6 +9,9 @@ import { useAppearance } from "@/components/settings/appearance";
 import { MermaidError } from "@/components/mermaid-error";
 import { Hint } from "@/components/ui/hint";
 import { SvgImage } from "@/components/artifacts/svg-image";
+import { useDemoThemeSync } from "@/components/artifacts/use-demo-theme-sync";
+import { EChartsFigure } from "@/components/visual-engine/echarts-figure";
+import type { EChartsVisualSpec } from "@/src/core";
 import { InteractionLayerOwner, useInteractionLayer } from "./interaction-layers";
 
 /**
@@ -40,10 +43,18 @@ export interface SessionImage {
 	height: number;
 }
 
+export interface SessionDemo {
+	title: string;
+	srcDoc: string;
+	themeAware: boolean;
+	inverted: boolean;
+}
+
 export const SessionMermaidContext = createContext<{
 	openMermaid: (chart: string) => void;
-	openFigure: (svg: string, inverted: boolean) => void;
+	openFigure: (svg: string, inverted: boolean, echartsSpec?: EChartsVisualSpec) => void;
 	openImage?: (image: SessionImage) => void;
+	openDemo?: (demo: SessionDemo) => void;
 } | null>(null);
 
 export function useSessionMermaid() {
@@ -85,12 +96,14 @@ export function chartSize(svg: string): { w: number; h: number } {
 export function MermaidOverlay({
 	chart,
 	svg: rawSvg,
+	echartsSpec,
 	image,
 	inverted = false,
 	onClose,
 }: {
 	chart?: string;
 	svg?: string;
+	echartsSpec?: EChartsVisualSpec;
 	image?: SessionImage;
 	inverted?: boolean;
 	onClose: () => void;
@@ -99,7 +112,7 @@ export function MermaidOverlay({
 	const [svg, setSvg] = useState<string | null>(rawSvg ?? null);
 	const [error, setError] = useState<string | null>(null);
 	const [attempt, setAttempt] = useState(0);
-	const { resolvedMode } = useAppearance();
+	const { resolvedMode, colors } = useAppearance();
 	useEffect(() => {
 		if (image) {
 			setSvg(null);
@@ -260,7 +273,11 @@ export function MermaidOverlay({
 				onPointerUp={endDrag}
 				onPointerCancel={endDrag}
 			>
-				{error ? (
+				{echartsSpec ? (
+					<div className="h-full w-full p-2">
+						<EChartsFigure spec={echartsSpec} fallbackSvg={svg ?? ""} mode={resolvedMode} colors={colors} fullscreen />
+					</div>
+				) : error ? (
 					<div className="flex h-full items-center justify-center p-4">
 						<MermaidError chart={chart ?? ""} error={error} retry={() => setAttempt((a) => a + 1)} />
 					</div>
@@ -350,6 +367,89 @@ export function MermaidOverlay({
 				)}
 			</div>
 		</div>
+		</InteractionLayerOwner.Provider>
+	);
+}
+
+/** Session-scoped fullscreen modal for interactive demos (usable in narrow panes like Paper's right column). */
+export function DemoOverlay({
+	demo,
+	onClose,
+}: {
+	demo: SessionDemo;
+	onClose: () => void;
+}) {
+	const rootRef = useRef<HTMLDivElement>(null);
+	const iframeRef = useRef<HTMLIFrameElement>(null);
+	const [resetKey, setResetKey] = useState(0);
+	const { syncThemeToIframe } = useDemoThemeSync(iframeRef, resetKey);
+
+	const layer = useInteractionLayer({
+		kind: "view",
+		enabled: true,
+		rootRef,
+		onClose: () => {
+			onClose();
+			return "closed";
+		},
+	});
+
+	return (
+		<InteractionLayerOwner.Provider value={layer.id}>
+			<div
+				ref={rootRef}
+				data-testid="demo-overlay"
+				className="pointer-events-auto absolute inset-0 z-40 flex flex-col bg-background/80 p-4 backdrop-blur-sm"
+				style={{ zIndex: 100 + layer.order }}
+				role="region"
+				aria-label={`${demo.title} fullscreen`}
+			>
+				<div className="mb-2 flex items-center gap-2">
+					<span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+						interactive demo
+					</span>
+					<span className="truncate text-sm font-medium text-foreground">{demo.title}</span>
+					<div className="ml-auto flex items-center gap-1">
+						<Hint label="Reset initial state" side="bottom">
+							<button
+								type="button"
+								onClick={() => setResetKey((k) => k + 1)}
+								aria-label="Reset demo"
+								data-testid="demo-overlay-reset"
+								className="rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+							>
+								<RotateCcwIcon className="size-4" />
+							</button>
+						</Hint>
+						<Hint label="Close" binding="escape" side="left">
+							<button
+								type="button"
+								onClick={onClose}
+								aria-label="Close"
+								data-testid="demo-overlay-close"
+								className="rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+							>
+								<XIcon className="size-4" />
+							</button>
+						</Hint>
+					</div>
+				</div>
+				<div className="relative min-h-0 flex-1 overflow-hidden rounded-xl border bg-background">
+					<iframe
+						key={resetKey}
+						ref={iframeRef}
+						title={`${demo.title} (fullscreen)`}
+						sandbox="allow-scripts"
+						srcDoc={demo.srcDoc}
+						onLoad={syncThemeToIframe}
+						className="h-full w-full border-0"
+						style={{
+							filter: !demo.themeAware && demo.inverted ? "invert(1) hue-rotate(180deg)" : undefined,
+						}}
+						data-testid="demo-overlay-iframe"
+					/>
+				</div>
+			</div>
 		</InteractionLayerOwner.Provider>
 	);
 }

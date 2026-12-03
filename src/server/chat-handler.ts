@@ -1,6 +1,7 @@
 import { CODEX_CLI_PROVIDER } from "../core/contracts/codex-cli.ts";
 import type { Usage } from "@earendil-works/pi-ai";
 import {
+	createPaperAgent,
 	createPracticeAgent,
 	createProberAgent,
 	createTeacherAgent,
@@ -34,6 +35,7 @@ import { fileAccessPolicy } from "./file-access.ts";
 import { collectToolCallIds } from "./pi/call-ids.ts";
 import { providerEventNote } from "../agent/provider-events.ts";
 import { effectiveSettings, stores } from "./stores.ts";
+import { syncPaperSessionState } from "./paper.ts";
 import { getPluginAgentContributions, getPluginHost } from "./plugins.ts";
 import { preparePluginQuestionSubmission, reconcilePluginQuestionCompatibility, type QuestionTypeResolver } from "./plugin-questions.ts";
 import { searchAvailable, searchProvider } from "./search.ts";
@@ -55,7 +57,7 @@ import { applyParkedDismissal } from "./dismissal-park.ts";
 import { sideConversationEntries } from "../core/side-chat.ts";
 import { sideChats, type SideChatService } from "./side-chat.ts";
 import { SIDE_CONTEXT_BUDGET_ERROR, sideBudgetRetryDrops, sideContextWindow } from "./side-context-budget.ts";
-import { registerTurn, rememberTurnFailure, unregisterTurn } from "./turn-runs.ts";
+import { registerTurn, rememberTurnFailure, runningSectionId, setRunningSection, unregisterTurn } from "./turn-runs.ts";
 import { persistTurn, triggerExtraction, TurnPersistenceError } from "./turn-service.ts";
 import { hasProbeDone, hasUnresolvedQuestion, pendingPluginQuestionOf, pluginQuestionCallsOf, questionCallsOf } from "../core/native-messages.ts";
 import { samePluginQuestionOccurrence } from "../core/plugin-questions.ts";
@@ -80,6 +82,13 @@ import {
 } from "../core/input-events.ts";
 import { steerDelivered } from "../core/contracts.ts";
 import type {CallUsage} from "../core/contracts.ts";
+import {
+	buildPaperCrossSectionContextPack,
+	isPaperSectionThreadsEnabled,
+	isWritablePaperSectionId,
+	resolveActivePaperSectionId,
+	resolveNextPaperSectionId,
+} from "../core/paper-outline.ts";
 
 /**
  * One chat turn over the server-owned native record. Framework-free (plain
@@ -114,8 +123,26 @@ function codexModelUnavailable(provider: string, id: string): Response | null {
 	return error ? Response.json({ error: error.message }, { status: 503 }) : null;
 }
 
+function sideChatsForSection(threads: ReturnType<SideChatService["snapshot"]>, sectionId: string | undefined) {
+	return threads.filter((thread) => !sectionId || thread.anchor.sourceType === "paper" || thread.sectionId === sectionId);
+}
+
 function settlementErrorText(error: unknown): string {
 	return error instanceof TurnPersistenceError ? error.message : "An error occurred.";
+}
+
+const INSTRUCTION_ROLE_BY_KIND = {
+	practice: "practice",
+	paper: "paper",
+} as const;
+
+function instructionRoleForKind(kind: string | undefined): "practice" | "paper" | "teacher" {
+	return kind === "practice" || kind === "paper" ? INSTRUCTION_ROLE_BY_KIND[kind] : "teacher";
+}
+
+function compactionKindForRecord(record: { kind?: string; messages: readonly LhMessage[] }): "practice" | "paper" | "teach" | "probe" {
+	if (record.kind === "practice" || record.kind === "paper") return record.kind;
+	return hasProbeDone(record.messages) ? "teach" : "probe";
 }
 
 const jobRunner = createJobRunner({
@@ -140,6 +167,7 @@ const jobRunner = createJobRunner({
 	// same signal so keyless servers never see the research tool at all.
 	searchProvider,
 	mineruSettings: () => effectiveSettings().agent.mineru,
+	demoVisionReview: () => effectiveSettings().agent.demoVisionReview,
 });
 /** The app's ONE extraction pipeline instance — both front doors share it:
  *  quiz-triggered session runs (turn-service) and notes imports
@@ -199,7 +227,7 @@ export async function handleChatRequest(
 	buildAgent?: (opts: AgentBuildOptions & { teaching: boolean }) => TeachingAgent,
 	sideContext: Pick<SideChatService, "snapshot"> = sideChats,
 ): Promise<Response> {
-	let body: { chatId?: unknown; input?: unknown };
+	let body: { chatId?: unknown; input?: unknown; sectionId?: unknown };
 	try {
 		body = await req.json();
 	} catch {
@@ -207,6 +235,7 @@ export async function handleChatRequest(
 	}
 	const chatId = typeof body.chatId === "string" ? body.chatId : "";
 	if (!chatId) return Response.json({ error: "Unknown chat" }, { status: 404 });
+	const sectionId = typeof body.sectionId === "string" && body.sectionId.trim() ? body.sectionId.trim() : undefined;
 	let input: TurnInput;
 	try {
 		input = parseChatInput(body.input);
@@ -216,7 +245,7 @@ export async function handleChatRequest(
 		}
 		throw err;
 	}
-	return handleChatInput(chatId, input, buildAgent, sideContext);
+	return handleChatInput(chatId, input, buildAgent, sideContext, sectionId);
 }
 
 /**
@@ -229,13 +258,42 @@ export async function handleChatInput(
 	input: TurnInput,
 	buildAgent?: (opts: AgentBuildOptions & { teaching: boolean }) => TeachingAgent,
 	sideContext: Pick<SideChatService, "snapshot"> = sideChats,
+	requestedSectionId?: string,
 ): Promise<Response> {
 	await reconcilePluginQuestionCompatibility(stores.chatStore, chatId);
-	const initialRecord = stores.chatStore.getChat(chatId);
+	let initialRecord = stores.chatStore.getChat(chatId);
 	if (!initialRecord) {
 		return Response.json({ error: "Unknown chat" }, { status: 404 });
 	}
-	let record = initialRecord;
+	let targetSectionId =
+		initialRecord.kind === "paper" && isPaperSectionThreadsEnabled(initialRecord.paper)
+			? (requestedSectionId || (input.type === "paper-jump" ? input.sectionId : resolveActivePaperSectionId(initialRecord.paper)))
+			: undefined;
+	if (targetSectionId && initialRecord.paper && input.type === "paper-continue") {
+		const originMessages = initialRecord.paper.sections?.[targetSectionId]?.messages ?? [];
+		if (targetSectionId === "overview" || originMessages.length > 0) {
+			const nextSectionId = resolveNextPaperSectionId(initialRecord.paper, targetSectionId);
+			if (nextSectionId && nextSectionId !== targetSectionId) {
+				targetSectionId = nextSectionId;
+			}
+		}
+	}
+	if (targetSectionId && !isWritablePaperSectionId(initialRecord.paper, targetSectionId)) {
+		return Response.json(
+			{ error: `Invalid or read-only paper sectionId: ${targetSectionId}` },
+			{ status: 400 },
+		);
+	}
+	const sectionScopedRecord = <T extends { messages: LhMessage[]; paper?: typeof initialRecord.paper }>(rec: T): T =>
+		targetSectionId ? { ...rec, messages: rec.paper?.sections?.[targetSectionId]?.messages ?? [] } : rec;
+	const saveTargetMessages = (messages: LhMessage[]) => {
+		if (targetSectionId && stores.chatStore.saveSectionMessages) {
+			stores.chatStore.saveSectionMessages(chatId, targetSectionId, messages);
+		} else {
+			stores.chatStore.saveMessages(chatId, messages);
+		}
+	};
+	let record = sectionScopedRecord(initialRecord);
 
 	const capturedSession = { createdAt: record.createdAt, kind: record.kind };
 	const freshSubmission = input.type === "text" || input.type === "thinking" || input.type === "answer" || input.type === "plugin-question-answer" || input.type === "plugin-problem-submission";
@@ -253,8 +311,15 @@ export async function handleChatInput(
 		if (err instanceof ChatInputError) return Response.json({ error: err.message }, { status: 400 });
 		throw err;
 	}
+	const conflictResponse = () => {
+		const activeRunning = runningSectionId(chatId);
+		return Response.json(
+			{ error: "A turn is already running for this session", ...(activeRunning ? { runningSectionId: activeRunning } : {}) },
+			{ status: 409 },
+		);
+	};
 	if ((input.type === "plugin-question-answer" || input.type === "plugin-problem-submission") && isTurnRunning(chatId))
-		return Response.json({ error: "A turn is already running for this session" }, { status: 409 });
+		return conflictResponse();
 	let questionResolver: QuestionTypeResolver | undefined;
 	let problemResolver: ProblemTypeResolver | undefined;
 	if (input.type === "plugin-problem-submission") {
@@ -298,6 +363,22 @@ export async function handleChatInput(
 	// write-ahead persist (nothing durable changes), and every downstream
 	// resolution (jobs/extraction gate per-need on their own tiers).
 	const effective = effectiveSettings();
+	if (record.kind === "paper") {
+		const synced = (await syncPaperSessionState(chatId)) ?? record;
+		record = sectionScopedRecord(synced);
+		if (record.paper?.status === "parsing") {
+			return Response.json(
+				{ error: "Main paper is still being parsed by MinerU. Please wait for parsing to finish or cancel it." },
+				{ status: 409 },
+			);
+		}
+		if (record.paper?.status === "error") {
+			return Response.json(
+				{ error: record.paper.error || "Main paper parsing failed. Retry parsing or replace the main paper." },
+				{ status: 409 },
+			);
+		}
+	}
 	const conversation = resolveConversationSpec(record.settings, effective.models.strong);
 	if (!conversation) {
 		const envelope = modelsNotConfigured(["strong"]);
@@ -379,7 +460,13 @@ export async function handleChatInput(
 	const modelIdForCompaction = `${conversationEngine.model.provider}:${conversationEngine.model.id}`;
 	const contextWindow = catalogContextLimits().get(modelIdForCompaction);
 	const thresholdTokens = effectiveThresholdTokens(effective.compaction?.thresholdTokens, contextWindow);
-	const systemPromptTokens = Math.ceil(composeInstructions(record.kind === "practice" ? "practice" : "teacher").length / 4);
+	const paperContextPack =
+		record.kind === "paper" && isPaperSectionThreadsEnabled(record.paper) && targetSectionId && record.paper
+			? buildPaperCrossSectionContextPack(record.paper, targetSectionId)
+			: undefined;
+	const systemPromptTokens = Math.ceil(
+		(composeInstructions(instructionRoleForKind(record.kind)).length + (paperContextPack ? paperContextPack.length + 5 : 0)) / 4,
+	);
 	const estimateModel = effective.compaction.includeReasoning ? conversationEngine.model : undefined;
 	const fitsSideContext = (messages: readonly LhMessage[]) => {
 		const live = messages.filter((message) => (message as { role: string }).role !== "system");
@@ -404,11 +491,13 @@ export async function handleChatInput(
 			engine: compactionEngine,
 			canStart: () => !isTurnRunning(chatId) && connectionBackgroundAllowed(conversation.provider),
 			modelId: modelIdForCompaction,
-			kind: record.kind === "practice" ? "practice" : hasProbeDone(record.messages) ? "teach" : "probe",
+			kind: compactionKindForRecord(record),
+			...(targetSectionId ? { sectionId: targetSectionId } : {}),
 			includeReasoning: effective.compaction.includeReasoning,
 			thresholdTokens,
 			systemPromptTokens,
-			projectMessages: (current) => {
+			projectMessages: (rawCurrent) => {
+				const current = sectionScopedRecord(rawCurrent);
 				try {
 					if (input.type === "plugin-question-answer" || input.type === "plugin-problem-submission") {
 						// The processed result does not exist yet. Count only saved
@@ -423,13 +512,13 @@ export async function handleChatInput(
 							requirePluginProblemTarget(current, input);
 							if (hasUnresolvedQuestion(current.messages)) return current.messages;
 						}
-						const updates = sideConversationEntries({ messages: current.messages, sideChats: sideContext.snapshot(chatId) });
+		const updates = sideConversationEntries({ messages: current.messages, sideChats: sideChatsForSection(sideContext.snapshot(chatId), targetSectionId) });
 						return updates.length ? [...current.messages, ...updates] : current.messages;
 					}
 					const next = input.type === "steers" ? input.steers.filter((entry) => !steerDelivered(current.messages, entry.id)) : inputAppends(current, input);
 					const after = [...current.messages, ...next];
 					if (hasUnresolvedQuestion(after)) return current.messages;
-					const updates = sideConversationEntries({ messages: current.messages, sideChats: sideContext.snapshot(chatId) }, after);
+					const updates = sideConversationEntries({ messages: current.messages, sideChats: sideChatsForSection(sideContext.snapshot(chatId), targetSectionId) }, after);
 					if (!updates.length) return current.messages;
 					const projected = [...current.messages, ...(input.type === "answer" || input.type === "retry-question" ? [...next, ...updates] : [...updates, ...next])];
 					const omitted = input.type === "retry" ? retryDrops(current.messages) : new Set<string>();
@@ -452,7 +541,7 @@ export async function handleChatInput(
 	}
 	const compactedRecord = stores.chatStore.getChat(chatId);
 	if (!compactedRecord) return Response.json({ error: "Unknown chat" }, { status: 404 });
-	record = compactedRecord;
+	record = sectionScopedRecord(compactedRecord);
 	// Final admission seam: every image/preflight await is over. Resolve via
 	// the SAME conversation chain, never a parallel role catalog. No await
 	// may intervene before the save-only write or beginTurn/write below.
@@ -516,9 +605,9 @@ export async function handleChatInput(
 		// await above. No await separates this structural check from ownership
 		// or the save-only sibling branch below.
 		if (compactionInFlight(chatId))
-			return Response.json({ error: "A turn is already running for this session" }, { status: 409 });
+			return conflictResponse();
 		if ((input.type === "plugin-question-answer" || input.type === "plugin-problem-submission") && isTurnRunning(chatId))
-			return Response.json({ error: "A turn is already running for this session" }, { status: 409 });
+			return conflictResponse();
 		if (input.type === "plugin-question-answer" || input.type === "plugin-problem-submission") {
 			const questionSubmission = input.type === "plugin-question-answer" ? preparePluginQuestionSubmission({ id: chatId, messages: record.messages }, input, questionResolver!) : undefined;
 			const problemSubmission = input.type === "plugin-problem-submission" ? preparePluginProblemSubmission(record, input, problemResolver!) : undefined;
@@ -526,14 +615,15 @@ export async function handleChatInput(
 			const work = questionSubmission?.grade ?? problemSubmission?.process;
 			if (work) {
 				const claim = claimPreparingTurn(chatId);
-				if (!claim) return Response.json({ error: "A turn is already running for this session" }, { status: 409 });
+				if (!claim) return conflictResponse();
 				preparation = claim;
 				turnClaimed = true;
+				setRunningSection(chatId, targetSectionId);
 				const outcome = await work(preparation.signal);
 				// No captured history may be written after asynchronous plugin processing.
 				const current = stores.chatStore.getChat(chatId);
 				if (!current || !preparation.isCurrent()) return staleSubmission();
-				record = current;
+				record = sectionScopedRecord(current);
 				// Admission pins this submission's model/provider. Later picker
 				// changes apply to the next request, not to this accepted work.
 				if (!submissionIsCurrent(false)) return staleSubmission();
@@ -562,7 +652,7 @@ export async function handleChatInput(
 	// the composer gates), so adjacency holds by construction.
 	if ((input.type === "answer" || input.type === "plugin-question-answer") && hasUnresolvedQuestion([...record.messages, ...appends])) {
 		const merged = [...record.messages, ...appends];
-		try { stores.chatStore.saveMessages(chatId, merged); inputSaved = true; }
+		try { saveTargetMessages(merged); inputSaved = true; }
 		catch (err) {
 			console.error(`[chat ${chatId}] write-ahead persist failed:`, err);
 			return new Response("Your input could not be saved. Please try again.", { status: 500 });
@@ -576,10 +666,15 @@ export async function handleChatInput(
 	// double-run the teacher and clobber the first turn's persist.
 	if (!preparation && !beginTurn(chatId)) {
 		console.info(`[chat ${chatId}] turn already in flight — request rejected`);
-		return Response.json({ error: "A turn is already running for this session" }, { status: 409 });
+		return conflictResponse();
 	}
 
 	turnClaimed = true;
+	setRunningSection(chatId, targetSectionId);
+	if (input.type === "paper-continue" && targetSectionId) {
+		const currentPaper = stores.chatStore.getChat(chatId)?.paper;
+		if (currentPaper) stores.chatStore.savePaperState(chatId, { ...currentPaper, activeSectionId: targetSectionId });
+	}
 
 	// Write-ahead persistence: the input's native appends go on disk BEFORE
 	// the turn starts - the learner's answer is durable the instant the
@@ -593,7 +688,7 @@ export async function handleChatInput(
 	const sideContextSnapshots = sideContext.snapshot(chatId);
 	const afterInput = [...record.messages, ...appends];
 	const sideQuestions = hasUnresolvedQuestion(afterInput) ? [] : sideConversationEntries({
-		messages: record.messages, sideChats: sideContextSnapshots,
+		messages: record.messages, sideChats: sideChatsForSection(sideContextSnapshots, targetSectionId),
 	}, afterInput);
 	const withSideQuestions = input.type === "answer" || input.type === "retry-question" || input.type === "plugin-question-answer" ? [...appends, ...sideQuestions] : [...sideQuestions, ...appends];
 	const prospective = [...record.messages, ...withSideQuestions].filter((message) => !retryOmissions.has(message.id));
@@ -617,7 +712,7 @@ export async function handleChatInput(
 	let persistBaseCount = stagedAutomatic ? record.messages.length : agentMessages.length;
 	try {
 		if (!stagedAutomatic) {
-			stores.chatStore.saveMessages(chatId, merged);
+			saveTargetMessages(merged);
 			inputSaved = true;
 		}
 	} catch (err) {
@@ -680,7 +775,7 @@ export async function handleChatInput(
 		purpose: callPurpose,
 		scopeCurrent: (scope) => connectionScopeCurrent(conversation.provider, scope),
 		commitStaged: () => {
-			stores.chatStore.saveMessages(chatId, merged);
+			saveTargetMessages(merged);
 			persistBaseCount = merged.length;
 			noteSteersDurable(chatId, merged);
 		},
@@ -711,8 +806,9 @@ export async function handleChatInput(
 		},
 		contextUpdates: (messages) => {
 			pendingSideBudgetError = undefined;
-			const current = stores.chatStore.getChat(chatId);
-			if (!current) return [];
+			const rawCurrent = stores.chatStore.getChat(chatId);
+			if (!rawCurrent) return [];
+			const current = sectionScopedRecord(rawCurrent);
 			const saved = new Set(current.messages.map((message) => message.id));
 			// Only unsaved null-detail SDK acknowledgements are placeholders;
 			// real graded answers and legacy saved null results still resolve.
@@ -723,7 +819,7 @@ export async function handleChatInput(
 			// suffixes twice. Full disk history keeps the pre-compaction ledger.
 			const pending = live.filter((message) => message.role === "custom" && message.customType === "side-question" && !saved.has(message.id));
 			const history = [...current.messages, ...pending];
-			const updates = sideConversationEntries({ messages: history, sideChats: sideContext.snapshot(chatId) });
+			const updates = sideConversationEntries({ messages: history, sideChats: sideChatsForSection(sideContext.snapshot(chatId), targetSectionId) });
 			if (updates.length && !fitsSideContext([...live, ...updates])) {
 				pendingSideBudgetError = sideBudgetError();
 				return []; // no delivery watermark for exchanges the model cannot receive
@@ -740,6 +836,7 @@ export async function handleChatInput(
 		// point as the tool delta — the agent layer composes the system
 		// prompt fresh per turn, swapping in any enabled override segments.
 		promptSwitches: effective.agent.prompts,
+		...(paperContextPack ? { systemPromptSuffix: paperContextPack } : {}),
 	};
 	// PRACTICE BRANCH (owner design, 2026-10-04): a kind:"practice"
 	// session builds the practitioner from turn 1 — no prober→teacher
@@ -748,6 +845,17 @@ export async function handleChatInput(
 	// uniform across kinds).
 	const constructed: TeachingAgent = buildAgent
 		? buildAgent({ ...agentOpts, teaching })
+		: record.kind === "paper"
+			? createPaperAgent(
+					{
+						chatId,
+						chatStore: stores.chatStore,
+						jobStore: stores.jobStore,
+						spawn: (job, input, options) => jobRunner.runJob(job.id, input, options),
+						searchAvailable,
+					},
+					agentOpts,
+				)
 		: record.kind === "practice"
 			? createPracticeAgent(
 					{
@@ -765,7 +873,7 @@ export async function handleChatInput(
 						jobs: {
 							chatId,
 							jobStore: stores.jobStore,
-							spawn: (job, input) => void jobRunner.runJob(job.id, input),
+							spawn: (job, input, options) => jobRunner.runJob(job.id, input, options),
 							searchAvailable,
 						},
 						...(graphToolsEnabled(effective) ? { graph: { chatStore: stores.chatStore, graphStore: stores.graphStore } } : {}),
@@ -778,7 +886,7 @@ export async function handleChatInput(
 						chatId,
 						chatStore: stores.chatStore,
 						jobStore: stores.jobStore,
-						spawn: (job, input) => void jobRunner.runJob(job.id, input),
+						spawn: (job, input, options) => jobRunner.runJob(job.id, input, options),
 						// The registry drop's signal (2026-09-20): no live engine
 						// = no research tool in the teacher's registry.
 						searchAvailable,
@@ -794,7 +902,7 @@ export async function handleChatInput(
 						// dispatch (owner ruling — phase-omnipresent), so its ctx
 						// needs the same job wiring as the teacher's.
 						jobStore: stores.jobStore,
-						spawn: (job, input) => void jobRunner.runJob(job.id, input),
+						spawn: (job, input, options) => jobRunner.runJob(job.id, input, options),
 						searchAvailable,
 						// The map reader (wave 7): the prober reads the learner's
 						// knowledge graph through tools when the gate opens —
@@ -828,6 +936,7 @@ export async function handleChatInput(
 		// LH_PROVIDER_EVENTS=1.
 		providerEventNote(chatId, "turn", `run start (base: ${agentMessages.length} messages)`);
 		const handle = runPiTurn({
+			...(targetSectionId ? { sectionId: targetSectionId } : {}),
 			agent: constructed,
 			requestCycle,
 			// The next-turn SDK hook covers internal calls. The steering poll
@@ -879,8 +988,9 @@ export async function handleChatInput(
 				// Unadmitted reference entries cannot become delivery watermarks
 				// merely because a local/provider refusal settled the running turn.
 				const admittedMessages = turnMessages.filter((message) => !tentativeSideIds.has((message as LhMessage).id) || admittedSideIds.has((message as LhMessage).id));
-				const stamped = persistTurn(stores.chatStore, chatId, persistBaseCount, admittedMessages, isAborted);
-				noteSteersDurable(chatId, stores.chatStore.getChat(chatId)?.messages ?? stamped);
+				const stamped = persistTurn(stores.chatStore, chatId, persistBaseCount, admittedMessages, isAborted, targetSectionId);
+				const updatedChat = stores.chatStore.getChat(chatId);
+				noteSteersDurable(chatId, (targetSectionId ? updatedChat?.paper?.sections?.[targetSectionId]?.messages : updatedChat?.messages) ?? stamped);
 				// usage log append (idempotent per turn id) — the stats bar
 				// refolds this on the client after the turn settles. The
 				// provenance message is the turn's FIRST new assistant message.
@@ -889,6 +999,7 @@ export async function handleChatInput(
 					stores.chatStore.appendTurnUsage(chatId, {
 						id: turnUsageId,
 						messageId: response.id,
+						...(targetSectionId ? { sectionId: targetSectionId } : {}),
 						at: new Date().toISOString(),
 						model: modelId,
 						steps,
@@ -947,18 +1058,25 @@ export async function handleChatInput(
 						const kickModelId = `${kickEngine.model.provider}:${kickEngine.model.id}`;
 						const freshRecord = stores.chatStore.getChat(chatId);
 						if (!freshRecord) return null;
+						const kickContextPack =
+							freshRecord.kind === "paper" && isPaperSectionThreadsEnabled(freshRecord.paper) && targetSectionId && freshRecord.paper
+								? buildPaperCrossSectionContextPack(freshRecord.paper, targetSectionId)
+								: undefined;
 						return {
 							chatStore: stores.chatStore,
 							engine: kickEngine,
 							canStart: () => !isTurnRunning(chatId) && connectionBackgroundAllowed(spec.provider),
 							modelId: kickModelId,
-							kind: freshRecord.kind === "practice" ? "practice" : hasProbeDone(freshRecord.messages) ? "teach" : "probe",
+							kind: compactionKindForRecord(freshRecord),
+							...(targetSectionId ? { sectionId: targetSectionId } : {}),
 							includeReasoning: fresh.compaction.includeReasoning,
 							thresholdTokens: effectiveThresholdTokens(
 								fresh.compaction?.thresholdTokens,
 								catalogContextLimits().get(kickModelId),
 							),
-							systemPromptTokens: Math.ceil(composeInstructions(freshRecord.kind === "practice" ? "practice" : "teacher").length / 4),
+							systemPromptTokens: Math.ceil(
+								(composeInstructions(instructionRoleForKind(freshRecord.kind)).length + (kickContextPack ? kickContextPack.length + 5 : 0)) / 4,
+							),
 						};
 					}, chatId);
 			},
@@ -982,14 +1100,14 @@ export async function handleChatInput(
 		// turn itself is a server-side process (ruling 2026-09-25) — it never
 		// needed this connection, only a view did.
 		if (stagedAutomatic && requestCycle && !(await requestCycle.admission)) return Response.json({ error: "Automatic follow-up remains deferred in its queue." }, { status: 403 });
-		return Response.json({ ok: true });
+		return Response.json({ ok: true, ...(targetSectionId ? { sectionId: targetSectionId } : {}) });
 	} catch (err) {
 		console.error(`[chat ${chatId}] turn failed to start:`, err);
 		if (preparation && inputSaved) {
 			// The answer and outcome are already durable. Report the later
 			// teacher failure through the existing retained stream notice.
 			rememberTurnFailure(chatId, "Failed to start the turn");
-			return Response.json({ ok: true });
+			return Response.json({ ok: true, ...(targetSectionId ? { sectionId: targetSectionId } : {}) });
 		}
 		return Response.json({ error: "Failed to start the turn" }, { status: 500 });
 	}
@@ -997,7 +1115,7 @@ export async function handleChatInput(
 		if (preparation && inputSaved) {
 			console.error(`[chat ${chatId}] accepted answer continuation failed:`, err);
 			rememberTurnFailure(chatId, "Failed to start the turn");
-			return Response.json({ ok: true });
+			return Response.json({ ok: true, ...(targetSectionId ? { sectionId: targetSectionId } : {}) });
 		}
 		if (err instanceof ChatInputError) return Response.json({ error: err.message }, { status: 400 });
 		if (preparation?.signal.aborted) {

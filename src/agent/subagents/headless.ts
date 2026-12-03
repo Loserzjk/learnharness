@@ -27,6 +27,10 @@ export interface DemoRunResult {
 	pageErrors: string[];
 	/** Network requests that failed (CDN scripts that didn't load, …). */
 	failedRequests: string[];
+	/** Fast DOM layout health check findings (blank screen, zero-height container, horizontal overflow). */
+	layoutIssues?: string[];
+	/** Optional first-screen PNG screenshot (captured when RunDemoOptions.screenshot is true). */
+	screenshot?: Buffer;
 	/** Value of the optional probe expression, when requested and successful. */
 	probeResult?: unknown;
 	/** True when nothing above recorded anything. */
@@ -34,11 +38,13 @@ export interface DemoRunResult {
 }
 
 export interface RunDemoOptions {
-	/** How long to let the page settle (animations, async CDN loads) — default 2s. */
+	/** Maximum wait cap (ms) for event-driven ready / DOM stability — default 2s. */
 	settleMs?: number;
 	/** Optional JS expression evaluated in the page after settling; its value
 	 * is returned to the builder so it can assert on internal state. */
 	probe?: string;
+	/** Capture a first-screen PNG screenshot (for optional vision review). */
+	screenshot?: boolean;
 }
 
 export interface RenderSvgOptions {
@@ -314,7 +320,7 @@ async function withBrowserPage<T>(fn: (page: import("puppeteer-core").Page) => P
 // any local file. As a second layer, requests for any other scheme (file:
 // included) are aborted while the page is loaded.
 
-const ISOLATED_PAGE_SCHEMES = new Set(["http:", "https:", "data:", "blob:", "about:"]);
+const ISOLATED_PAGE_SCHEMES = new Set(["data:", "blob:", "about:"]);
 
 /** Request filter for isolated pages (pure; exported for tests). */
 export function isIsolatedPageRequestAllowed(url: string): boolean {
@@ -369,6 +375,93 @@ async function runDemo(html: string, opts: RunDemoOptions = {}): Promise<DemoRun
 	return withBrowserPage(page => runDemoOnPage(page, html, opts));
 }
 
+async function waitForDemoReady(page: import("puppeteer-core").Page, maxWaitMs: number): Promise<void> {
+	if (maxWaitMs <= 0) return;
+	await page.evaluate((timeoutMs: number) => {
+		return new Promise<{ ready: boolean; reason: string }>((resolve) => {
+			const win = window as Window & { __LH_DEMO_READY__?: boolean };
+			if (win.__LH_DEMO_READY__ === true) {
+				resolve({ ready: true, reason: "lh-ready" });
+				return;
+			}
+			let settled = false;
+			let quietTimer: ReturnType<typeof setTimeout> | undefined;
+			let capTimer: ReturnType<typeof setTimeout> | undefined;
+			let observer: MutationObserver | undefined;
+			const finish = (ready: boolean, reason: string) => {
+				if (settled) return;
+				settled = true;
+				if (quietTimer !== undefined) clearTimeout(quietTimer);
+				if (capTimer !== undefined) clearTimeout(capTimer);
+				observer?.disconnect();
+				win.removeEventListener("lh:ready", onReady);
+				win.removeEventListener("load", scheduleQuiet);
+				resolve({ ready, reason });
+			};
+			const onReady = () => finish(true, "lh-ready");
+			const quietMs = Math.min(120, Math.max(20, timeoutMs));
+			const scheduleQuiet = () => {
+				if (quietTimer !== undefined) clearTimeout(quietTimer);
+				quietTimer = setTimeout(() => finish(true, "dom-stable"), quietMs);
+			};
+			win.addEventListener("lh:ready", onReady, { once: true });
+			capTimer = setTimeout(() => finish(false, "timeout"), timeoutMs);
+			const target = document.body ?? document.documentElement;
+			if (target && typeof MutationObserver === "function") {
+				observer = new MutationObserver(() => scheduleQuiet());
+				observer.observe(target, { childList: true, subtree: true, attributes: true, characterData: true });
+			}
+			if (document.readyState === "complete") {
+				scheduleQuiet();
+			} else {
+				win.addEventListener("load", scheduleQuiet, { once: true });
+			}
+		});
+	}, maxWaitMs);
+}
+
+async function inspectDemoLayout(page: import("puppeteer-core").Page): Promise<string[]> {
+	const raw = await page.evaluate(() => {
+		const issues: string[] = [];
+		const body = document.body;
+		if (!body) {
+			issues.push("blank screen: document.body is missing");
+			return { issues };
+		}
+		const hasText = (body.innerText ?? "").trim().length > 0;
+		const visualEls = Array.from(body.querySelectorAll("canvas, svg, img, video, input, button, select, textarea"));
+		const hasVisibleVisual = visualEls.some((el) => {
+			const rect = el.getBoundingClientRect();
+			return rect.width > 0 && rect.height > 0;
+		});
+		if (!hasText && !hasVisibleVisual) {
+			issues.push("blank screen: no visible text, canvas, SVG, or interactive controls rendered");
+		}
+
+		const bodyRect = body.getBoundingClientRect();
+		const docHeight = Math.max(body.scrollHeight || 0, bodyRect.height || 0);
+		const main =
+			body.querySelector("main, #app, #root, .lh-shell, [role='main']") ??
+			Array.from(body.children).find((el) => !["SCRIPT", "STYLE", "LINK", "META", "TITLE", "TEMPLATE"].includes(el.tagName));
+		if (docHeight <= 0) {
+			issues.push("zero-height container: document body has 0px height");
+		} else if (main && main.getBoundingClientRect().height <= 0) {
+			issues.push("zero-height container: main container has 0px height");
+		}
+
+		const viewportWidth = window.innerWidth || document.documentElement?.clientWidth || 0;
+		const scrollWidth = Math.max(document.documentElement?.scrollWidth || 0, body.scrollWidth || 0);
+		if (viewportWidth > 0 && scrollWidth > viewportWidth + 4) {
+			issues.push(`horizontal overflow: content width (${scrollWidth}px) exceeds viewport width (${viewportWidth}px)`);
+		}
+		return { issues };
+	});
+	if (raw && typeof raw === "object" && Array.isArray((raw as { issues?: unknown }).issues)) {
+		return (raw as { issues: unknown[] }).issues.filter((item): item is string => typeof item === "string");
+	}
+	return [];
+}
+
 /** Production execution on an owned page; the packaged gate uses this same
  * function with its explicitly scratch-profiled helper target. */
 export async function runDemoOnPage(page: import("puppeteer-core").Page, html: string, opts: RunDemoOptions = {}): Promise<DemoRunResult> {
@@ -376,6 +469,8 @@ export async function runDemoOnPage(page: import("puppeteer-core").Page, html: s
 	const consoleErrors: string[] = [];
 	const pageErrors: string[] = [];
 	const failedRequests: string[] = [];
+	const layoutIssues: string[] = [];
+	let screenshot: Buffer | undefined;
 	let probeResult: unknown;
 	let probed = false;
 
@@ -383,7 +478,16 @@ export async function runDemoOnPage(page: import("puppeteer-core").Page, html: s
 		if (msg.type() === "error") consoleErrors.push(msg.text());
 	};
 	const onError = (err: unknown) => pageErrors.push(err instanceof Error ? err.message : String(err));
-	const onFailed = (req: import("puppeteer-core").HTTPRequest) => failedRequests.push(`${req.url()} (${req.failure()?.errorText ?? "failed"})`);
+	const onFailed = (req: import("puppeteer-core").HTTPRequest) => {
+		const url = req.url();
+		if (/^https?:/i.test(url)) {
+			failedRequests.push(
+				`${url} (blocked by offline sandbox — external http/https requests are forbidden; use built-in offline kits: lh-visual-kit, elk, mermaid, echarts, katex, math-plot)`,
+			);
+			return;
+		}
+		failedRequests.push(`${url} (${req.failure()?.errorText ?? "failed"})`);
+	};
 	page.on("console", onConsole);
 	page.on("pageerror", onError);
 	page.on("requestfailed", onFailed);
@@ -391,7 +495,8 @@ export async function runDemoOnPage(page: import("puppeteer-core").Page, html: s
 		let cleanup: (() => Promise<void>) | undefined;
 		try {
 			cleanup = await loadIsolatedPage(page, html);
-			await new Promise((resolve) => setTimeout(resolve, settleMs));
+			await waitForDemoReady(page, settleMs);
+			layoutIssues.push(...(await inspectDemoLayout(page)));
 			if (opts.probe) {
 				try {
 					probeResult = await page.evaluate(opts.probe);
@@ -399,6 +504,14 @@ export async function runDemoOnPage(page: import("puppeteer-core").Page, html: s
 					pageErrors.push(`probe failed: ${err instanceof Error ? err.message : String(err)}`);
 				}
 				probed = true;
+			}
+			if (opts.screenshot && typeof page.screenshot === "function") {
+				try {
+					const raw = await page.screenshot({ type: "png", fullPage: false });
+					screenshot = providerSafePng(Buffer.isBuffer(raw) ? raw : Buffer.from(raw));
+				} catch {
+					// Best-effort screenshot capture.
+				}
 			}
 		} catch (err) {
 			if (err instanceof IsolatedPageCleanupError) throw err;
@@ -416,8 +529,10 @@ export async function runDemoOnPage(page: import("puppeteer-core").Page, html: s
 		consoleErrors,
 		pageErrors,
 		failedRequests,
+		...(layoutIssues.length > 0 ? { layoutIssues } : {}),
+		...(screenshot ? { screenshot } : {}),
 		...(probed ? { probeResult } : {}),
-		ok: consoleErrors.length === 0 && pageErrors.length === 0 && failedRequests.length === 0,
+		ok: consoleErrors.length === 0 && pageErrors.length === 0 && failedRequests.length === 0 && layoutIssues.length === 0,
 	};
 }
 

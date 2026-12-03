@@ -1,7 +1,8 @@
 import { Type, type Static } from "typebox";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { serverExecute } from "../tool-execute.ts";
-import type { JobRecord } from "../../core/contracts.ts";
+import { serverExecute, toToolResult } from "../tool-execute.ts";
+import { fireJobAbort } from "../subagents/aborts.ts";
+import { steerText, type JobRecord, type VisualResult } from "../../core/contracts/jobs.ts";
 import { isMineruSupportedPath } from "../../core/mineru.ts";
 import type { JobStore } from "../../core/ports.ts";
 import { checkLearnerImage } from "./learner-image.ts";
@@ -23,10 +24,16 @@ export interface JobToolContext {
 	chatId: string;
 	/** Creates the job record (deduped by toolCallId). */
 	jobStore: JobStore;
-	/** Fire the background runner for a fresh job — fire-and-forget. The
-	 *  input rides along because the spawn happens MID-STREAM, before
-	 *  onFinish persists the tool part — a transcript scan would race it. */
-	spawn: (job: JobRecord, input: ResearchInput | DemoInput | VisualInput | PdfInput) => void;
+	/** Run the background/inline runner for a fresh job. The input rides along
+	 *  because the spawn happens MID-STREAM, before onFinish persists the tool
+	 *  part — a transcript scan would race it. `visual` awaits the returned
+	 *  promise with `inlineDelivery: true` so the figure finishes before the
+	 *  teacher generates prose referencing it. */
+	spawn: (
+		job: JobRecord,
+		input: ResearchInput | DemoInput | VisualInput | PdfInput,
+		options?: { inlineDelivery?: boolean },
+	) => Promise<void> | unknown;
 	/** Search-provider availability, retained for existing composition seams.
 	 *  Research dispatch does not depend on it: web_fetch is keyless and
 	 *  web_search reports a missing provider as a recoverable tool result. */
@@ -138,15 +145,14 @@ const DEMO_DESCRIPTION =
 	"The call is ASYNC and fire-and-forget — it resolves immediately and your turn continues; the tested demo arrives later " +
 	"as a new message. Write a precise brief: concept, controls, interactions, style.";
 const VISUAL_DESCRIPTION =
-	"Dispatch a background sub-agent that hand-authors ONE precise SVG figure, renders it, LOOKS at the render, and iterates " +
+	"Run a sub-agent that hand-authors ONE precise SVG figure, renders it, LOOKS at the render, and iterates " +
 	"until correct. Use it for exact spatial pictures auto-layout diagrams can't do: coordinate geometry, number lines, vectors, " +
 	"function plots, physical layouts. For flows/relations/taxonomies write mermaid inline instead. " +
 	"Pass `image` (a learner image file) to have the maker annotate that picture — arrows, outlines, labels — instead. " +
 	"Pass `pdf` ({ path, page }) to annotate a figure on one page of a learner's PDF: the maker crops it from that page itself; " +
 	"name the exact page and describe the figure in the brief so the maker can find it. " +
 	"Local image and PDF paths follow File access settings; use ls to discover allowed folders. " +
-	"The call is ASYNC and fire-and-forget — it resolves immediately and your turn continues; the verified figure arrives later " +
-	"as a new message.";
+	"This call waits for the verified figure to finish and renders it in the lesson, returning the maker's notes so you can reference its elements immediately.";
 const PDF_DESCRIPTION =
 	"Dispatch a background sub-agent that READS a learner-provided document on your behalf — PDFs, slide decks (.ppt/.pptx), " +
 	"Word/Excel/RTF/ODF (.doc/.docx/.xls/.xlsx/.rtf/.odp/.odt/.ods), EPUB/OFD/HTML/MHTML, or raster images — using MinerU " +
@@ -188,16 +194,47 @@ export function jobTools(ctx: JobToolContext): Record<string, AgentTool<any>> {
 			description: VISUAL_DESCRIPTION,
 			parameters: visualInputSchema,
 			// An unusable image path, PDF or page fails the CALL (no job is
-			// created), so the teacher corrects it in the same turn.
-			execute: serverExecute("visual", visualInputSchema, async (input, { toolCallId, signal }) => {
-				if (!ctx.jobStore.findJobByToolCallId(ctx.chatId, toolCallId)) {
+			// created), so the teacher corrects it in the same turn. Otherwise
+			// await the sub-agent inline (bypassing the 30s serverExecute
+			// timeout) so the teacher receives the figure notes before
+			// generating prose that references it.
+			execute: async (toolCallId, rawInput: unknown, signal) => {
+				const input = rawInput as VisualInput;
+				const existing = ctx.jobStore.findJobByToolCallId(ctx.chatId, toolCallId);
+				if (!existing) {
 					if (input.image !== undefined && input.pdf !== undefined) throw new Error("Pass either image or pdf, not both.");
 					if (input.image !== undefined) await checkLearnerImage(input.image);
 					if (input.pdf !== undefined) await checkPdfPage(input.pdf.path, input.pdf.page, signal);
 				}
 				signal?.throwIfAborted();
-				return dispatch(ctx, "visual", toolCallId, VISUAL_ACK, input);
-			}),
+				const job = existing ?? ctx.jobStore.createJob({ kind: "visual", chatId: ctx.chatId, toolCallId, input });
+				const onAbort = () => {
+					fireJobAbort(job.id);
+					if (ctx.jobStore.getJob?.(job.id)?.status === "running") {
+						ctx.jobStore.updateJob?.(job.id, { status: "error", error: "Aborted by learner", activity: "aborted" });
+					}
+				};
+				if (!existing) {
+					signal?.addEventListener("abort", onAbort, { once: true });
+					try {
+						await ctx.spawn(job, input, { inlineDelivery: true });
+					} finally {
+						signal?.removeEventListener("abort", onAbort);
+					}
+				}
+				signal?.throwIfAborted();
+				const settled = ctx.jobStore.getJob?.(job.id);
+				if (settled?.status === "error" && settled.result === undefined) {
+					const reason = settled.error ?? "aborted";
+					const failure: VisualResult = { svg: "", notes: `FAILED: ${reason}` };
+					return toToolResult({ text: steerText("visual", failure), details: failure });
+				}
+				if (settled?.result && typeof (settled.result as VisualResult).svg === "string") {
+					const result = settled.result as VisualResult;
+					return toToolResult({ text: steerText("visual", result), details: result });
+				}
+				return toToolResult(`Dispatched (job ${job.id}). ${VISUAL_ACK}`);
+			},
 		},
 		pdf: {
 			name: "pdf",

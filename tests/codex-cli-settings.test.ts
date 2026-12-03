@@ -194,3 +194,49 @@ test("the installation status check publishes models only after a successful com
  assert.equal(incompatible.state, "protocol-incompatible");
  assert.deepEqual(getCodexModels(), []);
 });
+
+test("inspectCodexRuntime runs version and app-server opening concurrently and closes on abort", async () => {
+ let versionStarted = false;
+ let appOpenStartedWhileVersionPending = false;
+ let closed = false;
+ let resolveVersion!: (value: string) => void;
+ const result = await inspectCodexRuntime({
+  findBinary: () => "codex",
+  readVersion: () => {
+   versionStarted = true;
+   return new Promise<string>((resolve) => { resolveVersion = resolve; });
+  },
+  openAppServer: async () => {
+   appOpenStartedWhileVersionPending = versionStarted;
+   resolveVersion("0.172.0");
+   return {
+    probeCompatibility: async () => ({ serverUserAgent: "codex/0.172.0", models: [{ id: "gpt", name: "GPT", reasoningEfforts: ["medium"], defaultReasoningEffort: "medium", inputModalities: ["text"] }], ephemeralThread: true, dynamicTools: true, toolIsolation: false, isolationEvidence: "configuration-only", cancellation: true }),
+    isSignedIn: async () => true,
+    close: async () => { closed = true; },
+   } as never;
+  },
+ });
+ assert.equal(appOpenStartedWhileVersionPending, true);
+ assert.equal(result.status.state, "available");
+ assert.equal(closed, true);
+});
+
+test("checkAgain aborts any superseded in-flight probe signal", async () => {
+ const session = createCodexCliStatusSession();
+ const signals: AbortSignal[] = [];
+ let releaseFirst!: () => void;
+ const model: CodexAppModel = { id: "fresh", name: "Fresh", reasoningEfforts: ["medium"], defaultReasoningEffort: "medium", inputModalities: ["text"] };
+ const first = session.read(true, (signal) => new Promise((resolve) => {
+  signals.push(signal!);
+  releaseFirst = () => resolve({ status: { state: "available", version: "0.172.0", minimumVersion: "0.171.0", protocolVersion: "codex/0.172.0" }, models: [model] });
+ }));
+ assert.equal(signals[0]?.aborted, false);
+ const second = session.checkAgain(true, async (signal) => {
+  signals.push(signal!);
+  return { status: { state: "available", version: "0.172.0", minimumVersion: "0.171.0", protocolVersion: "codex/0.172.0" }, models: [model] };
+ });
+ assert.equal(signals[0]?.aborted, true, "superseded probe must be aborted immediately");
+ assert.equal((await second).state, "available");
+ releaseFirst();
+ await first;
+});

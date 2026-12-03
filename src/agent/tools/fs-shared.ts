@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AUTH_FILE, PATHS } from "../../../config.ts";
+import { isSafeArchiveFilename } from "../../core/mineru.ts";
 import { comparisonPath, guardSourcePath, isWithin, realSourcePath as realOrMissing, resolvePolicy, type ResolvedFileAccessPolicy } from "./file-access.ts";
 
 /**
@@ -180,11 +181,11 @@ const MINERU_CACHE_KEY_RE = /^[0-9a-f]{64}_(?:flash|basic|standard|advanced)$/i;
 
 /**
  * Controlled MinerU cache bypass for `fileAccess.restricted === true`:
- * allows access ONLY inside `PATHS.mineruCache/<cacheKey>/...` (excluding the
- * cache root itself and `.staging-*` directories) when at least one recorded
- * `sourcePaths` entry in that cache entry's `meta.json` passes `resolveSourcePath`
- * under the same active policy. Mandatory `checkedSourcePath` credential denials
- * always run before this check and cannot be overridden.
+ * allows access ONLY inside `PATHS.mineruCache/<archiveDir>/...` (excluding the
+ * cache root itself, dotfiles like `.archive-index.json`, and `.staging-*` directories)
+ * when `meta.json` is valid and at least one recorded `sourcePaths` entry passes
+ * `resolveSourcePath` under the same active policy. Mandatory `checkedSourcePath`
+ * credential denials always run before this check and cannot be overridden.
  */
 export function isAuthorizedMineruCachePath(
 	realTarget: string,
@@ -199,25 +200,47 @@ export function isAuthorizedMineruCachePath(
 	const rel = path.relative(comparisonPath(realCacheRoot), comparisonPath(realTarget));
 	if (!rel) return false; // never open the whole cache root
 	const parts = rel.split(path.sep);
-	const cacheKey = parts[0];
-	if (!cacheKey || !MINERU_CACHE_KEY_RE.test(cacheKey)) return false;
+	const archiveDirName = parts[0];
+	if (!archiveDirName || archiveDirName.startsWith(".") || archiveDirName.startsWith(".staging-")) return false;
 	const entrySubpath = parts.slice(1).join("/");
-	// Permit the entry dir itself, markdown.md, pages.json, or files/dirs under images/.
-	if (
-		entrySubpath !== "" &&
-		entrySubpath !== "markdown.md" &&
-		entrySubpath !== "pages.json" &&
-		entrySubpath !== "images" &&
-		!entrySubpath.startsWith("images/")
-	) {
-		return false;
-	}
 	try {
-		const metaPath = path.join(/* turbopackIgnore: true */ realCacheRoot, cacheKey, "meta.json");
+		const metaPath = path.join(/* turbopackIgnore: true */ realCacheRoot, archiveDirName, "meta.json");
 		const parsed = JSON.parse(fsSync.readFileSync(/* turbopackIgnore: true */ metaPath, "utf8")) as {
+			version?: unknown;
+			sha256?: unknown;
+			tier?: unknown;
+			parser?: unknown;
+			markdownFile?: unknown;
+			originalFile?: unknown;
+			origin?: unknown;
 			sourcePaths?: unknown;
 		};
-		if (!Array.isArray(parsed?.sourcePaths) || parsed.sourcePaths.length === 0) return false;
+		if (
+			parsed?.version !== 1 ||
+			parsed.parser !== "mineru" ||
+			typeof parsed.sha256 !== "string" ||
+			typeof parsed.tier !== "string" ||
+			!MINERU_CACHE_KEY_RE.test(`${parsed.sha256}_${parsed.tier}`)
+		) {
+			return false;
+		}
+		const markdownFile = isSafeArchiveFilename(parsed.markdownFile) ? parsed.markdownFile : "markdown.md";
+		const originalFile = isSafeArchiveFilename(parsed.originalFile) ? parsed.originalFile : null;
+		// Permit the archive dir itself, its named Markdown file, archived original, pages.json, or files/dirs under images/.
+		if (
+			entrySubpath !== "" &&
+			entrySubpath !== markdownFile &&
+			entrySubpath !== originalFile &&
+			entrySubpath !== "pages.json" &&
+			entrySubpath !== "images" &&
+			!entrySubpath.startsWith("images/")
+		) {
+			return false;
+		}
+		if (parsed.origin === "upload") {
+			return true;
+		}
+		if (!Array.isArray(parsed.sourcePaths) || parsed.sourcePaths.length === 0) return false;
 		const denied = sourcePathCheck(home);
 		for (const candidate of parsed.sourcePaths) {
 			if (typeof candidate !== "string" || !candidate.trim() || candidate.includes("\0")) continue;

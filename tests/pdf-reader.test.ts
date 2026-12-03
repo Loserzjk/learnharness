@@ -363,4 +363,65 @@ describe("pdf-reader loop (faux engine)", () => {
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}
 	});
+
+	it("prefers archived original when rendering PDF pages from a MinerU parse archive", async () => {
+		const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "lh-pdf-archived-")));
+		const prevHome = process.env.HOME;
+		const prevProfile = process.env.USERPROFILE;
+		process.env.HOME = tmp;
+		process.env.USERPROFILE = tmp;
+		const { headlessOverride } = await import("../src/agent/subagents/headless.ts");
+		const prevHeadless = headlessOverride.current;
+		try {
+			const cacheDir = path.join(tmp, "cache");
+			const pdfPath = path.join(tmp, "external-source.pdf");
+			fs.copyFileSync(FIXTURE, pdfPath);
+			const mineruExecutor: MineruBridgeExecutor = async (req) => {
+				fs.writeFileSync(path.join(req.stagingDir, "markdown.md"), "--- Page 1 ---\n\n# Archived Reader Paper\n\nBody.\n", "utf8");
+				fs.writeFileSync(
+					path.join(req.stagingDir, "pages.json"),
+					JSON.stringify({
+						pageCount: 1,
+						pages: [{ page: 1, markdown: "# Archived Reader Paper\n\nBody.\n", textLength: 30, imageCount: 0, mathDensity: 0, images: [] }],
+					}),
+					"utf8",
+				);
+				return { ok: true, backend: "local", tier: req.tier, pageCount: 1, imageFiles: [] };
+			};
+			const { prepareMineruDocument } = await import("../src/agent/subagents/mineru.ts");
+			const prep = await prepareMineruDocument(pdfPath, { enabled: true, tier: "standard" }, { cacheDir, executor: mineruExecutor });
+			assert.ok(prep.ok);
+			assert.ok(prep.originalPath);
+
+			const renderedFrom: string[] = [];
+			headlessOverride.current = {
+				available: () => true,
+				unavailableReason: () => null,
+				runDemo: async () => { throw new Error("unused"); },
+				renderSvg: async () => { throw new Error("unused"); },
+				renderPdfPages: async (p, pages) => {
+					renderedFrom.push(p);
+					return pages.map((page) => ({ page, png: PNG_1PX }));
+				},
+			};
+			const engine = fauxEngine([
+				fauxAssistantMessage([fauxToolCall("pdf_render", { pages: "1" }, { id: "r_arch" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage([fauxText("Rendered archived original (p. 1).")]),
+			]);
+			const res = await runPdfReaderAgent(
+				{ path: pdfPath, question: "render page 1" },
+				{ engine, mineru: { enabled: true, tier: "standard" }, mineruCacheDir: cacheDir, mineruExecutor },
+			);
+			assert.equal(res.parser, "mineru");
+			assert.equal(renderedFrom.length, 1);
+			assert.equal(fs.realpathSync(renderedFrom[0]!), fs.realpathSync(prep.originalPath!));
+		} finally {
+			headlessOverride.current = prevHeadless;
+			if (prevHome === undefined) delete process.env.HOME;
+			else process.env.HOME = prevHome;
+			if (prevProfile === undefined) delete process.env.USERPROFILE;
+			else process.env.USERPROFILE = prevProfile;
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
 });

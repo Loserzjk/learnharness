@@ -1,5 +1,5 @@
 import { Home } from "@/components/home";
-import { readSettingsRecord } from "@/src/server";
+import { readSettingsRecord } from "@/src/server/boot";
 import { resolveSettings, slotsConfigured } from "@/src/core";
 
 // Dynamic: the configured state is server-rendered into the page (the

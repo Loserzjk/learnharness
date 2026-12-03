@@ -13,6 +13,42 @@ export const MINERU_PREPARSE_CONCURRENCY_MAX = 4;
 export type MineruPreparseStatus = "queued" | "running" | "completed" | "failed" | "aborted";
 export type MineruFileChipStatus = "idle" | "queued" | "running" | "cached" | "failed";
 
+export type MineruProgressStage =
+	| "queued"
+	| "preflight"
+	| "connecting"
+	| "parsing"
+	| "fetching"
+	| "images"
+	| "finalizing";
+
+export interface MineruProgress {
+	stage: MineruProgressStage;
+	label: string;
+	percent?: number;
+	completed?: number;
+	total?: number;
+	unit?: "pages" | "images";
+	detail?: string;
+}
+
+export function formatMineruProgressActivity(tier: MineruTier, progress: MineruProgress): string {
+	const detailSuffix = progress.detail && !progress.label.includes(progress.detail) ? ` · ${progress.detail}` : "";
+	return `mineru (${tier}): ${progress.label}${detailSuffix}`;
+}
+
+export function formatMineruProgressLabel(progress: MineruProgress): string {
+	const pctSuffix =
+		progress.percent !== undefined && !progress.label.includes("%")
+			? ` (${progress.percent}%)`
+			: "";
+	const detailSuffix =
+		progress.detail && !progress.label.includes(progress.detail)
+			? ` · ${progress.detail}`
+			: "";
+	return `${progress.label}${pctSuffix}${detailSuffix}`;
+}
+
 export interface MineruPreparseJobSnapshot {
 	id: string;
 	sourcePath: string;
@@ -30,7 +66,12 @@ export interface MineruPreparseJobSnapshot {
 	backend?: "doclib" | "local";
 	error?: string;
 	activity?: string;
+	archiveTitle?: string;
+	archiveDir?: string;
+	progress?: MineruProgress;
 }
+
+export type MineruArchiveOrigin = "local" | "upload";
 
 export interface MineruCacheEntrySummary {
 	cacheKey: string;
@@ -42,6 +83,14 @@ export interface MineruCacheEntrySummary {
 	imageCount: number;
 	createdAt: string;
 	updatedAt: string;
+	title?: string;
+	dirName?: string;
+	archiveDir?: string;
+	markdownFile?: string;
+	originalFile?: string;
+	hasOriginal?: boolean;
+	origin?: MineruArchiveOrigin;
+	submittedName?: string;
 }
 
 export interface MineruPreparseAvailability {
@@ -66,6 +115,8 @@ export interface MineruPathStatusEntry {
 	tier?: MineruTier;
 	pageCount?: number;
 	error?: string;
+	activity?: string;
+	progress?: MineruProgress;
 }
 
 export const MINERU_CACHE_KEY_RE = /^[0-9a-f]{64}_(?:flash|basic|standard|advanced)$/i;
@@ -217,6 +268,18 @@ export function effectiveMineruTierForPath(
 	configuredTier: MineruTier = DEFAULT_MINERU_SETTINGS.tier,
 ): MineruTier {
 	return isMineruFlashOnlyPath(filePath) ? "flash" : configuredTier;
+}
+
+export function isSafeArchiveFilename(name: unknown): name is string {
+	return (
+		typeof name === "string" &&
+		name.length > 0 &&
+		name !== "." &&
+		name !== ".." &&
+		!name.includes("/") &&
+		!name.includes("\\") &&
+		!name.includes("\0")
+	);
 }
 
 function sanitizeOptionalPath(value: unknown): string | undefined {

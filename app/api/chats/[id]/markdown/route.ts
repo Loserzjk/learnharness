@@ -10,7 +10,7 @@
  * the same engine (problem/conclude results render as tool blocks,
  * markers are invisible by the engine's law).
  */
-import { sessionMarkdown } from "@/src/core";
+import { sessionMarkdown, derivePaperDirectoryEntries } from "@/src/core";
 import { getChat } from "@/src/server";
 
 /** Filename-safe title (own module scope on purpose: tiny + pure). */
@@ -23,15 +23,35 @@ function slugify(title: string): string {
 	return slug.length > 0 ? slug : "session";
 }
 
-export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> }): Promise<Response> {
+export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }): Promise<Response> {
 	const { id } = await ctx.params;
 	const record = getChat(id);
 	if (!record) return Response.json({ error: "Unknown chat" }, { status: 404 });
-	const markdown = sessionMarkdown(record.messages, { title: record.title, anchors: false });
+	let markdown = sessionMarkdown(record.messages, { title: record.title, anchors: false });
+	let filename = slugify(record.title);
+	if (record.kind === "paper" && record.paper?.sectionMode === "threads") {
+		const entries = derivePaperDirectoryEntries(record.paper.outline, record.paper).filter((entry) => entry.clickable);
+		const requested = new URL(req.url).searchParams.get("sectionId");
+		const chosen = requested === null ? undefined : entries.find((entry) => entry.id === requested);
+		if (requested !== null && !chosen) return Response.json({ error: "Unknown paper section" }, { status: 404 });
+		if (chosen) filename += `-${slugify(chosen.id)}`;
+		const render = (entry: typeof entries[number], heading: string) => {
+			const body = sessionMarkdown(record.paper?.sections?.[entry.id]?.messages ?? [], { anchors: false });
+			return body.trim() ? `${heading} ${entry.title}\n\n${body}` : "";
+		};
+		const main = (chosen ? [chosen] : entries.filter((entry) => entry.kind !== "archived" && entry.kind !== "synthesis")).map((entry) => render(entry, "##")).filter(Boolean);
+		if (!chosen) {
+			const archived = entries.filter((entry) => entry.kind === "archived").map((entry) => render(entry, "###")).filter(Boolean);
+			if (archived.length) main.push(`## 已归档分节\n\n${archived.join("\n\n")}`);
+			const synthesis = entries.find((entry) => entry.kind === "synthesis");
+			if (synthesis) main.push(render(synthesis, "##"));
+		}
+		markdown = [`# ${record.title}`, ...main.filter(Boolean)].join("\n\n");
+	}
 	return new Response(markdown, {
 		headers: {
 			"content-type": "text/markdown; charset=utf-8",
-			"content-disposition": `attachment; filename="${slugify(record.title)}.md"`,
+			"content-disposition": `attachment; filename="${filename}.md"`,
 		},
 	});
 }

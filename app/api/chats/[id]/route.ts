@@ -1,5 +1,10 @@
-import { compactionInFlight, deleteChatSession, getChat, isTurnRunning, sessionCoverage, sessionCost, stores, turnFailure, type ChatDeleteMode, pluginQuestionAvailabilityOf, reconcilePluginQuestionCompatibility, type QuestionTypeResolver, getPluginQuestionTypeResolver, getPluginHost, pluginProblemAvailabilityOf, type ProblemTypeResolver } from "@/src/server";
-import { pendingPluginQuestionOf, activeProblemOf } from "@/src/core";
+import { compactionInFlight, deleteChatSession, getChat, getMineruPreparseManager, isTurnRunning, runningSectionId, sessionCoverage, sessionCost, stores, syncPaperSessionState, turnFailure, type ChatDeleteMode, pluginQuestionAvailabilityOf, reconcilePluginQuestionCompatibility, type QuestionTypeResolver, getPluginQuestionTypeResolver, getPluginHost, pluginProblemAvailabilityOf, type ProblemTypeResolver } from "@/src/server";
+import {
+	pendingPluginQuestionOf,
+	activeProblemOf,
+	isPaperSectionThreadsEnabled,
+	resolveActivePaperSectionId,
+} from "@/src/core";
 
 export async function GET(req: Request, { params }: { params: Promise<{ id: string }> }) {
 	const { id } = await params;
@@ -9,6 +14,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
 		return chat ? Response.json({ turns: chat.turns, pricing: sessionCost(chat) })
 			: Response.json({ error: "Not found" }, { status: 404 });
 	}
+	await syncPaperSessionState(id);
 	await reconcilePluginQuestionCompatibility(stores.chatStore, id);
 	let chat = getChat(id);
 	if (!chat) return Response.json({ error: "Not found" }, { status: 404 });
@@ -37,13 +43,30 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
 	// re-attach to a running turn; coverage is the chat view's ring meter.
 	// Snapshot bytes have a session-scoped endpoint; do not resend the whole image pool on every poll.
 	const { imageSnapshots: _imageSnapshots, ...record } = chat;
+	const isSectionedPaper = chat.kind === "paper" && isPaperSectionThreadsEnabled(chat.paper);
+	const resolvedActiveSectionId = isSectionedPaper ? resolveActivePaperSectionId(chat.paper) : undefined;
+	const effectivePaper =
+		isSectionedPaper && chat.paper
+			? { ...chat.paper, activeSectionId: resolvedActiveSectionId }
+			: chat.paper;
+	const effectiveMessages =
+		isSectionedPaper && resolvedActiveSectionId
+			? (chat.paper?.sections?.[resolvedActiveSectionId]?.messages ?? [])
+			: chat.messages;
+	const paperJob =
+		chat.kind === "paper" && chat.paper?.status === "parsing" && chat.paper.jobId
+			? getMineruPreparseManager().listJobs().find((j) => j.id === chat.paper!.jobId)
+			: undefined;
 	return Response.json({
 		...record,
-		messages: chat.messages,
+		...(effectivePaper ? { paper: effectivePaper } : {}),
+		messages: effectiveMessages,
+		...(paperJob ? { paperJob } : {}),
 		pluginQuestionAvailability: pluginQuestionAvailabilityOf(chat, questionResolver),
 		pluginProblemAvailability: pluginProblemAvailabilityOf(chat, problemResolver),
 		pricing: sessionCost(chat),
 		turnInFlight: isTurnRunning(id),
+		runningSectionId: runningSectionId(id) ?? null,
 		// Also reaches idle views that missed the failing turn's stream.
 		turnError: turnFailure(id),
 		compacting: compactionInFlight(id),

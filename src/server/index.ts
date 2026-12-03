@@ -5,6 +5,8 @@
  */
 
 export * from "./chat-handler.ts";
+export * from "./paper.ts";
+export * from "./paper-figures.ts";
 export * from "./events-stream.ts";
 export * from "./chats.ts";
 export * from "./graph.ts";
@@ -23,6 +25,7 @@ export {
 	type MineruPrepareResult,
 } from "../agent/subagents/mineru.ts";
 export * from "./mineru-preparse.ts";
+export { folderOpenerOverride, handleOpenMineruFolder, type FolderOpener } from "./mineru-open-folder.ts";
 export * from "./commit-positions.ts";
 export * from "./jobs.ts";
 export { prepareSubmissionImages, prepareSubmissionImageChannels } from "./submission-images.ts";
@@ -78,4 +81,5 @@ export { antigravityCliInstallationResponse } from "./antigravity-cli.ts";
 export * from "./custom-provider.ts";
 export { customProviderGet, customProviderMutation } from "./custom-provider-http.ts";
 
-export { codexCliInstallationResponse, codexCliStatusResponse, codexCliSettingsChanged } from "./codex-cli.ts";
+export { codexCliInstallationResponse, codexCliStatusResponse, codexCliSettingsChanged, readCodexCliStatus } from "./codex-cli.ts";
+export { listOfflineKits, resolveOfflineKitBundles } from "../visual-engine/kits.ts";

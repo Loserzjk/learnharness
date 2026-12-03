@@ -479,8 +479,10 @@ export async function runPdfReaderAgent(
 								: specNumbers(spec, RENDER_BATCH_CAP);
 						opts.onActivity?.(`pdf_render: ${spec} @${dpi}dpi`);
 
+						const originalSource = backend.kind === "mineru" && backend.prep.originalPath ? backend.prep.originalPath : pdfPath;
+
 						if (backend.isPdf) {
-							const pages = await headless.renderPdfPages(pdfPath, wanted, { dpi });
+							const pages = await headless.renderPdfPages(originalSource, wanted, { dpi });
 							const processed: { page: number; image: ProcessImageResult }[] = [];
 							for (const p of pages) {
 								const image = await processImage(p.png, "image/png", { resizeOptions: engine.model.inputLimits?.images?.resize });
@@ -504,8 +506,8 @@ export async function runPdfReaderAgent(
 									),
 								);
 							}
-						} else if (isMineruImagePath(pdfPath)) {
-							const raw = await fs.readFile(pdfPath, { signal: opts.abortSignal });
+						} else if (isMineruImagePath(originalSource)) {
+							const raw = await fs.readFile(originalSource, { signal: opts.abortSignal });
 							const mime = detectSupportedImageMimeType(raw) ?? "image/png";
 							const image = await processImage(raw, mime, { resizeOptions: engine.model.inputLimits?.images?.resize });
 							opts.abortSignal?.throwIfAborted();

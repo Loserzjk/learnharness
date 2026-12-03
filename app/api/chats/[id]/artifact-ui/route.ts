@@ -28,11 +28,19 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
 		return Response.json({ error: "input must be { messageId: string, inverted: boolean }" }, { status: 400 });
 	}
 
-	// Honesty: the target must actually be a demo/figure steer.
+	// Honesty: the target must actually be a demo/figure steer or inline visual toolResult.
 	const target = chat.messages.find((m) => m.id === input.messageId);
 	const details = target ? ((target as { details?: unknown }).details as Partial<SteerDetails> | undefined) : undefined;
-	if (!details || (details.kind !== "demo" && details.kind !== "visual")) {
-		return Response.json({ error: "No demo/figure steer with that message id" }, { status: 400 });
+	const isSteerArtifact = Boolean(details && (details.kind === "demo" || details.kind === "visual"));
+	const isInlineVisual = Boolean(
+		target &&
+			target.role === "toolResult" &&
+			target.toolName === "visual" &&
+			target.details &&
+			typeof target.details === "object",
+	);
+	if (!isSteerArtifact && !isInlineVisual) {
+		return Response.json({ error: "No demo/figure steer or visual result with that message id" }, { status: 400 });
 	}
 
 	const messages = setSteerUiInverted(chat.messages, input.messageId, input.inverted);

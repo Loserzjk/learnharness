@@ -204,19 +204,20 @@ describe("the practice agent", () => {
 		);
 	});
 
-	it("THE RARELY-NEEDED SET (owner round 10): jobs + map readers compose in when their roots are passed", () => {
+	it("THE RARELY-NEEDED SET (owner round 10) + visual/demo: jobs + map readers compose in and respect tool toggles", () => {
 		const jobs = { chatId: "c1", jobStore: null as never, spawn: (() => {}) as never, searchAvailable: () => false };
 		const graph = { chatStore: null as never, graphStore: null as never };
 		const tools = practiceTools({ ...ctxOf([]), jobs, graph });
-		// Both jobs remain available keylessly; the prober's two map
-		// readers stay behind their existing settings gate. Practice does
-		// not apply the teacher/prober user tool-toggle filter.
 		assert.deepEqual(
 			Object.keys(tools).sort(),
-			["conclude", "find", "grep", "list_propositions", "list_sessions", "ls", "pdf", "problem", "read", "research"],
+			["conclude", "demo", "find", "grep", "list_propositions", "list_sessions", "ls", "pdf", "problem", "read", "research", "visual"],
 		);
 		const withSearch = practiceTools({ ...ctxOf([]), jobs: { ...jobs, searchAvailable: () => true }, graph });
 		assert.ok(withSearch.research, "a live engine also keeps research");
+		const toggledOff = practiceTools({ ...ctxOf([]), jobs, graph }, undefined, { visual: false, demo: false });
+		assert.equal(toggledOff.visual, undefined, "visual respects tool toggle off");
+		assert.equal(toggledOff.demo, undefined, "demo respects tool toggle off");
+		assert.ok(toggledOff.problem && toggledOff.conclude, "core practice tools stay registered");
 	});
 
 	it("constructs with exactly the two practice tools", () => {
@@ -371,6 +372,14 @@ describe("practice prompt composition (own directory + the formatting appendix)"
 		assert.match(teacher, /never rush the repair/);
 		assert.match(teacher, /one and only pace/);
 		assert.match(teacher, /nothing to rush/, "the goal reiteration composes");
+	});
+
+	it("practice prompt permits visual/demo for hints & review while strictly forbidding spoilers during pose/pending-answer", () => {
+		const prompt = composeInstructions("practice");
+		assert.match(prompt, /\bvisual\b/);
+		assert.match(prompt, /\bdemo\b/);
+		assert.match(prompt, /spoiler|reveal.*modelSolution|model solution/i);
+		assert.match(prompt, /hint|intuition|review|pause/i);
 	});
 
 	it("the prober brackets the learner's edge without a rigid question sequence or forced miss", () => {

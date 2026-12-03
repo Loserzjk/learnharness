@@ -229,13 +229,20 @@ export interface DemoToolInput {
 	brief: string;
 }
 
+export const DEMO_KIT_IDS = ["elk", "mermaid", "echarts", "katex", "math-plot", "lh-visual-kit"] as const;
+export type DemoKitId = (typeof DEMO_KIT_IDS)[number];
+
 export interface DemoResult {
 	title: string;
-	/** Self-contained single-file HTML/JS document (sandboxed-iframe ready). */
+	/** Compact demo HTML/JS source (or full legacy single-file HTML for historical records). */
 	html: string;
 	/** The builder sub-agent headlessly executed the demo before delivery. */
 	tested: true;
 	notes?: string;
+	/** Declared offline kits to inline on demand (never persisted as library payloads). */
+	kits?: DemoKitId[];
+	/** True when the demo uses semantic --lh-* CSS vars and host theme sync. */
+	themeAware?: boolean;
 }
 
 export interface VisualToolInput {
@@ -249,11 +256,185 @@ export interface VisualToolInput {
 	pdf?: { path: string; page: number };
 }
 
+export type VisualNodeTone = "neutral" | "accent" | "muted" | "success" | "warn";
+
+export interface ElkVisualNode {
+	id: string;
+	label: string;
+	sublabel?: string;
+	tone?: VisualNodeTone;
+	children?: ElkVisualNode[];
+	width?: number;
+	height?: number;
+}
+
+export interface ElkVisualEdge {
+	id?: string;
+	from: string;
+	to: string;
+	label?: string;
+	style?: "solid" | "dashed";
+}
+
+export interface ElkVisualSpec {
+	kind: "elk";
+	title?: string;
+	direction?: "DOWN" | "RIGHT" | "UP" | "LEFT";
+	nodes: ElkVisualNode[];
+	edges?: ElkVisualEdge[];
+}
+
+export interface MermaidVisualSpec {
+	kind: "mermaid";
+	title?: string;
+	code: string;
+}
+
+export type EChartsChartKind = "bar" | "line" | "scatter" | "heatmap" | "errorbar" | "pie" | "radar";
+
+export interface EChartsVisualSeries {
+	name?: string;
+	type: "bar" | "line" | "scatter" | "heatmap" | "custom" | "pie" | "radar";
+	data: unknown[];
+	smooth?: boolean;
+	stack?: string;
+	areaStyle?: boolean;
+	/** Optional error intervals: [categoryIndexOrX, low, high] or symmetric +/- delta per datum. */
+	errorData?: Array<[number, number, number] | number>;
+}
+
+export interface EChartsAxisSpec {
+	name?: string;
+	type?: "category" | "value" | "log" | "time";
+	data?: Array<string | number>;
+	min?: number | "dataMin";
+	max?: number | "dataMax";
+}
+
+export interface EChartsVisualSpec {
+	kind: "echarts";
+	title?: string;
+	subtitle?: string;
+	chartType?: EChartsChartKind;
+	width?: number;
+	height?: number;
+	xAxis?: EChartsAxisSpec;
+	yAxis?: EChartsAxisSpec;
+	legend?: boolean;
+	tooltip?: boolean;
+	visualMap?: { min: number; max: number; text?: [string, string] };
+	series: EChartsVisualSeries[];
+	/** Optional advanced ECharts option fields (plain JSON only; no functions or external URLs). */
+	option?: Record<string, unknown>;
+}
+
+export interface MathExplicitCurve {
+	id?: string;
+	expr: string;
+	domain?: [number, number];
+	label?: string;
+	mathLabel?: string;
+	tone?: VisualNodeTone;
+	style?: "solid" | "dashed";
+}
+
+export interface MathParametricCurve {
+	id?: string;
+	xExpr: string;
+	yExpr: string;
+	tRange: [number, number];
+	label?: string;
+	mathLabel?: string;
+	tone?: VisualNodeTone;
+	style?: "solid" | "dashed";
+}
+
+export interface MathTangentSpec {
+	curveIndex?: number;
+	x0: number;
+	y0?: number;
+	slope?: number;
+	length?: number;
+	label?: string;
+	mathLabel?: string;
+	tone?: VisualNodeTone;
+}
+
+export interface MathShadedAreaSpec {
+	curveIndex?: number;
+	lowerCurveIndex?: number;
+	xRange: [number, number];
+	label?: string;
+	mathLabel?: string;
+	tone?: VisualNodeTone;
+}
+
+export interface MathVectorSpec {
+	from: [number, number];
+	to: [number, number];
+	label?: string;
+	mathLabel?: string;
+	tone?: VisualNodeTone;
+}
+
+export interface MathPointSpec {
+	x: number;
+	y: number;
+	label?: string;
+	mathLabel?: string;
+	tone?: VisualNodeTone;
+}
+
+export interface MathLabelSpec {
+	x: number;
+	y: number;
+	text?: string;
+	math?: string;
+	tone?: VisualNodeTone;
+}
+
+export interface MathVisualSpec {
+	kind: "math";
+	title?: string;
+	xRange: [number, number];
+	yRange: [number, number];
+	xLabel?: string;
+	yLabel?: string;
+	xMathLabel?: string;
+	yMathLabel?: string;
+	grid?: boolean;
+	equalAspect?: boolean;
+	width?: number;
+	height?: number;
+	curves?: MathExplicitCurve[];
+	parametricCurves?: MathParametricCurve[];
+	tangents?: MathTangentSpec[];
+	shadedAreas?: MathShadedAreaSpec[];
+	vectors?: MathVectorSpec[];
+	points?: MathPointSpec[];
+	labels?: MathLabelSpec[];
+}
+
+export type VisualDeclarativeSpec = ElkVisualSpec | MermaidVisualSpec | EChartsVisualSpec | MathVisualSpec;
+
+export interface VisualRenderMeta {
+	engine: "elk" | "mermaid" | "echarts" | "math" | "svg" | "annotation";
+	themeAware?: boolean;
+	width?: number;
+	height?: number;
+}
+
 export interface VisualResult {
-	/** Complete SVG markup (verified by the maker looking at the render).
+	/** Complete SVG markup (verified by the maker looking at the render, or compiled by the visual engine).
 	 *  Annotation SVGs retain a learner-image placeholder; image identifies the session snapshot. */
 	svg: string;
 	notes?: string;
+	/** Optional declarative spec for figures compiled deterministically by the visual engine. */
+	spec?: VisualDeclarativeSpec;
+	/** Optional rendering metadata (engine, theme awareness, intrinsic dimensions). */
+	renderMeta?: VisualRenderMeta;
+	/** Persisted card UI preferences for inline-delivered visual results. */
+	ui?: { inverted?: boolean };
 	/** Present when the figure annotates a learner image: its absolute
 	 *  path. Photos never invert, so the card hides the switch. From a PDF,
 	 *  path is the PDF, page is 1-based, and crop (page fractions from the
@@ -355,6 +536,10 @@ export function setSteerUiInverted(
 ): LhMessage[] {
 	return messages.map((m) => {
 		if (m.id !== messageId) return m;
+		if (m.role === "toolResult" && m.toolName === "visual" && m.details && typeof m.details === "object") {
+			const d = m.details as unknown as VisualResult;
+			return { ...m, details: { ...d, ui: { ...d.ui, inverted } } } as unknown as LhMessage;
+		}
 		const d = (m as LhMarkerMessage).details as Partial<SteerDetails> | undefined;
 		if (!d || (d.kind !== "demo" && d.kind !== "visual")) return m;
 		return { ...m, details: { ...d, ui: { ...d.ui, inverted } } } as LhMessage;
@@ -387,7 +572,7 @@ export function isSubagentFailure(
 }
 
 /** The model-facing text of a steer: what the result IS, what to do with it. */
-function steerText(kind: JobKind, result: JobResult): string {
+export function steerText(kind: JobKind, result: JobResult): string {
 	if (kind === "plugin") return (result as PluginBackgroundResult).text;
 	if (isSubagentFailure(kind, result)) {
 		if (kind === "research")

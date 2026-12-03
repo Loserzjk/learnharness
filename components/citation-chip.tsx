@@ -3,7 +3,7 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Pencil, Quote } from "lucide-react";
 import { MenuShell } from "./menu-shell";
-import { citationLabel, type TutorCitation } from "@/src/core";
+import { citationLabel, citationProvenanceLabel, type TutorCitation } from "@/src/core";
 import { useOptionalInteractionLayers } from "./interaction-layers";
 import { isInteractionScopeEligible } from "./plugin-input-focus";
 
@@ -29,8 +29,10 @@ export interface CitationChipProps {
 
 /** A sent quote, opened from its transcript chip. */
 export function CitationQuoteCard({ citation, onOpenSource }: { citation: TutorCitation; onOpenSource: () => void }) {
+	const provenance = citationProvenanceLabel(citation);
 	return (
 		<div className="flex flex-col gap-2">
+			{provenance ? <div data-testid="citation-card-provenance" className="font-mono text-xs text-muted-foreground">{provenance}</div> : null}
 			<blockquote className="max-h-64 overflow-y-auto whitespace-pre-wrap border-l-2 border-muted-foreground/30 pl-2 text-sm">{citation.text}</blockquote>
 			{citation.comment ? <p className="whitespace-pre-wrap text-sm">{citation.comment}</p> : null}
 			<button type="button" className="inline-flex items-center gap-1 self-start text-xs font-medium text-muted-foreground hover:text-foreground" onClick={onOpenSource}>
@@ -44,6 +46,7 @@ export function CitationChip({ citation, variant, contentEditable, source }: Cit
 	const actions = useContext(CitationActionsContext);
 	const controller = useOptionalInteractionLayers();
 	const label = citationLabel(citation);
+	const provenance = citationProvenanceLabel(citation);
 	const [cardOpen, setCardOpen] = useState(false);
 	const labelRef = useRef<HTMLButtonElement>(null);
 	const cardRef = useRef<HTMLDivElement>(null);
@@ -63,19 +66,24 @@ export function CitationChip({ citation, variant, contentEditable, source }: Cit
 		<span
 			data-testid="citation-chip"
 			contentEditable={contentEditable}
-			className="inline-flex max-w-[16em] items-center gap-1 rounded border bg-muted/50 px-1.5 py-0.5 align-middle text-sm"
+			className={`inline-flex ${provenance ? "max-w-[20em]" : "max-w-[16em]"} items-center gap-1 rounded border bg-muted/50 px-1.5 py-0.5 align-middle text-sm`}
 		>
 			<button
 				ref={labelRef}
 				type="button"
 				aria-label={variant === "composer" ? `View cited tutor text: ${label}` : `Quoted tutor text: ${label}`}
 				aria-expanded={variant === "transcript" ? cardOpen : undefined}
-				title={citation.text}
+				title={provenance ? `${provenance} — ${citation.text}` : citation.text}
 				className="inline-flex min-w-0 items-center gap-1 text-left"
 				onPointerDown={(event) => event.preventDefault()}
 				onClick={(event) => { if (variant === "composer") openSource(event.currentTarget); else setCardOpen((open) => !open); }}
 			>
 				<Quote aria-hidden="true" className="size-3.5 shrink-0" />
+				{provenance ? (
+					<span data-testid="citation-provenance" className="shrink-0 rounded bg-background/80 px-1 py-px font-mono text-[10px] text-muted-foreground">
+						{provenance}
+					</span>
+				) : null}
 				<span className="min-w-0 truncate">{label}</span>
 			</button>
 			{variant === "composer" ? (

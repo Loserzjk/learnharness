@@ -338,7 +338,7 @@ export const ROLE_SLOT: Readonly<Record<ModelRole, ModelSlotName>> = {
 	prober: "strong",
 	teacher: "strong",
 	researcher: "cheap",
-	demoBuilder: "cheap",
+	demoBuilder: "strong",
 	extractor: "cheap",
 	auditor: "cheap",
 	visualMaker: "vision",
@@ -396,6 +396,8 @@ export interface AgentSettings {
 	fileAccess?: FileAccessSettings;
 	/** Local MinerU document preprocessing settings (absent = enabled, tier standard, autoStartServer true). */
 	mineru?: MineruSettings;
+	/** Optional vision-model first-screen screenshot review for interactive demos (default false). */
+	demoVisionReview?: boolean;
 }
 
 /** Markdown-rendering knobs — the bare-bones set (owner decision). */
@@ -816,6 +818,9 @@ function sanitizeAgent(raw: Record<string, unknown>): AgentSettings {
 	if (raw.mineru !== undefined) {
 		const mineru = sanitizeMineruSettings(raw.mineru);
 		if (mineru !== undefined) out.mineru = mineru;
+	}
+	if (typeof raw.demoVisionReview === "boolean") {
+		out.demoVisionReview = raw.demoVisionReview;
 	}
 	return out;
 }

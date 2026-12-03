@@ -33,7 +33,15 @@ export function createCiteAction({ chatId, composer, openEditor }: {
 		onSelect: (capture) => {
 			const root = composer();
 			if (!root) return false;
-			const citation: TutorCitation = { version: 1, chatId, messageId: capture.messageId, ...capture.selector };
+			const citation: TutorCitation = {
+				version: 1,
+				chatId,
+				messageId: capture.messageId,
+				...capture.selector,
+				...(capture.sourceType === "paper" ? { sourceType: "paper" as const } : {}),
+				...(capture.paragraphIndex ? { paragraphIndex: capture.paragraphIndex } : {}),
+				...(capture.page ? { page: capture.page } : {}),
+			};
 			const link = serializeCitation(citation);
 			const detail: InsertCitationDetail = {
 				link,

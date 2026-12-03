@@ -3,8 +3,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIcon, BotIcon, FileScanIcon, FileTextIcon, PenToolIcon, PlayIcon, SearchIcon, SquareIcon, WaypointsIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
-import type { CallUsage, JobKind, JobRecord } from "@/src/core";
-import { isModelsRefusal, isProviderKeyRefusal, subscriptionLabel, subscriptionLabels } from "@/src/core";
+import type { CallUsage, JobKind, JobRecord, MineruProgress } from "@/src/core";
+import { formatMineruProgressLabel, isModelsRefusal, isProviderKeyRefusal, subscriptionLabel, subscriptionLabels } from "@/src/core";
 import { formatTokens, planCostLabel } from "@/components/usage-format";
 import { useServerEvent, useServerResync } from "@/components/server-events";
 
@@ -91,6 +91,7 @@ export interface FeedPreparse {
 	status: "queued" | "running";
 	source: "manual" | "auto";
 	activity: string;
+	progress?: MineruProgress;
 	startedAt: number;
 }
 
@@ -213,6 +214,7 @@ export interface ActivityBlob {
 	/** MinerU pre-parse state/tier when `process === "preparse"`. */
 	preparseStatus?: "queued" | "running";
 	preparseTier?: string;
+	preparseProgress?: MineruProgress;
 	title: string;
 	chatId?: string;
 	/** ms epoch — blobs order oldest-first and elapsed counts from it. */
@@ -311,11 +313,12 @@ export function toBlobs(feed: ActivityFeed): ActivityBlob[] {
 			process: "preparse",
 			preparseStatus: preparse.status,
 			preparseTier: preparse.tier,
+			preparseProgress: preparse.progress,
 			title: preparse.title,
 			startedAt: preparse.startedAt,
 			cost: null,
 			context: null,
-			activity: preparse.activity,
+			activity: preparse.progress ? formatMineruProgressLabel(preparse.progress) : preparse.activity,
 		});
 	}
 	blobs.sort((a, b) => a.startedAt - b.startedAt);
@@ -324,7 +327,8 @@ export function toBlobs(feed: ActivityFeed): ActivityBlob[] {
 
 /** Elapsed as a compact ticking string: 45s / 3m 04s / 1h 12m. */
 export function formatElapsed(ms: number): string {
-	const s = Math.max(0, Math.floor(ms / 1000));
+	if (!Number.isFinite(ms) || ms < 0) return "0s";
+	const s = Math.floor(ms / 1000);
 	if (s < 60) return `${s}s`;
 	const m = Math.floor(s / 60);
 	if (m < 60) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
@@ -502,6 +506,28 @@ function ActivityBlobRow({
 							</span>
 						) : (
 							<span className="block truncate text-muted-foreground/80">{label}</span>
+						)}
+						{blob.process === "preparse" && blob.preparseStatus === "running" && (
+							<span
+								role="progressbar"
+								data-testid="activity-preparse-progress"
+								aria-label={`${blob.title} pre-parse progress`}
+								aria-valuemin={0}
+								aria-valuemax={100}
+								{...(blob.preparseProgress?.percent !== undefined
+									? { "aria-valuenow": Math.max(0, Math.min(100, Math.round(blob.preparseProgress.percent))) }
+									: {})}
+								className="mt-1 block h-1 w-full overflow-hidden rounded-full bg-muted"
+							>
+								{blob.preparseProgress?.percent !== undefined ? (
+									<span
+										className="block h-full rounded-full bg-primary transition-[width] duration-300"
+										style={{ width: `${Math.max(0, Math.min(100, Math.round(blob.preparseProgress.percent)))}%` }}
+									/>
+								) : (
+									<span className="block h-full w-2/5 animate-pulse rounded-full bg-primary/70" />
+								)}
+							</span>
 						)}
 					</span>
 					<span className="flex shrink-0 items-center gap-2 tabular-nums text-muted-foreground">

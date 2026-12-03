@@ -477,6 +477,39 @@ describe("Practice settings API and effective prompt loading", () => {
 			} finally { promptOverrides.deleteOverride(segment); }
 		}
 	});
+
+	it("paper prompt segments load from src/agent/prompts/paper/, expose via /api/settings/prompts, and support overrides", async () => {
+		assert.equal(isValidSegmentPath("paper/00-base.md"), true);
+		assert.equal(isValidSegmentPath("paper/10-doctrine.md"), true);
+		const paperSegments = effectivePromptSegments("paper", {});
+		assert.ok(paperSegments.some((s) => s.path === "paper/00-base.md"));
+		assert.ok(paperSegments.some((s) => s.path === "paper/10-doctrine.md"));
+		assert.ok(paperSegments.some((s) => s.path === "shared/10-voice.md"));
+		assert.ok(paperSegments.some((s) => s.path === "shared/30-learner-files.md"));
+		assert.equal(paperSegments.some((s) => s.path === "system-prompt.md"), false, "paper has its own base");
+		assert.ok(allSegmentPaths().includes("paper/00-base.md"));
+
+		const view = await (await getPromptSegments()).json();
+		assert.ok(Array.isArray(view.paper) && view.paper.length >= 2);
+
+		const segment = "paper/10-doctrine.md";
+		const overrideText = "# Custom Paper Doctrine\n\nOverride active.";
+		const putRes = await putPromptText(
+			new Request(`http://test/api/settings/prompts/${segment}`, {
+				method: "PUT",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ text: overrideText }),
+			}),
+			{ params: Promise.resolve({ segment: segment.split("/") }) },
+		);
+		assert.equal(putRes.status, 200);
+		try {
+			const composed = teacherAgent.composeInstructions("paper", { [segment]: true });
+			assert.ok(composed.includes(overrideText));
+		} finally {
+			await deleteSegment(segment.split("/"));
+		}
+	});
 });
 
 describe("test isolation (the suite must never touch real user data)", () => {

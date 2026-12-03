@@ -146,7 +146,7 @@ describe("resolveSettings", () => {
 describe("the slot tier (BYOK, owner 2026-09-22)", () => {
 	it("slot alone re-tiers every role of its tier (no role overrides present)", () => {
 		const eff = resolveSettings({ version: 1, models: { cheap: { model: { provider: "zai", id: "glm-5.3-flash" } } } });
-		for (const role of ["researcher", "demoBuilder", "extractor", "auditor"] as const) {
+		for (const role of ["researcher", "extractor", "auditor"] as const) {
 			assert.deepEqual(
 				eff.agent.models[role],
 				{ provider: "zai", id: "glm-5.3-flash", thinkingLevel: undefined }, // level unset → default order
@@ -154,7 +154,48 @@ describe("the slot tier (BYOK, owner 2026-09-22)", () => {
 			);
 		}
 		// other tiers untouched (empty)
+		assert.equal(eff.agent.models.demoBuilder, undefined);
 		assert.equal(eff.agent.models.visualMaker, undefined);
+	});
+
+	it("demoBuilder routes to strong slot by default, visualMaker stays vision, and custom role overrides win", () => {
+		const eff = resolveSettings({
+			version: 1,
+			models: {
+				strong: { model: { provider: "anthropic", id: "claude-sonnet" }, thinkingLevel: "high" },
+				cheap: { model: { provider: "zai", id: "glm-5.3-flash" }, thinkingLevel: "low" },
+				vision: { model: { provider: "openai", id: "gpt-4o" }, thinkingLevel: "medium" },
+			},
+		});
+		assert.deepEqual(eff.agent.models.demoBuilder, {
+			provider: "anthropic",
+			id: "claude-sonnet",
+			thinkingLevel: "high",
+		});
+		assert.deepEqual(eff.agent.models.visualMaker, {
+			provider: "openai",
+			id: "gpt-4o",
+			thinkingLevel: "medium",
+		});
+
+		const overridden = resolveSettings({
+			version: 1,
+			models: {
+				strong: { model: { provider: "anthropic", id: "claude-sonnet" }, thinkingLevel: "high" },
+				cheap: { model: { provider: "zai", id: "glm-5.3-flash" } },
+				vision: { model: { provider: "openai", id: "gpt-4o" } },
+			},
+			agent: {
+				models: {
+					demoBuilder: { model: { provider: "openai", id: "gpt-5" }, thinkingLevel: "max" },
+				},
+			},
+		});
+		assert.deepEqual(overridden.agent.models.demoBuilder, {
+			provider: "openai",
+			id: "gpt-5",
+			thinkingLevel: "max",
+		});
 	});
 
 	it("role override still beats the slot; each field independent", () => {

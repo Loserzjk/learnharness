@@ -38,6 +38,8 @@ import {
 import { mdComponents } from "@/components/md-blocks";
 import { repairMathForDisplay, transformMathDelimiters } from "@/src/core";
 import { rehypeGluePunctuation } from "@/components/md-nobreak";
+import { rehypePaperInlineAnchors } from "@/components/paper-inline-anchors";
+import { usePaperWorkbench } from "@/components/paper-workbench-context";
 
 export type MessageProps = HTMLAttributes<HTMLDivElement> & {
   from: LhViewMessage["role"];
@@ -328,7 +330,9 @@ export const MessageBranchPage = ({
   );
 };
 
-export type MessageResponseProps = ComponentProps<typeof Streamdown>;
+export type MessageResponseProps = ComponentProps<typeof Streamdown> & {
+  paperAnchors?: boolean;
+};
 
 // Type-only version skew: @streamdown/code bundles shiki@3 types while
 // streamdown@2.5 expects shiki@4 types. Both work at runtime (each ships its
@@ -385,7 +389,8 @@ export const streamdownRehypePlugins = [
 ] as NonNullable<StreamdownProps["rehypePlugins"]>;
 
 export const MessageResponse = memo(
-  ({ className, children, ...props }: MessageResponseProps) => {
+  ({ className, children, paperAnchors = true, rehypePlugins: rehypePluginsProp, ...props }: MessageResponseProps) => {
+    const workbench = usePaperWorkbench();
     // Legacy backslash delimiters are converted in a single linear scan;
     // native dollar math passes through to Streamdown unchanged. Incomplete
     // legacy spans are left for a later render when their closer arrives.
@@ -393,6 +398,16 @@ export const MessageResponse = memo(
       typeof children === "string"
         ? transformMathDelimiters(children)
         : children;
+
+    const shownFigureKeys = workbench?.shownFigureKeys;
+    const rehypePlugins = useMemo(() => {
+      if (rehypePluginsProp) return rehypePluginsProp;
+      if (!workbench || !paperAnchors) return streamdownRehypePlugins;
+      return [
+        ...streamdownRehypePlugins,
+        [rehypePaperInlineAnchors, { shownFigureKeys }],
+      ] as NonNullable<StreamdownProps["rehypePlugins"]>;
+    }, [paperAnchors, rehypePluginsProp, shownFigureKeys, workbench]);
 
     return (
       <Streamdown
@@ -404,7 +419,7 @@ export const MessageResponse = memo(
         )}
         components={mdComponents}
         plugins={streamdownPlugins}
-        rehypePlugins={streamdownRehypePlugins}
+        rehypePlugins={rehypePlugins}
         remend={streamdownRemend}
         {...props}
       >
@@ -414,7 +429,8 @@ export const MessageResponse = memo(
   },
   (prevProps, nextProps) =>
     prevProps.children === nextProps.children &&
-    nextProps.isAnimating === prevProps.isAnimating
+    nextProps.isAnimating === prevProps.isAnimating &&
+    prevProps.paperAnchors === nextProps.paperAnchors
 );
 
 MessageResponse.displayName = "MessageResponse";
@@ -423,7 +439,7 @@ MessageResponse.displayName = "MessageResponse";
  * transform. Ordinary assistant/user prose keeps MessageResponse unchanged. */
 export function ToolContentResponse({ children, ...props }: MessageResponseProps) {
   return (
-    <MessageResponse {...props}>
+    <MessageResponse paperAnchors={false} {...props}>
       {typeof children === "string" ? repairMathForDisplay(children) : children}
     </MessageResponse>
   );

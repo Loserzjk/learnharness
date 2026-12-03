@@ -1,7 +1,7 @@
 /** Build app-owned packages only. Never installs into a learning-data profile. */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parsePluginManifest, PLUGIN_ID_PATTERN } from "../src/core/plugins.ts";
@@ -84,7 +84,54 @@ export function buildCorePlugins(root, { run = runNpm } = {}) {
 		console.log(`[core-plugins] built ${ids.join(", ")} into ${out}`);
 	} finally { if (exists(staged)) fs.rmSync(staged, { recursive: true, force: true }); }
 }
+function hashInputs(root) {
+	const hash = createHash("sha256");
+	const addFile = (rel, filename) => {
+		hash.update(rel).update("\0").update(fs.readFileSync(filename)).update("\0");
+	};
+	const walk = (dir, prefix) => {
+		for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, "en"))) {
+			if (entry.isSymbolicLink()) throw new Error(`Unsafe symlink in plugin source: ${path.join(dir, entry.name)}`);
+			const full = path.join(dir, entry.name), rel = `${prefix}/${entry.name}`;
+			if (entry.isDirectory()) {
+				if (/^(dist|data|core-plugin-data|node_modules|\.git)$/.test(entry.name)) continue;
+				walk(full, rel);
+			} else if (entry.isFile()) addFile(rel, full);
+		}
+	};
+	addFile("package.json", path.join(root, "package.json"));
+	addFile("core-plugins.json", path.join(root, "core-plugins.json"));
+	addFile("scripts/build-core-plugins.mjs", fileURLToPath(import.meta.url));
+	for (const id of readCoreCatalog(root)) walk(path.join(root, "plugins", id), `plugins/${id}`);
+	return hash.digest("hex");
+}
+
+export function buildCorePluginsIfNeeded(root, { force = false, run = runNpm } = {}) {
+	const stampPath = path.join(root, "dist", ".core-plugins-stamp.json");
+	const out = path.join(root, "core-plugins");
+	let fingerprint;
+	try {
+		fingerprint = hashInputs(root);
+		if (!force && exists(out) && exists(stampPath)) {
+			const saved = JSON.parse(fs.readFileSync(stampPath, "utf8"));
+			if (saved?.fingerprint === fingerprint) {
+				validateCorePackages(root, out);
+				console.log(`[core-plugins] up to date in ${out}`);
+				return false;
+			}
+		}
+	} catch (error) {
+		if (/^Unsafe /.test(error?.message ?? "")) throw error;
+	}
+	buildCorePlugins(root, { run });
+	if (fingerprint) {
+		fs.mkdirSync(path.dirname(stampPath), { recursive: true });
+		fs.writeFileSync(stampPath, JSON.stringify({ fingerprint }) + "\n");
+	}
+	return true;
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-	try { buildCorePlugins(path.resolve(import.meta.dirname, "..")); }
+	try { buildCorePluginsIfNeeded(path.resolve(import.meta.dirname, ".."), { force: process.argv.includes("--force") }); }
 	catch (error) { console.error("[core-plugins]", error); process.exitCode = 1; }
 }

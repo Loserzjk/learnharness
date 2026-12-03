@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { it } from "node:test";
 import { execFileSync } from "node:child_process";
-import { AUTHORING_DOCS, AUTHORING_EXAMPLES, AUTHORING_PROJECTS, buildPluginAuthoring, createAuthoringZip } from "../scripts/build-plugin-authoring.mjs";
+import { AUTHORING_DOCS, AUTHORING_EXAMPLES, AUTHORING_PROJECTS, buildPluginAuthoring, buildPluginAuthoringIfNeeded, createAuthoringZip } from "../scripts/build-plugin-authoring.mjs";
 import { markdownAnchors, markdownProse, seedAuthoringReferenceFixture } from "./helpers/plugin-authoring-fixture.ts";
 
 /** Independent bitwise CRC and ZIP reader, not the production encoder. */
@@ -202,3 +202,15 @@ it("ZIP writer refuses traversal, ambiguous paths and duplicate entries", () => 
 	assert.throws(() => createAuthoringZip([{ name: "learnharness-plugins/a", data: Buffer.from("a") }, { name: "learnharness-plugins/a", data: Buffer.from("b") }]), /Invalid/);
 	assert.equal(unzip(createAuthoringZip([{ name: "learnharness-plugins/é.md", data: Buffer.from("hello") }])).get("learnharness-plugins/é.md")!.toString(), "hello");
 });
+
+it("incremental authoring builder skips unchanged builds and rebuilds on doc changes or force", () => fixture(root => {
+	const first = buildPluginAuthoringIfNeeded({ root });
+	assert.equal("cached" in first && first.cached, false);
+	const second = buildPluginAuthoringIfNeeded({ root });
+	assert.equal("cached" in second && second.cached, true);
+	fs.appendFileSync(path.join(root, "docs", AUTHORING_DOCS[0]!), "\nupdated\n");
+	const third = buildPluginAuthoringIfNeeded({ root });
+	assert.equal("cached" in third && third.cached, false);
+	const forced = buildPluginAuthoringIfNeeded({ root, force: true });
+	assert.equal("cached" in forced && forced.cached, false);
+}));

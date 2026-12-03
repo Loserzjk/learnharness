@@ -13,8 +13,9 @@ import { createHash } from "node:crypto";
 import { PATHS } from "../../config.ts";
 import { emit } from "../core/events.ts";
 import type { ChatStore } from "../core/ports.ts";
-import type { ChatRecord, ChatSettings, ChatSummary, ExtractionRunUsage, ImageSnapshot, PlanTree, SideChatThread, TurnUsage } from "../core/contracts.ts";
+import type { ChatRecord, ChatSettings, ChatSummary, ExtractionRunUsage, ImageSnapshot, PaperSessionState, PlanTree, SideChatThread, TurnUsage } from "../core/contracts.ts";
 import { CURRENT_CHAT_VERSION } from "../core/contracts.ts";
+import type { PaperFigureIndex } from "../core/paper-figures.ts";
 import type { LhMessage } from "../core/native-messages.ts";
 import { activeProblemOf, danglingQuestionOf } from "../core/native-messages.ts";
 import { phaseAt3Lh } from "../core/phases.ts";
@@ -34,7 +35,7 @@ function chatFile(id: string): string {
  *  phase, busy, pendingQuestion) is already announced by turn-started /
  *  turn-settled, which the sidebar refetches on. Silence here is law,
  *  not oversight. */
-function createChat(title: string, kind?: "practice"): ChatRecord {
+function createChat(title: string, kind?: "practice" | "paper", paper?: PaperSessionState): ChatRecord {
 	const now = new Date().toISOString();
 	const record: ChatRecord = {
 		id: `chat_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 8)}`,
@@ -42,9 +43,10 @@ function createChat(title: string, kind?: "practice"): ChatRecord {
 		createdAt: now,
 		updatedAt: now,
 		messages: [],
-		// Practice sessions carry the marker; teach stays ABSENT (absence
+		// Practice/paper sessions carry the marker; teach stays ABSENT (absence
 		// reads as teach — pre-practice records never migrate).
-		...(kind === "practice" ? { kind: "practice" as const } : {}),
+		...(kind === "practice" || kind === "paper" ? { kind } : {}),
+		...(kind === "paper" && paper ? { paper } : {}),
 	};
 	fs.mkdirSync(PATHS.chats, { recursive: true });
 	writeChat(record);
@@ -86,12 +88,16 @@ function listChats(): ChatSummary[] {
 			.filter((f) => f.endsWith(".json"))
 			.map((f) => getChat(f.slice(0, -5)))
 			.filter((r): r is ChatRecord => r !== null)
-			.map(({ messages, tree, turns, extractions, imageSnapshots: _imageSnapshots, sideChats: _sideChats, ...summary }) => {
+			.map(({ messages, tree, paper, turns, extractions, imageSnapshots: _imageSnapshots, sideChats: _sideChats, ...summary }) => {
 				// Per-record isolation (Wave B): a record whose messages fail the
 				// projection (e.g. pre-Wave-B UIMessage-format scratch — the
 				// zero-back-compat wipe makes these "corrupt") must not blank the
 				// whole sidebar — same isolation getChat's per-file catch gives.
 				try {
+					const effectiveMessages =
+						paper?.sectionMode === "threads" && paper.sections
+							? Object.values(paper.sections).flatMap((s) => s.messages)
+							: messages;
 					return {
 						// turns and extractions stay out of the list payload (list =
 						// summaries; usage aggregates ride the full record, the picker
@@ -99,7 +105,8 @@ function listChats(): ChatSummary[] {
 						...summary,
 						// Normalized kind: absent record field reads as teach.
 						kind: summary.kind ?? "teach",
-						messageCount: messages.length,
+						...(paper ? { paperStatus: paper.status } : {}),
+						messageCount: effectiveMessages.length,
 						// Record-derived status for the session picker: phase from the
 						// transcript's explicit events (probe_done concluded / verdict
 						// accepted — docs/archive/probe-teach-split.md §4), pending question
@@ -107,12 +114,12 @@ function listChats(): ChatSummary[] {
 						// the NATIVE record (core/phases.ts phaseAt3Lh +
 						// native-messages.ts danglingQuestionOf). Liveness (busy) is
 						// NOT record-derived — the API route merges it (ChatListItem).
-						phase: phaseAt3Lh(messages),
-						pendingQuestion: danglingQuestionOf(messages) !== null,
+						phase: phaseAt3Lh(effectiveMessages),
+						pendingQuestion: danglingQuestionOf(effectiveMessages) !== null,
 						// Practice: a posed problem with no conclude (the sidebar's
 						// "Problem waiting"); false on teaching sessions, which
 						// have no problem tool.
-						pendingProblem: activeProblemOf(messages) !== null,
+						pendingProblem: activeProblemOf(effectiveMessages) !== null,
 					};
 				} catch (err) {
 					console.error(`[chat ${summary.id}] summary projection failed:`, err);
@@ -136,6 +143,29 @@ function saveMessages(id: string, messages: LhMessage[]): void {
 	// so input + updates commit together without mutating thread history.
 	record.messages = messages;
 	record.updatedAt = new Date().toISOString();
+	writeChat(record);
+}
+
+function saveSectionMessages(id: string, sectionId: string, messages: LhMessage[]): void {
+	const record = getChat(id);
+	if (!record) throw new Error(`Chat not found: ${id}`);
+	if (!record.paper) throw new Error(`Paper state missing on chat: ${id}`);
+	const now = new Date().toISOString();
+	const prevSections = record.paper.sections ?? {};
+	const existing = prevSections[sectionId];
+	record.paper = {
+		...record.paper,
+		sections: {
+			...prevSections,
+			[sectionId]: {
+				...(existing ?? { sectionId }),
+				sectionId,
+				messages,
+				updatedAt: now,
+			},
+		},
+	};
+	record.updatedAt = now;
 	writeChat(record);
 }
 
@@ -228,6 +258,39 @@ function saveTree(id: string, tree: PlanTree): void {
 	writeChat(record);
 }
 
+function savePaperState(id: string, paper: PaperSessionState): void {
+	const record = getChat(id);
+	if (!record) throw new Error(`Chat not found: ${id}`);
+	record.paper = paper;
+	writeChat(record);
+}
+
+function mergePaperTranslations(id: string, translations: Record<string, string>): Record<string, string> | null {
+	const record = getChat(id);
+	if (!record || !record.paper) return null;
+	const merged = { ...(record.paper.translations ?? {}), ...translations };
+	record.paper = { ...record.paper, translations: merged };
+	writeChat(record);
+	return merged;
+}
+
+function updatePaperFigureIndex(
+	id: string,
+	update: (current: PaperFigureIndex | undefined) => PaperFigureIndex | undefined,
+): PaperFigureIndex | null {
+	const record = getChat(id);
+	if (!record || !record.paper) return null;
+	const next = update(record.paper.figureIndex);
+	if (next) {
+		record.paper = { ...record.paper, figureIndex: next };
+	} else {
+		const { figureIndex: _removed, ...rest } = record.paper;
+		record.paper = rest;
+	}
+	writeChat(record);
+	return next ?? null;
+}
+
 /** Side-question threads (2026-11-02): one synchronous read-modify-write,
  *  so a concurrent turn's saveMessages (which re-reads the record) never
  *  loses a thread and a thread write never loses messages. Null when the
@@ -248,8 +311,12 @@ export const chatStore: ChatStore = {
 	getChat,
 	listChats,
 	saveMessages,
+	saveSectionMessages,
 	saveImageSnapshot,
 	saveTree,
+	savePaperState,
+	mergePaperTranslations,
+	updatePaperFigureIndex,
 	saveSettings,
 	renameChat,
 	deleteChat,

@@ -42,7 +42,7 @@ import {
 import { copyImmutableData, pendingPluginQuestionOf, pluginQuestionCallsOf } from "../src/core/index.ts";
 import { pluginQuestionOccurrenceKey, samePluginQuestionOccurrence, type PluginQuestionAnswerState, type PluginQuestionSnapshot, type PluginQuestionOccurrence } from "../src/core/index.ts";
 
-import type { PluginProblemSnapshot, PluginProblemSubmissionState } from "../src/core/index.ts";
+import type { PluginProblemSnapshot, PluginProblemSubmissionState, PaperSessionState } from "../src/core/index.ts";
 
 export interface PluginProblemAvailability { problemId: string; status: "available" | "unavailable" }
 export interface PluginProblemDraft { submission: PluginProblemSubmissionState; thinking: string }
@@ -50,9 +50,11 @@ export interface PluginQuestionAvailability { questionId: string; status: "avail
 export interface SessionRecordSnapshot {
 	pluginProblemAvailability?: PluginProblemAvailability;
 	messages: LhMessage[];
+	paper?: PaperSessionState;
 	turnError?: string;
 	pluginQuestionAvailability?: PluginQuestionAvailability;
 	turnInFlight?: boolean;
+	runningSectionId?: string | null;
 	turns?: TurnUsage[];
 	pricing?: SessionPricing;
 }
@@ -228,6 +230,8 @@ export interface SessionState {
 	reconciliation: "ready" | "syncing" | "failed";
 	pluginQuestionAvailability?: PluginQuestionAvailability;
 	error: { message: string } | null;
+	runningSectionId: string | null;
+	sectionConflict: { runningSectionId: string; message: string } | null;
 	/** Steers sent but not yet drained (composer steering, 2026-10-03):
 	 *  the queued indicator's truth. An entry dies when its id lands in
 	 *  the messages (the drain's verbatim events upsert the real card) —
@@ -274,6 +278,9 @@ export class SessionModel {
 	private readonly pollMs: number;
 	private readonly waitMaxMs: number;
 	private onReattachSettled?: () => void;
+	private activeSectionId: string | undefined = undefined;
+	private runningSectionIdValue: string | null = null;
+	private sectionConflictValue: { runningSectionId: string; message: string } | null = null;
 	/** The hook's re-render trigger (set by the adapter). */
 	onChange?: () => void;
 
@@ -392,6 +399,8 @@ export class SessionModel {
 			pluginQuestionAvailability: this.pluginQuestionAvailability,
 			pluginProblemAvailability: this.pluginProblemAvailability,
 			error: this.errorValue ?? providerError,
+			runningSectionId: this.runningSectionIdValue,
+			sectionConflict: this.sectionConflictValue,
 			steerQueue: this.steerQueueValue,
 		};
 	}
@@ -470,6 +479,11 @@ export class SessionModel {
 		// append/replace as applied canonical authority. No stale snapshot is queued.
 		if (mode !== "none" && this.imagePostOwner) return undefined;
 		if (mode === "replace" && !options.allowInFlight && (this.statusValue === "submitted" || this.statusValue === "streaming")) return undefined;
+		if (typeof record.runningSectionId === "string" && record.runningSectionId) {
+			this.runningSectionIdValue = record.runningSectionId;
+		} else if (record.runningSectionId === null || record.turnInFlight === false) {
+			this.runningSectionIdValue = null;
+		}
 		if (mode === "append") {
 			if (!this.appendMessages(record.messages, record.pluginQuestionAvailability, true, record.pluginProblemAvailability)) return undefined;
 			this.canonicalAcknowledged = Math.max(this.canonicalAcknowledged, ticket);
@@ -569,8 +583,54 @@ export class SessionModel {
 	 *  retry waits out the running turn and re-POSTs the SAME body. Plugin
 	 *  question answers are excluded: a busy refusal needs explicit retry,
 	 *  never an automatic second grading attempt. */
+	setActiveSectionId(sectionId: string | undefined): void {
+		this.activeSectionId = sectionId;
+	}
+
+	setRunningSectionId(sectionId: string | null): void {
+		if (this.runningSectionIdValue === sectionId) return;
+		this.runningSectionIdValue = sectionId;
+		this.onChange?.();
+	}
+
+	clearSectionConflict(): void {
+		if (!this.sectionConflictValue) return;
+		this.sectionConflictValue = null;
+		this.onChange?.();
+	}
+
+	switchSectionMessages(sectionId: string, messages: LhMessage[]): void {
+		const previousSectionId = this.activeSectionId;
+		this.activeSectionId = sectionId;
+		this.sectionConflictValue = null;
+		if (
+			previousSectionId !== sectionId &&
+			this.consumeAbort &&
+			this.runningSectionIdValue &&
+			this.runningSectionIdValue !== sectionId
+		) {
+			// Non-blocking section switch: detach this view's SSE reader without
+			// aborting the background server turn on `runningSectionIdValue`.
+			this.consumeAbort.abort();
+			this.consumeAbort = null;
+			this.streamingIds = new Set();
+			this.streamingMessageId = null;
+			this.executions = new Map();
+			this.statusValue = "ready";
+			this.readyRef = this.reconciliationValue === "ready";
+		}
+		this.replaceMessages(messages);
+		if (this.runningSectionIdValue === sectionId && !this.consumeAbort) {
+			void this.resumeStream(true);
+		}
+	}
+
 	async postInputEvent(input: ChatInput, signal?: AbortSignal, onPostPending?: (pending: boolean) => void): Promise<Response> {
-		const body = JSON.stringify({ chatId: this.chatId, input });
+		const body = JSON.stringify({
+			chatId: this.chatId,
+			input,
+			...(this.activeSectionId ? { sectionId: this.activeSectionId } : {}),
+		});
 		const init: RequestInit = {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
@@ -586,6 +646,12 @@ export class SessionModel {
 		if (input.type === "plugin-question-answer" || input.type === "plugin-problem-submission") return response;
 		let waited = 0;
 		while (response.status === 409) {
+			if (this.activeSectionId) {
+				const conflictBody = (await response.clone().json().catch(() => null)) as { runningSectionId?: unknown } | null;
+				if (typeof conflictBody?.runningSectionId === "string" && conflictBody.runningSectionId !== this.activeSectionId) {
+					return response;
+				}
+			}
 			await response.body?.cancel().catch(() => {});
 			if (signal?.aborted || waited >= this.waitMaxMs) return response;
 			await delay(this.pollMs, signal);
@@ -607,6 +673,13 @@ export class SessionModel {
 	 * provider-connect gap (owner, optimistic round 3, 2026-10-02).
 	 */
 	applyWireEvent(event: Record<string, unknown>): boolean {
+		if (event.type === "turn-meta") {
+			if (typeof event.runningSectionId === "string" && event.runningSectionId) {
+				this.runningSectionIdValue = event.runningSectionId;
+				this.onChange?.();
+			}
+			return false;
+		}
 		if (event.type === "error") {
 			// Loop-level failure (agent.continue threw outside the stream) —
 			// raw text (owner ruling, Wave D): the banner shows exactly this.
@@ -763,6 +836,7 @@ export class SessionModel {
 				this.streamingIds = new Set();
 				this.executions = new Map();
 				if (sawDone) {
+					this.runningSectionIdValue = null;
 					// Do not expose live annotations as canonical editor authority.
 					await this.reconcile();
 					if (this.consumeAbort === controller && this.statusValue !== "error") this.setStatus("ready");
@@ -985,6 +1059,23 @@ export class SessionModel {
 			}
 			if (res.status === 409) {
 				settleDelivery();
+				if (this.activeSectionId) {
+					const conflictBody = (await res.json().catch(() => null)) as { runningSectionId?: unknown } | null;
+					if (typeof conflictBody?.runningSectionId === "string" && conflictBody.runningSectionId) {
+						const ids = new Set(optimistic.map((m) => m.id));
+						this.mutate(() => {
+							this.tail = this.tail.filter((m) => !ids.has(m.id));
+							this.runningSectionIdValue = conflictBody.runningSectionId as string;
+							this.sectionConflictValue = {
+								runningSectionId: conflictBody.runningSectionId as string,
+								message: "另一分节正在后台生成中，请等待完成或跳回查看。",
+							};
+						});
+						if (this.consumeAbort === controller) this.consumeAbort = null;
+						this.setStatus("ready");
+						return false;
+					}
+				}
 				throw new Error("A turn is already running — try again in a moment.");
 			}
 			if (!res.ok) {
@@ -1002,6 +1093,10 @@ export class SessionModel {
 				throw new Error(message);
 			}
 			accepted = true;
+			this.sectionConflictValue = null;
+			if (this.activeSectionId && !this.runningSectionIdValue) {
+				this.runningSectionIdValue = this.activeSectionId;
+			}
 			// Acceptance fences reads belonging to THIS action, but a delayed
 			// detached POST cannot invalidate a replacement stream's terminal GET.
 			if (this.latestRequest === controller) this.invalidateCanonicalReads();

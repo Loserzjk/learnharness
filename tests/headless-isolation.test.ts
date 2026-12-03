@@ -55,10 +55,8 @@ function fakePage(opts: { url?: string; setContentError?: Error; resetError?: Er
 }
 
 describe("isolated page request filter", () => {
-	it("allows web, data, blob and about URLs", () => {
+	it("allows offline data, blob and about URLs", () => {
 		for (const url of [
-			"https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js",
-			"http://example.com/x.js",
 			"data:image/png;base64,AAAA",
 			"blob:null/1b4e28ba-2fa1-11d2-883f-0016d3cca427",
 			"about:blank",
@@ -67,8 +65,11 @@ describe("isolated page request filter", () => {
 		}
 	});
 
-	it("rejects file and browser-internal URLs, whatever their case", () => {
+	it("rejects external http/https, file, and browser-internal URLs, whatever their case", () => {
 		for (const url of [
+			"https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js",
+			"http://example.com/x.js",
+			"HTTPS://cdn.example.com/lib.js",
 			"file:///etc/passwd",
 			"FILE:///Users/someone/.ssh/id_ed25519",
 			"file://localhost/C:/Users/someone/auth.json",
@@ -83,12 +84,13 @@ describe("isolated page request filter", () => {
 });
 
 describe("loadIsolatedPage", () => {
-	it("writes the markup into about:blank with the filter on, never navigating to a file", async () => {
+	it("writes the markup into about:blank with the filter on, never navigating to a file or allowing external http(s)", async () => {
 		const fake = fakePage();
 		const cleanup = await loadIsolatedPage(fake.page, "<p>demo</p>");
 		assert.deepEqual(fake.calls, ["on request", "interception true", "setContent <p>demo</p> load"]);
 		assert.ok(!fake.calls.some((call) => call.includes("file:")));
-		assert.deepEqual(fake.request("https://cdn.example/lib.js"), ["continue"]);
+		assert.deepEqual(fake.request("https://cdn.example/lib.js"), ["abort accessdenied"]);
+		assert.deepEqual(fake.request("data:text/plain,hi"), ["continue"]);
 		assert.deepEqual(fake.request("file:///etc/passwd"), ["abort accessdenied"]);
 		await cleanup();
 	});

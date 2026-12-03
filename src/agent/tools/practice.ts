@@ -24,6 +24,8 @@ import { findTool } from "./find.ts";
 import { grepTool } from "./grep.ts";
 import { jobTools, type JobToolContext } from "./jobs.ts";
 import { proberGraphTools, type GraphToolContext } from "./graph.ts";
+import { filterEnabledTools, type EnabledTools } from "../../core/pending.ts";
+import { withoutMechanics } from "../tools.ts";
 import { activeProblemOf } from "../../core/native-messages.ts";
 import type { LhMessage } from "../../core/native-messages.ts";
 import { concludeResult, invalidInputResult, problemResult } from "../tool-execute.ts";
@@ -191,29 +193,36 @@ export function concludeTool(gate: PracticeGate): AgentTool<typeof concludeInput
 }
 
 /** The practice toolset (the practice agent's whole registry). */
-export function practiceTools(ctx: PracticeToolContext, gate: PracticeGate = createPracticeGate(ctx)): Record<string, AgentTool<any>> {
+export function practiceTools(
+	ctx: PracticeToolContext,
+	gate: PracticeGate = createPracticeGate(ctx),
+	enabled?: EnabledTools,
+): Record<string, AgentTool<any>> {
 	// ONE gate per turn, shared by native/plugin poses and conclude.
 	// THE RARELY-NEEDED SET (owner round 10): read/ls/find/grep over the
 	// learner's files (always — the same read-only set the teacher and
-	// prober carry), the research + pdf jobs (available without search
-	// keys; demo/visual stay teach-only), and
-	// the prober's map readers when the settings gate opened. None are
-	// toggle-filtered: problem/conclude are the session; these are
-	// exceptions the doctrine says to reach for rarely.
+	// prober carry), the research, pdf, visual, and demo jobs (visual/demo
+	// follow Settings tool toggles via filterEnabledTools), and
+	// the prober's map readers when the settings gate opened.
 	const jobs = ctx.jobs ? jobTools(ctx.jobs) : null;
 	// healToolRecord (owner, 2026-10-09 — the whitehead generalization):
 	// the standard argument heal over the WHOLE registry. problem/conclude
 	// keep their own (target-normalizing) prepareArguments as the composed
 	// inner pass; the double heal is idempotent by construction.
-	return healToolRecord({
-		problem: problemTool(gate, ctx.graphNodes),
-		conclude: concludeTool(gate),
-		read: readTool,
-		ls: lsTool,
-		find: findTool,
-		grep: grepTool,
-		...(jobs?.research ? { research: jobs.research } : {}),
-		...(jobs ? { pdf: jobs.pdf! } : {}),
-		...(ctx.graph ? proberGraphTools(ctx.graph) : {}),
-	});
+	return healToolRecord(
+		filterEnabledTools(
+			{
+				problem: problemTool(gate, ctx.graphNodes),
+				conclude: concludeTool(gate),
+				read: readTool,
+				ls: lsTool,
+				find: findTool,
+				grep: grepTool,
+				...(jobs?.research ? { research: jobs.research } : {}),
+				...(jobs ? { demo: jobs.demo!, visual: jobs.visual!, pdf: jobs.pdf! } : {}),
+				...(ctx.graph ? proberGraphTools(ctx.graph) : {}),
+			},
+			withoutMechanics(enabled),
+		),
+	);
 }

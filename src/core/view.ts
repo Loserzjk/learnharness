@@ -260,7 +260,7 @@ export function projectView(messages: readonly LhMessage[], live?: LiveTurnState
 					const part = toolPartOf(block, live, streamingMessage);
 					const pluginProblem = pluginProblemForCall(messages, { messageId: m.id, contentIndex, toolCallId: block.id, toolName: block.name });
 					if (pluginProblem) { part.pluginProblem = pluginProblem; part.input = pluginProblem.input; }
-					if ((QUESTION_TOOLS as readonly string[]).includes(block.name)) {
+					if ((QUESTION_TOOLS as readonly string[]).includes(block.name) || block.name === "paper_bilingual_excerpt") {
 						part.sourceMessageId = m.id;
 						part.sourceContentIndex = contentIndex;
 					}
@@ -401,6 +401,9 @@ function applyResultTo(part: LhViewPart | undefined, result: ToolResultMessage):
 			return;
 		}
 		applyResult(part, result);
+		if (part.type === "tool-visual" && !part.sourceMessageId && "id" in result && typeof (result as { id?: unknown }).id === "string") {
+			part.sourceMessageId = (result as { id: string }).id;
+		}
 	}
 	// A result with no visible part (e.g. a call whose assistant message
 	// rendered nothing) is dropped from the view — the record keeps it.
@@ -485,6 +488,22 @@ function projectMarker(marker: LhMarkerMessage, out: LhViewMessage[]): void {
 				id: marker.id,
 				role: "user",
 				parts: [{ type: "data-practice-next", id: `pn_${marker.id}`, data: null }],
+			});
+			return;
+		}
+		case "paper-jump": {
+			out.push({
+				id: marker.id,
+				role: "user",
+				parts: [{ type: "data-paper-jump", id: `pj_${marker.id}`, data: marker.details }],
+			});
+			return;
+		}
+		case "paper-continue": {
+			out.push({
+				id: marker.id,
+				role: "user",
+				parts: [{ type: "data-paper-continue", id: `pc_${marker.id}`, data: null }],
 			});
 			return;
 		}

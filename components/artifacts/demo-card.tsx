@@ -1,55 +1,43 @@
 "use client";
 
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
-import { DownloadIcon } from "lucide-react";
+import { DownloadIcon, MaximizeIcon, RotateCcwIcon } from "lucide-react";
 import { Toggle } from "@/components/settings/controls";
 import { InvertDiscIcon } from "@/components/artifacts/invert-disc";
 import { ChatActionsContext } from "@/components/chat";
 import { downloadFile, slugFilename } from "@/components/artifacts/download";
 import { DispatchCard } from "@/components/artifacts/dispatch-card";
-import type { ArtifactPartProps, DemoResult } from "@/src/core";
+import { useDemoThemeSync } from "@/components/artifacts/use-demo-theme-sync";
+import { useSessionMermaid } from "@/components/session-overlay";
+import {
+	assembleDemoDocument,
+	DEMO_BRIDGE_SCRIPT,
+	normalizeDemoKits,
+	type ArtifactPartProps,
+	type DemoKitId,
+	type DemoKitPayload,
+	type DemoResult,
+	type RenderedMode,
+	type VisualThemePalette,
+} from "@/src/core";
 
-/**
- * Demo artifact card (W6): while the part is input-available, a job activity
- * card (the chat view's jobs feed — the job-card idiom); when output-available, the demo
- * runs in a SANDBOXED iframe (sandbox="allow-scripts", no allow-same-origin →
- * no access to app storage/cookies/DOM).
- *
- * The bridge script (contracts.ts "Demo iframe bridge") is auto-injected into
- * every demo by buildDemoSrcDoc — never the model's job: ResizeObserver →
- * postMessage {type:"demo-resize",height} (parent sizes the iframe) and
- * window.onerror → {type:"demo-error",message} (error chip on the card, with
- * a "Send to teacher" button that feeds the error back into the lesson — the
- * fix loop).
- *
- * Bridge message handling is a pure function (reduceDemoBridgeState) so
- * tests cover it without a DOM.
- */
+export { DEMO_BRIDGE_SCRIPT };
 
-// ─── bridge injection + message handling (pure, testable) ───────────────────
-
-export const DEMO_BRIDGE_SCRIPT = `<script>(function(){
-var send=function(m){try{parent.postMessage(m,"*")}catch(e){}};
-var post=function(){
-var b=document.body;
-if(!b){send({type:"demo-resize",height:document.documentElement.scrollHeight});return}
-var h=Math.max(b.scrollHeight,b.getBoundingClientRect().height);
-var cs=getComputedStyle(b);
-h+=(parseFloat(cs.marginTop)||0)+(parseFloat(cs.marginBottom)||0);
-send({type:"demo-resize",height:Math.ceil(h)})
-};
-if(typeof ResizeObserver!=="undefined"){new ResizeObserver(post).observe(document.documentElement)}
-window.addEventListener("resize",post);
-window.addEventListener("load",post);
-window.addEventListener("error",function(e){send({type:"demo-error",message:e.message||String(e)})});
-setTimeout(post,50);
-setTimeout(post,400);
-})();</script>`;
-
-/** Inject the bridge before </body> (or at the end of a body-less document). */
-export function buildDemoSrcDoc(html: string): string {
-	if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, `${DEMO_BRIDGE_SCRIPT}</body>`);
-	return `${html}${DEMO_BRIDGE_SCRIPT}`;
+/** Inject the bridge, offline CSP, and any declared kits into a demo HTML document. */
+export function buildDemoSrcDoc(
+	html: string,
+	opts?: {
+		kits?: readonly DemoKitId[];
+		kitBundles?: Partial<Record<DemoKitId, DemoKitPayload>>;
+		initialTheme?: { mode: RenderedMode; palette: VisualThemePalette };
+	},
+): string {
+	return assembleDemoDocument({
+		html,
+		kits: opts?.kits,
+		kitBundles: opts?.kitBundles,
+		initialTheme: opts?.initialTheme,
+	});
 }
 
 export interface DemoBridgeState {
@@ -91,6 +79,24 @@ export function DemoCard({ part }: ArtifactPartProps) {
 /** The demo artifact — exported: the steer card renders the delivered
  *  result. `messageId` + `initialInverted` carry the PERSISTED invert
  *  switch (details.ui.inverted via the artifact-ui route, owner 2026-10-07). */
+const HEAVY_CLIENT_KITS = new Set<DemoKitId>(["elk", "mermaid", "echarts", "katex"]);
+const clientKitCache = new Map<DemoKitId, DemoKitPayload>();
+
+function readCachedBundles(kits: readonly DemoKitId[]): {
+	bundles: Partial<Record<DemoKitId, DemoKitPayload>>;
+	missing: DemoKitId[];
+} {
+	const bundles: Partial<Record<DemoKitId, DemoKitPayload>> = {};
+	const missing: DemoKitId[] = [];
+	for (const id of kits) {
+		if (!HEAVY_CLIENT_KITS.has(id)) continue;
+		const hit = clientKitCache.get(id);
+		if (hit) bundles[id] = hit;
+		else missing.push(id);
+	}
+	return { bundles, missing };
+}
+
 export function DemoOutputCard({
 	output,
 	messageId,
@@ -121,31 +127,98 @@ export function DemoOutputCard({
 		);
 	}
 	return (
-		<DemoFrame title={result.title} html={result.html} messageId={messageId} initialInverted={initialInverted} />
+		<DemoFrame
+			title={result.title}
+			html={result.html}
+			kits={result.kits}
+			themeAware={result.themeAware}
+			messageId={messageId}
+			initialInverted={initialInverted}
+		/>
 	);
 }
 
 function DemoFrame({
 	title,
 	html,
+	kits,
+	themeAware: themeAwareProp,
 	messageId,
 	initialInverted = false,
 }: {
 	title: string;
 	html: string;
+	kits?: readonly DemoKitId[];
+	themeAware?: boolean;
 	messageId?: string;
 	initialInverted?: boolean;
 }) {
 	const actions = useContext(ChatActionsContext);
+	const overlay = useSessionMermaid();
+
 	const iframeRef = useRef<HTMLIFrameElement | null>(null);
 	const [state, setState] = useState<DemoBridgeState>(INITIAL_DEMO_BRIDGE_STATE);
-	// Brightness inversion (owner, 2026-10-07): the switch state PERSISTS on
-	// the steer record (details.ui.inverted) — seeded here, written through
-	// the silent artifact-ui route on toggle. Without a chat page (tests,
-	// previews) the toggle stays local-only. The filter rides the iframe
-	// element, which carries the card's white backing, so one filter flips
-	// page + content together while hue-rotate(180deg) undoes invert's hue
-	// flip.
+	const [resetKey, setResetKey] = useState(0);
+
+	const declaredKits = useMemo(() => normalizeDemoKits(kits), [kits]);
+	const themeAware = Boolean(themeAwareProp) || declaredKits.includes("lh-visual-kit");
+
+	const [kitState, setKitState] = useState<{
+		bundles: Partial<Record<DemoKitId, DemoKitPayload>>;
+		ready: boolean;
+		error: string | null;
+	}>(() => {
+		const { bundles, missing } = readCachedBundles(declaredKits);
+		return { bundles, ready: missing.length === 0, error: null };
+	});
+
+	const { resolvedMode, palette, syncThemeToIframe } = useDemoThemeSync(iframeRef, resetKey, kitState.ready);
+	const initialThemeRef = useRef({ mode: resolvedMode, palette });
+
+	useEffect(() => {
+		const { bundles, missing } = readCachedBundles(declaredKits);
+		if (missing.length === 0) {
+			setKitState({ bundles, ready: true, error: null });
+			return;
+		}
+		if (typeof fetch !== "function") {
+			setKitState({ bundles, ready: true, error: null });
+			return;
+		}
+		let cancelled = false;
+		setKitState({ bundles, ready: false, error: null });
+		fetch(`/api/visual-kits?kits=${encodeURIComponent(missing.join(","))}`)
+			.then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+			.then((data: { bundles?: Partial<Record<DemoKitId, DemoKitPayload>> }) => {
+				if (data.bundles) {
+					for (const [k, v] of Object.entries(data.bundles)) {
+						if (v) clientKitCache.set(k as DemoKitId, v);
+					}
+				}
+				if (!cancelled) {
+					const next = readCachedBundles(declaredKits);
+					if (next.missing.length > 0) {
+						setKitState({
+							bundles: next.bundles,
+							ready: false,
+							error: `Missing offline visual kit(s): ${next.missing.join(", ")}`,
+						});
+					} else {
+						setKitState({ bundles: next.bundles, ready: true, error: null });
+					}
+				}
+			})
+			.catch((err: unknown) => {
+				if (!cancelled) {
+					const msg = err instanceof Error && err.message ? err.message : "Failed to load offline visual kits.";
+					setKitState({ bundles, ready: false, error: msg });
+				}
+			});
+		return () => {
+			cancelled = true;
+		};
+	}, [declaredKits]);
+
 	const [inverted, setInverted] = useState(initialInverted);
 	const toggleInverted = (next: boolean) => {
 		setInverted(next);
@@ -156,7 +229,21 @@ function DemoFrame({
 			body: JSON.stringify({ input: { messageId, inverted: next } }),
 		}).catch(() => {});
 	};
-	const srcDoc = useMemo(() => buildDemoSrcDoc(html), [html]);
+
+	const srcDoc = useMemo(
+		() =>
+			buildDemoSrcDoc(html, {
+				kits: declaredKits,
+				kitBundles: kitState.bundles,
+				initialTheme: initialThemeRef.current,
+			}),
+		[html, declaredKits, kitState.bundles],
+	);
+
+	const handleReset = () => {
+		setState(INITIAL_DEMO_BRIDGE_STATE);
+		setResetKey((k) => k + 1);
+	};
 
 	useEffect(() => {
 		const onMessage = (event: MessageEvent) => {
@@ -171,9 +258,6 @@ function DemoFrame({
 
 	return (
 		<div className="rounded-xl border bg-card p-4 text-card-foreground" data-testid="demo-card">
-			{/* Caption header (owner, 2026-10-07): kind label + title in the
-			   label's size/tracking (title normal-case, foreground) — the
-			   figure card's grammar plus a name. Switch + download far right. */}
 			<div className="flex items-center justify-between gap-2">
 				<div className="flex min-w-0 items-baseline gap-2">
 					<span className="shrink-0 text-xs font-medium uppercase tracking-wide text-muted-foreground">
@@ -182,23 +266,60 @@ function DemoFrame({
 					<span className="truncate text-xs font-medium tracking-wide text-foreground">{title}</span>
 				</div>
 				<div className="flex shrink-0 items-center gap-1.5">
-					<Toggle
-						checked={inverted}
-						onChange={toggleInverted}
-						label="Invert demo brightness"
-						title="Invert colors"
-						discIcon={<InvertDiscIcon className="size-3" />}
-					/>
+					{!themeAware && (
+						<Toggle
+							checked={inverted}
+							onChange={toggleInverted}
+							label="Invert demo brightness"
+							title="Invert colors"
+							discIcon={<InvertDiscIcon className="size-3" />}
+						/>
+					)}
+					<button
+						type="button"
+						aria-label="Reset demo"
+						title="Reset initial state"
+						onClick={handleReset}
+						data-testid="demo-reset"
+						className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+					>
+						<RotateCcwIcon className="size-3.5" />
+					</button>
 					<button
 						type="button"
 						aria-label="Download demo as HTML"
-						title="Download as HTML"
-						onClick={() => downloadFile(`${slugFilename(title)}.html`, html, "text/html")}
+						title="Download offline HTML"
+						disabled={!kitState.ready}
+						onClick={() => {
+							if (!kitState.ready) return;
+							downloadFile(`${slugFilename(title)}.html`, srcDoc, "text/html");
+						}}
 						data-testid="demo-download"
-						className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+						className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
 					>
 						<DownloadIcon className="size-3.5" />
 					</button>
+					{overlay?.openDemo && (
+						<button
+							type="button"
+							aria-label="Open demo fullscreen"
+							title="Open fullscreen"
+							disabled={!kitState.ready}
+							onClick={() => {
+								if (!kitState.ready) return;
+								overlay.openDemo?.({
+									title,
+									srcDoc,
+									themeAware,
+									inverted: !themeAware && inverted,
+								});
+							}}
+							data-testid="demo-open"
+							className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
+						>
+							<MaximizeIcon className="size-3.5" />
+						</button>
+					)}
 				</div>
 			</div>
 			{state.error && (
@@ -208,30 +329,45 @@ function DemoFrame({
 					onSend={actions ? () => actions.sendText(`The demo "${title}" threw an error: ${state.error}`) : undefined}
 				/>
 			)}
-			<iframe
-				ref={iframeRef}
-				title={title}
-				// allow-scripts ONLY — no allow-same-origin: the demo can run code
-				// but never touch the app's storage, cookies, or DOM.
-				sandbox="allow-scripts"
-				srcDoc={srcDoc}
-				// scrolling OFF (owner, 2026-10-07): the bridge auto-sizes the
-				// iframe to its content, so an internal scrollbar can only appear
-				// before the first resize lands — and a scrollable iframe TRAPS
-				// the wheel (session scrolling stalls over the demo). With
-				// scrolling disabled the wheel chains straight to the session.
-				scrolling="no"
-				className="mt-2 w-full rounded-lg border bg-white"
-				// content-box: the bridge reports the CONTENT height — with the
-				// preflight's border-box the 2px border would eat into it and clip
-				// the bottom of the demo (smoke finding, 2026-10-07).
-				style={{
-					height: state.height ?? 360,
-					boxSizing: "content-box",
-					filter: inverted ? "invert(1) hue-rotate(180deg)" : undefined,
-				}}
-				data-testid="demo-iframe"
-			/>
+			{kitState.ready ? (
+				<iframe
+					key={resetKey}
+					ref={iframeRef}
+					title={title}
+					// allow-scripts ONLY — no allow-same-origin: the demo can run code
+					// but never touch the app's storage, cookies, or DOM.
+					sandbox="allow-scripts"
+					srcDoc={srcDoc}
+					onLoad={syncThemeToIframe}
+					// scrolling OFF (owner, 2026-10-07): the bridge auto-sizes the
+					// iframe to its content, so an internal scrollbar can only appear
+					// before the first resize lands — and a scrollable iframe TRAPS
+					// the wheel (session scrolling stalls over the demo). With
+					// scrolling disabled the wheel chains straight to the session.
+					scrolling="no"
+					className={themeAware ? "mt-2 w-full rounded-lg border bg-background" : "mt-2 w-full rounded-lg border bg-white"}
+					// content-box: the bridge reports the CONTENT height — with the
+					// preflight's border-box the 2px border would eat into it and clip
+					// the bottom of the demo (smoke finding, 2026-10-07).
+					style={{
+						height: state.height ?? 360,
+						boxSizing: "content-box",
+						filter: !themeAware && inverted ? "invert(1) hue-rotate(180deg)" : undefined,
+					}}
+					data-testid="demo-iframe"
+				/>
+			) : kitState.error ? (
+				<div
+					data-testid="demo-kit-error"
+					className="mt-2 flex h-[360px] items-center justify-center rounded-lg border border-error/40 bg-error/10 px-4 text-center text-xs text-error"
+				>
+					Failed to load offline visual kits: {kitState.error}
+				</div>
+			) : (
+				<div className="mt-2 flex h-[360px] items-center justify-center rounded-lg border bg-background text-xs text-muted-foreground">
+					Loading offline visual kits…
+				</div>
+			)}
 		</div>
 	);
 }

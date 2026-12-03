@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
+import { createHash } from "node:crypto";
 import { crc32 } from "node:zlib";
 
 export const AUTHORING_DOCS = [
@@ -150,7 +151,59 @@ export function buildPluginAuthoring({ root = path.resolve(import.meta.dirname, 
 	} finally { fs.rmSync(stage, { recursive: true, force: true }); }
 }
 
+function authoringFingerprint(root) {
+	const hash = createHash("sha256");
+	const addFile = (rel, filename) => {
+		hash.update(rel).update("\0").update(fs.readFileSync(sourcePath(root, filename, "file"))).update("\0");
+	};
+	const addDir = (dir, prefix) => {
+		for (const entry of files(dir, "", root)) hash.update(prefix + entry.name).update("\0").update(entry.data).update("\0");
+	};
+	addFile("package.json", path.join(root, "package.json"));
+	addFile("LICENSE", path.join(root, "LICENSE"));
+	for (const script of ["build-plugin-authoring.mjs", "build-plugin-types.mjs", "build-plugin-api-reference.mjs", "install-plugin-local.mjs"]) {
+		const candidate = path.join(root, "scripts", script);
+		if (fs.lstatSync(candidate, { throwIfNoEntry: false })) addFile(`scripts/${script}`, candidate);
+	}
+	for (const filename of AUTHORING_DOCS) addFile(`docs/${filename}`, path.join(root, "docs", filename));
+	for (const file of ["SKILL.md", "README.md"]) addFile(`skills/${file}`, path.join(root, "skills", "learnharness-plugins", file));
+	for (const id of AUTHORING_EXAMPLES) {
+		const source = path.join(root, "examples", "plugins", id);
+		addFile(`examples/${id}/README.md`, path.join(source, "README.md"));
+		addDir(path.join(source, "dist"), `examples/${id}/dist/`);
+	}
+	for (const id of AUTHORING_PROJECTS) {
+		const source = sourcePath(root, path.join(root, "plugins", id), "directory");
+		for (const filename of PROJECT_FILES) if (fs.lstatSync(path.join(source, filename), { throwIfNoEntry: false })) addFile(`plugins/${id}/${filename}`, path.join(source, filename));
+		for (const dirname of PROJECT_DIRECTORIES) if (fs.lstatSync(path.join(source, dirname), { throwIfNoEntry: false })) addDir(path.join(source, dirname), `plugins/${id}/${dirname}/`);
+	}
+	const coreDir = path.join(root, "src", "core");
+	if (fs.lstatSync(coreDir, { throwIfNoEntry: false })) addDir(coreDir, "src/core/");
+	return hash.digest("hex");
+}
+
+export function buildPluginAuthoringIfNeeded({ root = path.resolve(import.meta.dirname, ".."), standalone = false, force = false } = {}) {
+	if (standalone || force) return buildPluginAuthoring({ root, standalone });
+	const stampPath = path.join(root, "dist", ".plugin-authoring-stamp.json");
+	const directory = path.join(root, "dist", "plugin-authoring");
+	const archive = path.join(root, "public", "plugin-authoring", AUTHORING_ZIP);
+	const fingerprint = authoringFingerprint(root);
+	try {
+		if (fs.existsSync(stampPath) && fs.existsSync(path.join(directory, "bundle.json")) && fs.existsSync(path.join(directory, "SKILL.md")) && fs.existsSync(archive)) {
+			const saved = JSON.parse(fs.readFileSync(stampPath, "utf8"));
+			if (saved?.fingerprint === fingerprint) {
+				console.log("[plugin-authoring] up to date:", archive);
+				return { directory, archive, cached: true };
+			}
+		}
+	} catch {}
+	const built = buildPluginAuthoring({ root, standalone: false });
+	fs.mkdirSync(path.dirname(stampPath), { recursive: true });
+	fs.writeFileSync(stampPath, JSON.stringify({ fingerprint }) + "\n");
+	return built;
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-	if (process.argv.slice(2).some(argument => argument !== "--standalone")) throw Error("Usage: node scripts/build-plugin-authoring.mjs [--standalone]");
-	buildPluginAuthoring({ standalone: process.argv.includes("--standalone") });
+	if (process.argv.slice(2).some(argument => argument !== "--standalone" && argument !== "--force")) throw Error("Usage: node scripts/build-plugin-authoring.mjs [--standalone] [--force]");
+	buildPluginAuthoringIfNeeded({ standalone: process.argv.includes("--standalone"), force: process.argv.includes("--force") });
 }

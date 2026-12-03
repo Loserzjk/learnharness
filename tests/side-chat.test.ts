@@ -393,6 +393,37 @@ function setup(opts: { tokensPerSecond?: number } = {}) {
 }
 
 describe("side chat service", () => {
+	it("scopes transcript questions to their paper section and rejects a foreign source", async () => {
+		const faux = createFauxCore({});
+		const contexts: TranscriptContext[] = [];
+		faux.appendResponses([(context) => { contexts.push(context); return fauxAssistantMessage("answer"); }]);
+		const service = createSideChatService({ chatStore, engineFor: async () => ({ model: faux.getModel(), streamFn: faux.streamSimple }), instructions: () => "Helper" });
+		const first = assistant([text("Section A only"), call("q9", "quiz", QUIZ_ARGS)]);
+		const second = assistant([text("Section B secret")]);
+		const chat = chatStore.createChat("Paper", "paper", { source: { kind: "mineru-cache", cacheKey: "test" }, status: "ready", sectionMode: "threads", sections: {
+			a: { sectionId: "a", updatedAt: "", messages: [first] }, b: { sectionId: "b", updatedAt: "", messages: [second] },
+		} });
+		const anchor = { messageId: first.id, partId: `${first.id}-t0`, blockIndex: 0, blockText: "Section A only" };
+		assert.equal((await service.ask(chat.id, { sectionId: "b", anchor, text: "why?", quotes: [] })).status, 400);
+		const response = await service.ask(chat.id, { sectionId: "a", anchor, text: "why?", quotes: [] });
+		assert.equal(response.status, 200);
+		await response.text();
+		assert.equal(chatStore.getChat(chat.id)!.sideChats![0]!.sectionId, "a");
+		const context = JSON.stringify(contexts);
+		assert.match(context, /Section A only/);
+		assert.doesNotMatch(context, /Section B secret|SECRET-EXPLANATION/);
+		const beforeArchive = chatStore.getChat(chat.id)!;
+		const originalThread = beforeArchive.sideChats![0]!;
+		chatStore.savePaperState(chat.id, { ...beforeArchive.paper!, sections: {
+			...beforeArchive.paper!.sections!, a: { ...beforeArchive.paper!.sections!.a!, archived: true },
+		} });
+		const newThread = await service.ask(chat.id, { sectionId: "a", anchor, text: "another?", quotes: [] });
+		assert.equal(newThread.status, 400);
+		const continued = await service.ask(chat.id, { threadId: originalThread.id, text: "continue?", quotes: [] });
+		assert.equal(continued.status, 400);
+		assert.deepEqual(service.list(chat.id)!.threads[0]!.messages, originalThread.messages);
+		assert.equal((await service.watch(chat.id, originalThread.id)).status, 200);
+	});
 	it("answers a first question: NDJSON wire, saved thread, usage, events, untouched messages", async () => {
 		const { service, chatId, anchor, answer, contexts } = setup();
 		const events: string[] = [];

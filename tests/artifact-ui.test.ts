@@ -83,6 +83,30 @@ describe("POST /api/chats/:id/artifact-ui", () => {
 		saved = getChat(chat.id)!.messages as [{ details: { ui?: { inverted?: boolean } } }];
 		assert.equal(saved[0]!.details.ui?.inverted, false, "and toggles back off");
 	});
+
+	it("persists ui.inverted onto an inline visual toolResult message and toggles it back", async () => {
+		const chat = createChat("Inline visual UI round trip");
+		saveMessages(chat.id, [
+			{
+				id: "tr_vis_1",
+				role: "toolResult",
+				toolCallId: "call_vis_1",
+				toolName: "visual",
+				content: [{ type: "text", text: "Visual delivered." }],
+				details: { svg: '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>' },
+				isError: false,
+				timestamp: 1,
+			},
+		]);
+
+		assert.equal((await post(chat.id, { input: { messageId: "tr_vis_1", inverted: true } })).status, 200);
+		let saved = getChat(chat.id)!.messages as [{ details: { ui?: { inverted?: boolean } } }];
+		assert.equal(saved[0]!.details.ui?.inverted, true, "inline visual flag rides the toolResult details");
+
+		assert.equal((await post(chat.id, { input: { messageId: "tr_vis_1", inverted: false } })).status, 200);
+		saved = getChat(chat.id)!.messages as [{ details: { ui?: { inverted?: boolean } } }];
+		assert.equal(saved[0]!.details.ui?.inverted, false, "and toggles back off");
+	});
 });
 
 after(() => {

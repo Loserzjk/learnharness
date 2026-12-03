@@ -102,14 +102,24 @@ function selectionVisible(range: Range, viewport: HTMLElement): boolean {
 	return false;
 }
 
-/** The floating toolbar over a tutor-text selection inside `viewport`. */
-export function SelectionToolbar({ viewport, actions }: { viewport: HTMLElement | null; actions: readonly SelectionAction[] }) {
+/** The floating toolbar over a tutor-text or paper selection inside `viewport` (and optional `extraViewports`). */
+export function SelectionToolbar({
+	viewport,
+	extraViewports = [],
+	actions,
+}: {
+	viewport: HTMLElement | null;
+	extraViewports?: ReadonlyArray<HTMLElement | null>;
+	actions: readonly SelectionAction[];
+}) {
 	const controller = useOptionalInteractionLayers();
-	const [state, setState] = useState<{ capture: CapturedSelection; position: SelectionActionPoint } | null>(null);
+	const [state, setState] = useState<{ capture: CapturedSelection; position: SelectionActionPoint; viewport: HTMLElement } | null>(null);
 	const toolbarRef = useRef<HTMLDivElement>(null);
 	const observerRef = useRef<ReturnType<typeof observeSelectionActions> | null>(null);
 	const actionsRef = useRef(actions);
 	actionsRef.current = actions;
+	const extra0 = extraViewports[0] ?? null;
+	const extra1 = extraViewports[1] ?? null;
 
 	// Clamp inside the window once the real size is known, before paint.
 	useLayoutEffect(() => {
@@ -121,42 +131,66 @@ export function SelectionToolbar({ viewport, actions }: { viewport: HTMLElement 
 	}, [state]);
 
 	useEffect(() => {
-		if (!viewport) return;
+		const activeViewports = [viewport, ...extraViewports].filter((v): v is HTMLElement => v !== null);
+		if (activeViewports.length === 0) return;
 		const clear = () => setState(null);
-		const eligible = () => isInteractionScopeEligible(viewport, controller);
-		const unsubscribe = controller?.subscribe(() => { if (!eligible()) clear(); });
-		const update = (pointer: SelectionActionPoint | null) => {
-			if (!eligible()) { clear(); return; }
-			const capture = captureSelection(viewport, window.getSelection());
-			if (!capture || !actionsRef.current.some((action) => action.visible(capture))) { clear(); return; }
-			const viewportRect = viewport.getBoundingClientRect();
-			if (!isSelectionRectVisible(capture.range.getBoundingClientRect(), [viewportRect]) || !selectionVisible(capture.range, viewport)) { clear(); return; }
-			const lines = Array.from(capture.range.getClientRects());
-			const onText = pointer !== null && lines.some((line) =>
-				pointer.x >= line.left - 8 && pointer.x <= line.right + 8 && pointer.y >= line.top - 8 && pointer.y <= line.bottom + 8);
-			setState({
-				capture,
-				position: resolveSelectionActionPosition({
-					bounds: viewportRect,
-					selectionRect: lines.at(-1) ?? capture.range.getBoundingClientRect(),
-					pointer: onText ? pointer : null,
-					viewport: { width: window.innerWidth, height: window.innerHeight },
-				}),
+		const anyEligible = () => activeViewports.some((vp) => isInteractionScopeEligible(vp, controller));
+		const unsubscribe = controller?.subscribe(() => { if (!anyEligible()) clear(); });
+
+		const observers = activeViewports.map((vp) => {
+			const update = (pointer: SelectionActionPoint | null) => {
+				if (!isInteractionScopeEligible(vp, controller)) { return; }
+				const capture = captureSelection(vp, window.getSelection());
+				if (!capture || !actionsRef.current.some((action) => action.visible(capture))) { return; }
+				const viewportRect = vp.getBoundingClientRect();
+				if (!isSelectionRectVisible(capture.range.getBoundingClientRect(), [viewportRect]) || !selectionVisible(capture.range, vp)) {
+					clear();
+					return;
+				}
+				const lines = Array.from(capture.range.getClientRects());
+				const onText = pointer !== null && lines.some((line) =>
+					pointer.x >= line.left - 8 && pointer.x <= line.right + 8 && pointer.y >= line.top - 8 && pointer.y <= line.bottom + 8);
+				setState({
+					capture,
+					viewport: vp,
+					position: resolveSelectionActionPosition({
+						bounds: viewportRect,
+						selectionRect: lines.at(-1) ?? capture.range.getBoundingClientRect(),
+						pointer: onText ? pointer : null,
+						viewport: { width: window.innerWidth, height: window.innerHeight },
+					}),
+				});
+			};
+			const obs = observeSelectionActions({
+				element: vp,
+				getActionElement: () => toolbarRef.current,
+				restoreAfterScroll: true,
+				onSelection: update,
+				onDismiss: clear,
 			});
-		};
-		const observer = observeSelectionActions({
-			element: viewport,
-			getActionElement: () => toolbarRef.current,
-			restoreAfterScroll: true,
-			onSelection: update,
-			onDismiss: clear,
+			return { vp, obs };
 		});
-		observerRef.current = observer;
-		// Tab from the transcript reaches the toolbar first.
+
+		observerRef.current = observers[0]?.obs ?? null;
+		const onSelectionChange = () => {
+			const sel = window.getSelection();
+			if (!sel || sel.isCollapsed || sel.rangeCount !== 1) { clear(); return; }
+			const range = sel.getRangeAt(0);
+			const node = range.startContainer;
+			const matched = observers.find(({ vp }) => vp.contains(node));
+			if (matched) {
+				observerRef.current = matched.obs;
+				matched.obs.selectionChanged();
+			} else {
+				clear();
+			}
+		};
+
+		// Tab from the transcript/paper reaches the toolbar first.
 		const focusToolbar = (event: KeyboardEvent) => {
 			const toolbar = toolbarRef.current;
 			if (event.key !== "Tab" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.isComposing || event.defaultPrevented) return;
-			if (!toolbar || !eligible() || toolbar.contains(event.target as Node)) return;
+			if (!toolbar || !anyEligible() || toolbar.contains(event.target as Node)) return;
 			const first = toolbar.querySelector<HTMLButtonElement>("button:not([disabled])");
 			if (!first) return;
 			event.preventDefault();
@@ -164,15 +198,15 @@ export function SelectionToolbar({ viewport, actions }: { viewport: HTMLElement 
 			first.focus({ preventScroll: true });
 		};
 		document.addEventListener("keydown", focusToolbar, true);
-		document.addEventListener("selectionchange", observer.selectionChanged);
+		document.addEventListener("selectionchange", onSelectionChange);
 		return () => {
 			unsubscribe?.();
 			document.removeEventListener("keydown", focusToolbar, true);
-			document.removeEventListener("selectionchange", observer.selectionChanged);
-			observer.dispose();
+			document.removeEventListener("selectionchange", onSelectionChange);
+			for (const { obs } of observers) obs.dispose();
 			observerRef.current = null;
 		};
-	}, [viewport, controller]);
+	}, [controller, viewport, extra0, extra1]);
 
 	if (!state) return null;
 	const done = () => {
@@ -199,7 +233,7 @@ export function SelectionToolbar({ viewport, actions }: { viewport: HTMLElement 
 		>
 			<SelectionToolbarButtons capture={state.capture} actions={actions.map(action => ({
 				...action,
-				onSelect: capture => isInteractionScopeEligible(viewport, controller) && action.onSelect(capture),
+				onSelect: capture => isInteractionScopeEligible(state.viewport, controller) && action.onSelect(capture),
 			}))} onDone={done} />
 		</div>,
 		document.body,

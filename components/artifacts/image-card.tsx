@@ -1,9 +1,11 @@
 "use client";
 
-import { DownloadIcon, MaximizeIcon } from "lucide-react";
+import { DownloadIcon, ImageIcon, MaximizeIcon, PinIcon } from "lucide-react";
 import { useSessionMermaid } from "@/components/session-overlay";
 import { downloadFile } from "@/components/artifacts/download";
 import { ToolCallCard } from "@/components/artifacts/tool-call-card";
+import { usePaperWorkbench, type PaperWorkbenchContextValue } from "@/components/paper-workbench-context";
+import { cn } from "@/lib/utils";
 import type { ArtifactPartProps, ImageSnapshot, ShowImageDetails } from "@/src/core";
 import { useImageSnapshot } from "./use-image-snapshot";
 
@@ -47,6 +49,7 @@ export function imageSvgDocument(image: ImageSnapshot): string {
 }
 
 export function ImageCard({ part }: ArtifactPartProps) {
+	const workbench = usePaperWorkbench();
 	if (part.state !== "output-available") return <ToolCallCard part={part} />;
 	const image = part.output;
 	if (!isShowImageDetails(image)) {
@@ -56,7 +59,79 @@ export function ImageCard({ part }: ArtifactPartProps) {
 			</div>
 		);
 	}
+	if (workbench) {
+		return <PaperFigureChip details={image} workbench={workbench} />;
+	}
 	return <StoredImageCard details={image} />;
+}
+
+function PaperFigureChip({
+	details,
+	workbench,
+}: {
+	details: ShowImageDetails;
+	workbench: PaperWorkbenchContextValue;
+}) {
+	const { image } = useImageSnapshot(details.snapshotId);
+	const figureId = `snap:${details.snapshotId}`;
+	const isPinned = workbench.activeFigureId === figureId;
+	const caption = details.caption?.trim() || baseName(details.path);
+
+	const handleClick = () => {
+		workbench.pinFigure({
+			id: figureId,
+			path: details.path,
+			caption,
+			snapshotId: details.snapshotId,
+			width: details.width,
+			height: details.height,
+		});
+	};
+
+	return (
+		<div className="my-1.5">
+			<button
+				type="button"
+				data-testid="paper-figure-chip"
+				data-snapshot-id={details.snapshotId}
+				data-pinned={isPinned ? "true" : undefined}
+				aria-pressed={isPinned}
+				onClick={handleClick}
+				className={cn(
+					"group inline-flex max-w-full items-center gap-2.5 rounded-lg border px-2.5 py-1.5 text-left transition-colors",
+					isPinned
+						? "border-primary/50 bg-primary/8 text-foreground"
+						: "border-border/60 bg-muted/25 text-muted-foreground hover:border-border hover:bg-muted/50 hover:text-foreground",
+				)}
+			>
+				{image ? (
+					/* eslint-disable-next-line @next/next/no-img-element */
+					<img
+						src={`data:${image.mimeType};base64,${image.data}`}
+						alt={caption}
+						className="h-9 w-11 shrink-0 rounded border border-border/40 object-cover"
+						draggable={false}
+					/>
+				) : (
+					<span className="flex h-9 w-11 shrink-0 items-center justify-center rounded border border-border/40 bg-muted/50">
+						<ImageIcon className="size-4 text-muted-foreground" />
+					</span>
+				)}
+				<span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+					{caption}
+				</span>
+				<span
+					className={cn(
+						"inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium",
+						isPinned ? "bg-primary/15 text-primary" : "bg-muted text-muted-foreground",
+					)}
+				>
+					<PinIcon className="size-2.5" />
+					<span>{isPinned ? "已钉选" : "对照"}</span>
+				</span>
+			</button>
+		</div>
+	);
 }
 
 function StoredImageCard({ details }: { details: ShowImageDetails }) {

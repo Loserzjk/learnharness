@@ -38,6 +38,7 @@ import {
 	userFacingTextOf,
 } from "./native-messages.ts";
 import { activeCompactionOf, keptIndexFor } from "./compaction.ts";
+import { formatBilingualExcerptMarkdown, parseBilingualExcerptDetails } from "./paper-excerpt.ts";
 import { citationsToReadableText, collectCitations } from "./citations.ts";
 import { messageMarkdown } from "./session-markdown.ts";
 import { answeredOptionLetters } from "./answer-presentation.ts";
@@ -85,7 +86,7 @@ function scanSideSegments(messages: readonly LhMessage[]) {
 	for (const [index, message] of messages.entries()) {
 		if (message.role === "user" || pluginResults.has(message) || sidePluginSubmission(messages, index) || (message.role === "toolResult" &&
 			(QUESTION_TOOLS as readonly string[]).includes(message.toolName) && !message.isError) ||
-			(message.role === "custom" && ["practice-thinking", "practice-next"].includes(message.customType))) {
+			(message.role === "custom" && ["practice-thinking", "practice-next", "paper-jump", "paper-continue"].includes(message.customType))) {
 			segment = null;
 		} else if (message.role === "assistant") {
 			segment ??= message.id;
@@ -219,6 +220,7 @@ export class SideChatInputError extends Error {}
  *  last answer (threadId + retry, no text). */
 export interface SideAskInput {
 	threadId?: string;
+	sectionId?: string;
 	anchor?: SideChatAnchor;
 	text: string;
 	quotes: string[];
@@ -247,11 +249,27 @@ export function parseSideAnchor(raw: unknown): SideChatAnchor {
 		throw new SideChatInputError("anchor.blockIndex must be a non-negative integer");
 	}
 	if (typeof a.blockText !== "string" || !a.blockText.trim()) throw new SideChatInputError("anchor.blockText must be non-empty");
+	if (a.sourceType !== undefined && a.sourceType !== "transcript" && a.sourceType !== "paper") {
+		throw new SideChatInputError("anchor.sourceType is invalid");
+	}
+	if (a.paragraphId !== undefined && (typeof a.paragraphId !== "string" || !ID_RE.test(a.paragraphId))) {
+		throw new SideChatInputError("anchor.paragraphId is invalid");
+	}
+	if (a.paragraphIndex !== undefined && (typeof a.paragraphIndex !== "number" || !Number.isSafeInteger(a.paragraphIndex) || a.paragraphIndex < 1)) {
+		throw new SideChatInputError("anchor.paragraphIndex must be a positive integer");
+	}
+	if (a.page !== undefined && (typeof a.page !== "number" || !Number.isSafeInteger(a.page) || a.page < 1)) {
+		throw new SideChatInputError("anchor.page must be a positive integer");
+	}
 	return {
 		messageId: a.messageId,
 		partId: a.partId,
 		blockIndex: a.blockIndex,
 		blockText: clip(a.blockText, SIDE_QUOTE_MAX_CHARS),
+		...(a.sourceType ? { sourceType: a.sourceType } : {}),
+		...(typeof a.paragraphId === "string" ? { paragraphId: a.paragraphId } : {}),
+		...(typeof a.paragraphIndex === "number" ? { paragraphIndex: a.paragraphIndex } : {}),
+		...(typeof a.page === "number" ? { page: a.page } : {}),
 	};
 }
 
@@ -259,9 +277,10 @@ export function parseSideAnchor(raw: unknown): SideChatAnchor {
 export function parseSideAskInput(raw: unknown): SideAskInput {
 	if (!raw || typeof raw !== "object") throw new SideChatInputError("body must be an object");
 	const body = raw as Record<string, unknown>;
+	if (body.sectionId !== undefined && (typeof body.sectionId !== "string" || !ID_RE.test(body.sectionId))) throw new SideChatInputError("sectionId is invalid");
 	if (body.requestId !== undefined && (typeof body.requestId !== "string" || !ID_RE.test(body.requestId))) throw new SideChatInputError("requestId is invalid");
 	if (body.working !== undefined && (typeof body.working !== "string" || body.working.length > SIDE_QUESTION_MAX_CHARS)) throw new SideChatInputError("working is invalid or too long");
-	const extra = { ...(typeof body.requestId === "string" ? { requestId: body.requestId } : {}), ...(typeof body.working === "string" ? { working: body.working } : {}) };
+	const extra = { ...(typeof body.sectionId === "string" ? { sectionId: body.sectionId } : {}), ...(typeof body.requestId === "string" ? { requestId: body.requestId } : {}), ...(typeof body.working === "string" ? { working: body.working } : {}) };
 	if (body.retry === true) {
 		if (typeof body.threadId !== "string" || !ID_RE.test(body.threadId)) throw new SideChatInputError("retry needs a valid threadId");
 		return { threadId: body.threadId, text: "", quotes: [], retry: true, ...extra };
@@ -553,6 +572,12 @@ export function sideChatLessonDocument(messages: readonly LhMessage[]): string {
 				// Concluded: the shared engine reveals the committed solution.
 				const md = messageMarkdown(m, m.id, false, { messages, calls, failedOutputCalls: failedOutputs });
 				if (md) blocks.push(md);
+			} else if (result.toolName === "paper_bilingual_excerpt") {
+				const excerpt = parseBilingualExcerptDetails(result.details);
+				if (excerpt) {
+					const heading = excerpt.bilingual ? "### Bilingual Excerpt" : "### Original Excerpt";
+					blocks.push(`${heading}\n\n${formatBilingualExcerptMarkdown(excerpt)}`);
+				}
 			}
 		} else if (m.role === "custom") {
 			const marker = m as LhMarkerMessage;
@@ -587,16 +612,18 @@ function quoteBlocks(quotes: readonly string[] | undefined): string {
  * user turn; earlier answers replay as assistant turns (a failed or
  * stopped answer keeps its partial text plus a note, so roles alternate).
  */
-export function sideChatModelTurns(thread: SideChatThread, lessonDocument: string): SideModelTurn[] {
+export function sideChatModelTurns(thread: SideChatThread, lessonDocument: string, paperContext?: string): SideModelTurn[] {
 	const turns: SideModelTurn[] = [];
 	thread.messages.forEach((message, i) => {
 		if (message.role === "user") {
 			const parts: string[] = [];
 			if (i === 0) {
-				parts.push(
-					`<lesson>\n${lessonDocument || "(The session has no teaching content yet.)"}\n</lesson>`,
-					`The learner opened this side question on the following passage of the lesson:\n\n<passage>\n${thread.anchor.blockText}\n</passage>`,
-				);
+				parts.push(`<lesson>\n${lessonDocument || "(The session has no teaching content yet.)"}\n</lesson>`);
+				if (paperContext?.trim()) {
+					parts.push(`<paper_context>\n${paperContext.trim()}\n</paper_context>`);
+				}
+				const origin = thread.anchor.sourceType === "paper" ? "paper" : "lesson";
+				parts.push(`The learner opened this side question on the following passage of the ${origin}:\n\n<passage>\n${thread.anchor.blockText}\n</passage>`);
 			}
 			const quotes = quoteBlocks(message.quotes);
 			if (quotes) parts.push(`The learner highlighted:\n\n${quotes}`);

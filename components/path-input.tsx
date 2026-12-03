@@ -414,6 +414,7 @@ export const PathInput = React.forwardRef<HTMLDivElement, PathInputProps>(functi
 				contentEditable={false}
 				preparseStatus={fileInsertion ? pathStatuses[token.path]?.status : undefined}
 				preparseError={fileInsertion ? pathStatuses[token.path]?.error : undefined}
+				preparseProgress={fileInsertion ? pathStatuses[token.path]?.progress : undefined}
 			/>
 			: <CitationChip citation={token.citation} variant="composer" contentEditable={false} source={{ start: token.start, end: token.end, link: token.text, host }} />, host))}
 	</>;

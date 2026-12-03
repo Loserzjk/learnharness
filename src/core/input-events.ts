@@ -29,6 +29,11 @@
  */
 
 import type { QuestionAnswerData } from "./question-core.ts";
+import {
+	PAPER_OVERVIEW_SECTION_ID,
+	PAPER_SYNTHESIS_SECTION_ID,
+	type PaperSessionState,
+} from "./contracts/chat.ts";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { validatePluginSubmissionImageArray, validatePluginSubmissionImages, type PluginSubmissionImages, type PluginSubmissionOccurrence } from "./plugin-submissions.ts";
 import type { LhMessage } from "./native-messages.ts";
@@ -40,6 +45,8 @@ import {
 	danglingQuestionOf,
 	newAnswerResult,
 	newNextMessage,
+	newPaperContinueMessage,
+	newPaperJumpMessage,
 	newProblemDismissedMarker,
 	newThinkingMessage,
 	newUserMessage,
@@ -48,6 +55,7 @@ import {
 	pluginQuestionCallsOf,
 	pendingProblemDismissalOf,
 } from "./native-messages.ts";
+import { derivePaperOutlineStatusesLh, isPaperOutlineComplete, isPaperSectionThreadsEnabled, resolveNextPaperSectionId } from "./paper-outline.ts";
 import { QUESTION_TOOLS, toolQuestionKind } from "./pending.ts";
 import { isPluginQuestionJson, type JsonValue, type PluginQuestionOccurrence } from "./plugin-questions.ts";
 import { preparePluginProblemSubmissionImages, type PluginProblemSubmissionImages } from "./plugin-submissions.ts";
@@ -76,7 +84,19 @@ export type ChatInput =
 	 *  explicit go-ahead during the between-problems pause — the Next
 	 *  chip or Enter on an empty composer. Practice sessions only, and
 	 *  only with nothing active (mid-problem input rides the dock). */
-	| { type: "next" };
+	| { type: "next" }
+	/** Paper deep-reading section jump/re-read (Ticket 04): clicking a
+	 *  section in the hierarchical reading outline when idle and no check
+	 *  is pending switches the active reading section while preserving
+	 *  remaining upcoming sections. */
+	| { type: "paper-jump"; sectionId: string }
+	/** Paper deep-reading one-click continue (Ticket 05): advances to the
+	 *  next logical block or section when idle, main paper is ready, no check
+	 *  is pending, and reading is not yet finished. */
+	| { type: "paper-continue" }
+	/** Paper section re-explain (Ticket 03): appends a fresh re-explanation
+	 *  request to the active section without deleting prior follow-ups. */
+	| { type: "paper-reread" };
 
 /** A wake-pipeline steer delivery — same turn composition, server-origin.
  *  Wave C (2026-09-26): the idle wake carries EVERY queued marker as its
@@ -282,6 +302,16 @@ export function parseChatInput(input: unknown): ChatInput {
 		}
 		case "next":
 			return { type: "next" };
+		case "paper-jump": {
+			if (typeof i.sectionId !== "string" || !i.sectionId.trim()) {
+				throw new ChatInputError("paper-jump input requires sectionId");
+			}
+			return { type: "paper-jump", sectionId: i.sectionId.trim() };
+		}
+		case "paper-continue":
+			return { type: "paper-continue" };
+		case "paper-reread":
+			return { type: "paper-reread" };
 		default:
 			throw new ChatInputError(`unknown input type: ${String(i.type)}`);
 	}
@@ -297,7 +327,7 @@ export function parseChatInput(input: unknown): ChatInput {
  * double-answering.
  */
 export function inputAppends(
-	record: { messages: LhMessage[]; kind?: string },
+	record: { messages: LhMessage[]; kind?: string; paper?: PaperSessionState },
 	input: ChatInput,
 ): LhMessage[] {
 	assertPluginQuestionInputAllowed(record.messages, input);
@@ -344,6 +374,65 @@ export function inputAppends(
 				throw new ChatInputError("next input requires no active problem");
 			}
 			return [...dismissalConclusion(record), newNextMessage()];
+		}
+		case "paper-jump": {
+			if (record.kind !== "paper") {
+				throw new ChatInputError("paper-jump input is a paper-session affordance");
+			}
+			if (danglingQuestionOf(record.messages)) {
+				throw new ChatInputError("Answer or dismiss the pending question before jumping sections");
+			}
+			const section =
+				record.paper?.outline?.sections.find((s) => s.id === input.sectionId) ??
+				(record.paper?.sectionMode === "threads" &&
+				(input.sectionId === PAPER_OVERVIEW_SECTION_ID || input.sectionId === PAPER_SYNTHESIS_SECTION_ID)
+					? {
+							id: input.sectionId,
+							title: input.sectionId === PAPER_OVERVIEW_SECTION_ID ? "全篇鸟瞰" : "收尾复盘",
+							depth: 1,
+						}
+					: undefined);
+			if (!section) {
+				throw new ChatInputError(`Unknown paper outline section: ${input.sectionId}`);
+			}
+			return [...dismissalConclusion(record), newPaperJumpMessage(section)];
+		}
+		case "paper-continue": {
+			if (record.kind !== "paper") {
+				throw new ChatInputError("paper-continue input is a paper-session affordance");
+			}
+			if (record.paper?.status !== "ready") {
+				throw new ChatInputError("Main paper is not ready yet");
+			}
+			if (danglingQuestionOf(record.messages)) {
+				throw new ChatInputError("Answer or dismiss the pending question before continuing");
+			}
+			if (isPaperSectionThreadsEnabled(record.paper)) {
+				if (record.messages.length > 0 && resolveNextPaperSectionId(record.paper) === null) {
+					throw new ChatInputError("Paper reading is already finished");
+				}
+			} else if (record.paper.outline) {
+				const statuses = derivePaperOutlineStatusesLh(record.paper.outline, record.messages);
+				if (isPaperOutlineComplete(record.paper.outline, statuses)) {
+					throw new ChatInputError("Paper reading is already finished");
+				}
+			}
+			return [...dismissalConclusion(record), newPaperContinueMessage()];
+		}
+		case "paper-reread": {
+			if (record.kind !== "paper" || !isPaperSectionThreadsEnabled(record.paper)) {
+				throw new ChatInputError("paper-reread input is only supported in section-threaded paper sessions");
+			}
+			if (record.paper?.status !== "ready") {
+				throw new ChatInputError("Main paper is not ready yet");
+			}
+			if (danglingQuestionOf(record.messages)) {
+				throw new ChatInputError("Answer or dismiss the pending question before re-explaining");
+			}
+			return [
+				...dismissalConclusion(record),
+				newUserMessage("请结合我此前的追问与笔记，换个角度重新讲解本节。"),
+			];
 		}
 	}
 }

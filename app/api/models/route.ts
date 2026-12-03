@@ -1,4 +1,4 @@
-import { modelCatalog, refreshModelCatalogConnections, refreshModelCatalog } from "@/src/server";
+import { modelCatalog, refreshModelCatalogConnections, refreshModelCatalog, readCodexCliStatus } from "@/src/server";
 import type { ModelCatalogRefreshResponse } from "@/src/core";
 
 const headers = { "Cache-Control": "no-store" };
@@ -10,7 +10,7 @@ const headers = { "Cache-Control": "no-store" };
  * metadata; the existing connection catalogs still refresh independently.
  */
 export async function GET() {
-	await refreshModelCatalogConnections();
+	await Promise.all([refreshModelCatalogConnections(), readCodexCliStatus()]);
 	return Response.json(modelCatalog(), { headers });
 }
 

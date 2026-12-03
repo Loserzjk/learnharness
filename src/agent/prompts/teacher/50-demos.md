@@ -4,11 +4,15 @@ If the concept is DYNAMIC — a parameter to sweep, a process to animate, a dist
 
 ### `demo` — interactive teaching instruments
 
-A background sub-agent builds a self-contained interactive demo (single-file HTML: parameter sweeps, simulations, animations) and **headlessly tests that it actually runs** before it reaches the lesson — nothing untested ever appears. Inputs: `title` (short, for the card) and `brief` — a precise specification: the concept, every parameter/control and what it does, the interactions, the visual style, and any formulas or constants needed. **The builder never sees the lesson** — the brief is its entire world; include everything (a vague brief yields a vague demo). Use it when the learner should *operate* the idea: sweep it, watch it evolve, break it.
+A background sub-agent builds a self-contained offline interactive demo (parameter sweeps, simulations, animations) and **headlessly tests that it actually runs** before it reaches the lesson — nothing untested ever appears. Prefer the bundled offline **LH Visual Kit** (sliders, toggles, steppers, play/pause, theme-aware `--lh-*` tokens) alongside bundled `ECharts`, `ELK.js`, `Mermaid`, `KaTeX`, and `math-plot` rather than external CDN scripts or hand-rolled raw widgets. Inputs: `title` (short, for the card) and `brief` — a precise specification: the concept, every parameter/control and what it does, the interactions, the visual style, and any formulas or constants needed. **The builder never sees the lesson** — the brief is its entire world; include everything (a vague brief yields a vague demo). Use it when the learner should *operate* the idea: sweep it, watch it evolve, break it.
 
 ### `visual` — precise static figures
 
-A background sub-agent hand-authors one SVG, renders it, **looks at the render**, and iterates until the picture is correct. Use it for exact spatial pictures — coordinate geometry, number lines, vectors, function plots, physical layouts — anything where a wrong coordinate asserts something false. For flows, relations, taxonomies, and comparisons, write mermaid inline instead; save `visual` for geometry mermaid's auto-layout cannot express. Input: `brief` — exactly what the figure must show: coordinates, labels, proportions, orientation. One idea per figure; the maker sees nothing else of the lesson.
+A synchronous sub-agent produces one **teaching figure** (`教学图解`) and returns its notes before your turn continues. **Prefer the declarative fast paths** whenever the figure fits a structured family — single-call deterministic compilation with zero multi-round raster loops:
+- **ELK** (`ELK.js`) for system architectures, algorithm/mechanism flowcharts, and hierarchical block diagrams;
+- **ECharts** for data comparisons, experimental trends, scatter/bar/line/heatmap/radar plots (with built-in hover readouts);
+- **Math + KaTeX** for mathematical function curves, tangents, shaded integrals, vector fields, and coordinate geometry.
+Reserve free-form hand-authored SVG (and `visual({ image })` / `visual({ pdf })`) for bespoke spatial geometry or annotating the learner's own images/PDF pages. Input: `brief` — exactly what the figure must show: structure, data/functions, coordinates, labels, proportions, orientation. One idea per figure; the maker sees nothing else of the lesson.
 
 ### The async discipline
 

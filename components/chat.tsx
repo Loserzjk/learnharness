@@ -11,7 +11,7 @@ import { usePageSurfaceBoundary, SurfaceRegion } from "./plugin-surfaces";
 import { findSurfaceBoundary } from "./plugin-surface-targets";
 import { scheduleOpeningSubmission } from "./plugin-submission-opening";
 import { activeProblemOccurrenceOf, buildAnswer, toClientQuestion, type PluginSubmission, type PluginSubmissionTarget, type QuestionData } from "@/src/core";
-import { validatePluginBuiltinSubmissionAnswer } from "@/src/core";
+import { validatePluginBuiltinSubmissionAnswer, type TutorCitation } from "@/src/core";
 import { visibleQueuedSteers } from "@/components/session-core";
 import { SetupDialog } from "@/components/setup-dialog";
 import { Hint } from "@/components/ui/hint";
@@ -51,11 +51,25 @@ import { isInteractionScopeEligible } from "./plugin-input-focus";
 import { JobsContext } from "@/components/jobs-context";
 import { StatsBar } from "@/components/stats-bar";
 import { useServerEvent, useServerResync } from "@/components/server-events";
+import { PaperStatusBanner } from "@/components/paper-status-banner";
+import { PaperWorkbench } from "@/components/paper-workbench";
+import { PaperSectionSwitcher } from "@/components/paper-section-switcher";
+import { PaperSectionEmptyState } from "@/components/paper-section-empty-state";
+import type { SelectedPaper } from "@/components/paper-picker";
 import {
+	PAPER_OVERVIEW_SECTION_ID,
 	isProviderKeyRefusal,
 	firstSourceTextParts,
 	cliContextWindowOf,
+	derivePaperDirectoryEntries,
+	derivePaperOutlineStatuses,
+	derivePaperSectionMessageIds,
+	isPaperContinueReady,
+	isPaperSectionThreadsEnabled,
+	latestPaperOutline,
 	messageAnchorId,
+	resolveActivePaperSectionId,
+	resolveNextPaperSectionId,
 	sideEntryPoints,
 	sideSegmentId,
 	textPartMessageId,
@@ -63,13 +77,23 @@ import {
 	type ChatInput,
 	type ChatSettings,
 	type LhMessage,
+	type MineruPreparseJobSnapshot,
 	type ModelSlotName,
+	type PaperOutlineSection,
+	type PaperSessionState,
 } from "@/src/core";
 import { PlanBlock, PlanPopup, latestTree } from "@/components/plan-block";
+import {
+	PaperOpenFolderButton,
+	PaperOutlineChip,
+	PaperOutlineDrawer,
+	formatPaperJumpDraft,
+	paperLocalDirPath,
+} from "@/components/paper-outline-drawer";
 import { PlanMarginalia, planExists } from "@/components/plan-window";
-import { MermaidOverlay, SessionMermaidContext, type SessionImage } from "@/components/session-overlay";
+import { DemoOverlay, MermaidOverlay, SessionMermaidContext, type SessionDemo, type SessionImage } from "@/components/session-overlay";
 import { AbortTurnDialog, type AbortMode } from "@/components/abort-turn-dialog";
-import { ArrowRightIcon, DumbbellIcon, MessageCircleQuestionIcon, WaypointsIcon } from "lucide-react";
+import { ArrowRightIcon, BookOpenIcon, DumbbellIcon, MessageCircleQuestionIcon, WaypointsIcon } from "lucide-react";
 import type { PlanBlockData } from "@/src/core";
 import { QuestionDock } from "@/components/question-dock";
 import { PluginQuestionDock } from "./plugin-question-dock";
@@ -271,9 +295,11 @@ export function Chat({
 	initialError,
 	initialPrompt,
 	initiallyInFlight,
+	initialRunningSectionId = null,
 	initiallyCompacting = false,
 	initialConfigured = false,
 	kind = "teach",
+	initialPaper,
 }: {
 	chatId: string;
 	title: string;
@@ -283,11 +309,13 @@ export function Chat({
 	/** The session kind (practice sessions, owner 2026-10-04): practice
 	 *  renders no phase chip (no probe→teach arc applies) and a Practice
 	 *  tag rides the header instead. */
-	kind?: "teach" | "practice";
+	kind?: "teach" | "practice" | "paper";
+	initialPaper?: PaperSessionState;
 	initialPrompt?: string;
 	/** A teacher turn is running server-side but attached to no client
 	 * (navigated away mid-turn, returned while in flight). */
 	initiallyInFlight?: boolean;
+	initialRunningSectionId?: string | null;
 	/** A compaction holds the chat's model gate at mount (navigated away
 	 * mid-compaction — the registry is live server state, the
 	 * compaction-changed event already fired). The transcript spinner
@@ -302,6 +330,56 @@ export function Chat({
 	// settled terminal's callback — a stable ref assigned below, once
 	// syncFromServer exists (refs, not closures: no stale capture).
 	const reattachSettledRef = useRef<() => void>(() => {});
+	const [paperState, setPaperState] = useState<PaperSessionState | undefined>(initialPaper);
+	const [paperJob, setPaperJob] = useState<MineruPreparseJobSnapshot | null>(null);
+	const [paperActionBusy, setPaperActionBusy] = useState(false);
+
+	const refreshPaperState = useCallback(async () => {
+		if (kind !== "paper") return;
+		try {
+			const res = await fetch(`/api/chats/${chatId}`, { cache: "no-store" });
+			if (!res.ok) return;
+			const data = (await res.json()) as { paper?: PaperSessionState; paperJob?: MineruPreparseJobSnapshot };
+			if (data.paper) setPaperState(data.paper);
+			setPaperJob(data.paperJob ?? null);
+		} catch {
+			/* transient poll failure */
+		}
+	}, [chatId, kind]);
+
+	useServerEvent("mineru-changed", () => {
+		if (kind === "paper" && paperState?.status === "parsing") {
+			void refreshPaperState();
+		}
+	});
+
+	useEffect(() => {
+		if (kind === "paper" && paperState?.status === "parsing") {
+			void refreshPaperState();
+		}
+	}, [kind, paperState?.status, refreshPaperState]);
+
+	const handlePaperAction = useCallback(
+		async (payload: { action: "cancel" | "retry" } | { action: "replace"; paper: { cacheKey?: string; sourcePath?: string } }) => {
+			setPaperActionBusy(true);
+			try {
+				const res = await fetch(`/api/chats/${chatId}/paper`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(payload),
+				});
+				const data = (await res.json().catch(() => null)) as { paper?: PaperSessionState; title?: string; error?: string } | null;
+				if (data?.paper) setPaperState(data.paper);
+				if (data?.title) setTitleText(data.title);
+				if (!res.ok && data?.error) {
+					setPaperState((prev) => (prev ? { ...prev, status: "error", error: data.error } : prev));
+				}
+			} finally {
+				setPaperActionBusy(false);
+			}
+		},
+		[chatId],
+	);
 
 	// THE SESSION HOOK (Wave D, owner-approved 2026-09-26): the app-owned
 	// replacement for useChat + the AI-SDK transport. The record is native
@@ -309,8 +387,19 @@ export function Chat({
 	// (core/view.ts projectView); sends are ONE explicit input event each
 	// ({chatId, input} — the stash indirection died with the SDK), and the
 	// turn stream is the VERBATIM AgentEvent passthrough the server emits.
-	const { canonicalMessages, reconciliation, reconcile, pluginQuestionAvailability, pluginQuestionDraft, pluginProblemAvailability, pluginProblemDraft, dismissPluginQuestion, readRecord, readStats, messages, nativeMessages, hasConfirmedConversation, contextTokens, send, continueIfOwed, steer, steerQueue, submitAnswer, dismissQuestion, dismissProblem, questionDraft, saveQuestionDraft, status, evaluating, error, stop, clearError, resumeStream, setReattachSettled } =
-		useChatSession({ chatId, initialMessages, initialError, initiallyInFlight });
+	const initialActiveSectionId =
+		kind === "paper" && isPaperSectionThreadsEnabled(initialPaper)
+			? resolveActivePaperSectionId(initialPaper)
+			: undefined;
+	const { canonicalMessages, reconciliation, reconcile, pluginQuestionAvailability, pluginQuestionDraft, pluginProblemAvailability, pluginProblemDraft, dismissPluginQuestion, readRecord, readStats, messages, nativeMessages, hasConfirmedConversation, contextTokens, send, continueIfOwed, steer, steerQueue, submitAnswer, dismissQuestion, dismissProblem, questionDraft, saveQuestionDraft, status, evaluating, error, runningSectionId, sectionConflict, stop, clearError, resumeStream, setReattachSettled, setActiveSectionId, switchSectionMessages, clearSectionConflict } =
+		useChatSession({
+			chatId,
+			initialMessages,
+			initialError,
+			initiallyInFlight,
+			initialRunningSectionId,
+			initialActiveSectionId,
+		});
 
 	const controller = useOptionalInteractionLayers();
 	const sessionFindScopeRef = useRef<HTMLDivElement | null>(null);
@@ -480,7 +569,7 @@ export function Chat({
 			const target = escAbortTarget({
 				abortAsk: abortAskRef.current !== null,
 				sideThread: sideThreadOpenRef.current,
-				mermaidFocus: mermaidFocusRef.current !== null || figureFocusRef.current !== null,
+				mermaidFocus: mermaidFocusRef.current !== null || figureFocusRef.current !== null || demoFocusRef.current !== null,
 				planOpen: planOpenRef.current,
 				setupOpen: setupOpenRef.current,
 				pending: pendingRef.current !== null || pluginQuestion !== null,
@@ -491,7 +580,7 @@ export function Chat({
 			else if (target === "question") { pluginAbortTarget.current = pluginQuestion; setAbortAsk("question"); }
 			else if (target === "problem") setAbortAsk("problem");
 			else if (target === "turn") setAbortAsk("turn");
-			else if (target === "mermaid") setMermaidFocus(null);
+			else if (target === "mermaid") { setMermaidFocus(null); setFigureFocus(null); setDemoFocus(null); }
 			else if (target === "plan") setPlanOpen(false);
 			// setup closes itself; null = nothing to do — both claimed.
 		};
@@ -589,7 +678,12 @@ export function Chat({
 	activeProblemRef.current = activeProblem;
 
 	const localStream = status === "submitted" || status === "streaming";
-	const busy = localStream || turnInFlight || reconciliation !== "ready";
+	const backgroundSectionRunning =
+		kind === "paper" &&
+		isPaperSectionThreadsEnabled(paperState) &&
+		!!runningSectionId &&
+		runningSectionId !== resolveActivePaperSectionId(paperState);
+	const busy = (backgroundSectionRunning ? false : localStream || turnInFlight) || reconciliation !== "ready";
 	const busyRef = useRef(busy);
 	busyRef.current = busy;
 	// The attach handoff (stream-reattach wave): the moment a resumed
@@ -611,9 +705,17 @@ export function Chat({
 	const turnInFlightRef = useRef(turnInFlight);
 	turnInFlightRef.current = turnInFlight;
 	const attachToRunningTurn = useCallback(() => {
+		if (
+			kind === "paper" &&
+			isPaperSectionThreadsEnabled(paperState) &&
+			runningSectionId &&
+			runningSectionId !== resolveActivePaperSectionId(paperState)
+		) {
+			return;
+		}
 		setTurnInFlight(true);
 		void resumeStream();
-	}, [resumeStream]);
+	}, [kind, paperState, runningSectionId, resumeStream]);
 
 	// The practice dock's send (ONE lane, owner 2026-10-05): POSTs the
 	// thinking against the ACTIVE problem — whether it claims an answer is
@@ -638,7 +740,7 @@ export function Chat({
 	// A pending question can never precede its phase's seam in the transcript (the teacher's turn
 	// ends at the question call), so the session's current phase IS the
 	// question's phase.
-	const requiresReveal = pendingPlugin ? pendingPlugin.variant === "teach" && pendingPlugin.input.type === "check" : pending !== null && questionNeedsReveal(pending.tool, pending.input, phaseAt3(messages));
+	const requiresReveal = pendingPlugin ? pendingPlugin.variant === "teach" && pendingPlugin.input.type === "check" : pending !== null && questionNeedsReveal(pending.tool, pending.input, kind === "paper" ? "teach" : phaseAt3(messages));
 
 	/* The READING-THINKING channel (owner 2026-10-03): a draft field for
 	 * thinking while reading the teaching prose, mounted while a check waits
@@ -856,9 +958,10 @@ export function Chat({
 		});
 	};
 
+	const paperReady = kind !== "paper" || !paperState || paperState.status === "ready";
 	const sentInitial = useRef(false);
 	useEffect(() => {
-		if (sentInitial.current || !surfaceTarget) return;
+		if (sentInitial.current || !surfaceTarget || !paperReady) return;
 		return scheduleOpeningSubmission(
 			() => !sentInitial.current && submissionMounted.current && submissionLive.current.surfaceTarget === surfaceTarget && !!findSurfaceBoundary(surfaceTarget),
 			() => {
@@ -877,7 +980,7 @@ export function Chat({
 				deliverOpeningPrompt(prompt!);
 			},
 		);
-	}, [chatId, initialPrompt, initialMessages, initiallyInFlight, surfaceTarget, deliverOpeningPrompt, applyText]);
+	}, [chatId, initialPrompt, initialMessages, initiallyInFlight, surfaceTarget, paperReady, deliverOpeningPrompt, applyText]);
 
 	useEffect(() => {
 		if (!hasConfirmedConversation) return;
@@ -1002,7 +1105,7 @@ export function Chat({
 		if (pendingPlugin) return pendingPlugin.showThinking ? pluginQuestionDraft(pendingPlugin).thinking : "";
 		if (activeProblem?.pluginProblem) return pluginProblemDraft(activeProblem.pluginProblem).thinking;
 		return workingRef.current;
-	});
+	}, kind === "paper" && paperState?.sectionMode === "threads" ? resolveActivePaperSectionId(paperState) : undefined);
 	const sideNavigation = useRef(0);
 	const closeSideThread = useCallback(() => {
 		const id = sideThread.state?.threadId;
@@ -1065,6 +1168,8 @@ export function Chat({
 	const router = useRouter();
 	const transcriptElementRef = useRef<HTMLElement | null>(null);
 	transcriptElementRef.current = transcriptElement;
+	const [paperLeftPane, setPaperLeftPane] = useState<HTMLElement | null>(null);
+	const paperCitationLocatorRef = useRef<((citation: TutorCitation) => boolean) | null>(null);
 	const citationActions = useMemo<CitationActions>(() => ({
 		editComment: (citation, source) => setCitationEdit({ citation, link: source.link, start: source.start, host: source.host, input: source.host.closest<HTMLElement>("[data-file-path-input]") ?? undefined }),
 		openSource: (citation) => {
@@ -1075,6 +1180,7 @@ export function Chat({
 				citation,
 				currentChatId: chatId,
 				navigate: (href) => router.push(href),
+				locatePaper: (target) => paperCitationLocatorRef.current?.(target) ?? false,
 			});
 		},
 	}), [chatId, router]);
@@ -1114,7 +1220,11 @@ export function Chat({
 	// recovers from it. Later compaction requires new input instead.
 	const retryable = !pluginOwnsDock && (status === "ready" || status === "error") && !busy && !compacting && endsInFailedTurn(nativeMessages);
 	const retryFailedTurn = () => retryFailedResponse(send, draftRef);
-	const sendAllowed = !pluginOwnsDock && reconciliation === "ready" && !pending && !activeProblem && !compacting && !submissionRunner.occupied;
+	const isArchivedPaperSection =
+		kind === "paper" &&
+		isPaperSectionThreadsEnabled(paperState) &&
+		Boolean(paperState?.sections?.[resolveActivePaperSectionId(paperState)]?.archived);
+	const sendAllowed = !pluginOwnsDock && !isArchivedPaperSection && reconciliation === "ready" && !pending && !activeProblem && !compacting && !submissionRunner.occupied;
 	const pendingTextTarget = textTarget();
 	const pendingTextInput = !!pendingTextTarget && !!pluginManager?.hasPendingSubmissionInput(pendingTextTarget);
 	const pendingThinkingTarget = thinkingTarget();
@@ -1136,25 +1246,11 @@ export function Chat({
 					(b, contentIndex) => b.type === "toolCall" && !!practiceProblemForCall(nativeMessages, { messageId: m.id, contentIndex, toolCallId: b.id, toolName: b.name }),
 				),
 		);
-	const sendNext = useCallback(() => {
-		if (!nextReady || submissionRunner.occupied) return;
-		if (pendingTextInput) { void prepareText(); return; }
-		void send({ type: "next" });
-	}, [nextReady, send, submissionRunner, pendingTextInput]);
-
-	/* ENTER FROM ANYWHERE (owner round 16 refinement, 2026-10-06 —
-	 * keyboard-first): the move-on must not require composer focus. The
-	 * window-level Enter (typing surfaces and buttons excluded — a
-	 * focused composer/button keeps its own lane, so no double fire)
-	 * fires the signal from body focus, a scroll, anywhere. sendNext
-	 * self-guards on nextReady, so the listener is inert outside the
-	 * pause — the dock-mounted listeners are gone by then (docks unmount
-	 * when nothing is active; the two never overlap). */
-	useEnterSubmits(sendNext, sessionFindScopeRef);
 
 	const syncFromServer = useCallback(async () => {
 		const record = await readRecord().catch(() => undefined);
 		if (!record) return;
+		if (record.paper !== undefined) setPaperState(record.paper);
 		if (Array.isArray(record.turns)) setTurns(record.turns);
 		setPricing(record.pricing);
 		// The continuation seam (contracts.ts protocol §4): a job result
@@ -1240,6 +1336,7 @@ export function Chat({
 	// The live plan popup (wave 4): opened by any transcript plan block, the
 	// top-bar plan chip, and the dock band's marginalia.
 	const [planOpen, setPlanOpen] = useState(false);
+	const [paperOutlineOpen, setPaperOutlineOpen] = useState(false);
 	// Real plan presence — gates the marginalia's clickable flank. A JSX
 	// element is always truthy; gating on the node alone mounted a phantom
 	// (invisible, clickable) button in the bottom-right whenever a question
@@ -1256,7 +1353,8 @@ export function Chat({
 	// Figure focus (2026-10-07): the figure card's fullscreen button — same
 	// overlay shell as mermaid, but carrying the raw svg + the card's invert
 	// state so the fullscreen view stays faithful to the toggled card.
-	const [figureFocus, setFigureFocus] = useState<{ svg: string; inverted: boolean } | { image: SessionImage } | null>(null);
+	const [figureFocus, setFigureFocus] = useState<{ svg: string; inverted: boolean; echartsSpec?: import("@/src/core").EChartsVisualSpec } | { image: SessionImage } | null>(null);
+	const [demoFocus, setDemoFocus] = useState<SessionDemo | null>(null);
 
 	// Overlay mirrors for the layered-Esc gate (owner 2026-10-04): the
 	// lh:kbd-abort-turn handler reads these at EVENT time — declared here
@@ -1268,6 +1366,8 @@ export function Chat({
 	// document level by the overlay itself); the window chain must stay out.
 	const figureFocusRef = useRef(figureFocus);
 	figureFocusRef.current = figureFocus;
+	const demoFocusRef = useRef(demoFocus);
+	demoFocusRef.current = demoFocus;
 	const planOpenRef = useRef(planOpen);
 	planOpenRef.current = planOpen;
 	const setupOpenRef = useRef(setupOpen);
@@ -1275,6 +1375,161 @@ export function Chat({
 	// The session's live plan (drives the top-bar chip; the marginalia
 	// derives its own from the same transcript).
 	const planTree = useMemo(() => latestTree(messages), [messages]);
+	const paperOutline = useMemo(
+		() => (kind === "paper" ? (latestPaperOutline(messages) ?? paperState?.outline ?? null) : null),
+		[kind, messages, paperState?.outline],
+	);
+	const sectionThreadsEnabled = kind === "paper" && isPaperSectionThreadsEnabled(paperState);
+	const activePaperSectionId = useMemo(
+		() => (sectionThreadsEnabled ? resolveActivePaperSectionId(paperState) : undefined),
+		[sectionThreadsEnabled, paperState],
+	);
+	const activePaperSectionRef = useRef(activePaperSectionId);
+	activePaperSectionRef.current = activePaperSectionId;
+	useEffect(() => {
+		setActiveSectionId(activePaperSectionId);
+	}, [activePaperSectionId, setActiveSectionId]);
+	const paperDirectoryEntries = useMemo(
+		() => (sectionThreadsEnabled ? derivePaperDirectoryEntries(paperOutline ?? undefined, paperState) : []),
+		[sectionThreadsEnabled, paperOutline, paperState],
+	);
+	const activePaperDirectoryEntry = useMemo(
+		() => (activePaperSectionId ? paperDirectoryEntries.find((e) => e.id === activePaperSectionId) : undefined),
+		[activePaperSectionId, paperDirectoryEntries],
+	);
+	const selectPaperSection = useCallback(
+		(sectionId: string) => {
+			if (!sectionThreadsEnabled || !paperState) return;
+			const prevSectionId = activePaperSectionId;
+			activePaperSectionRef.current = sectionId;
+			const nextMessages =
+				sectionId === prevSectionId
+					? nativeMessages
+					: (paperState.sections?.[sectionId]?.messages ?? []);
+			setPaperState((prev) => {
+				if (!prev) return prev;
+				const nextSections =
+					prevSectionId && prevSectionId !== sectionId && prev.sections?.[prevSectionId]
+						? {
+								...prev.sections,
+								[prevSectionId]: {
+									...prev.sections[prevSectionId]!,
+									messages: [...nativeMessages],
+								},
+							}
+						: prev.sections;
+				return {
+					...prev,
+					activeSectionId: sectionId,
+					...(nextSections ? { sections: nextSections } : {}),
+				};
+			});
+			switchSectionMessages(sectionId, nextMessages);
+			void fetch(`/api/chats/${encodeURIComponent(chatId)}/paper`, {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ activeSectionId: sectionId }),
+			}).catch(() => {});
+		},
+		[activePaperSectionId, chatId, nativeMessages, paperState, sectionThreadsEnabled, switchSectionMessages],
+	);
+	const paperOutlineStatuses = useMemo(
+		() => (paperOutline ? derivePaperOutlineStatuses(paperOutline, messages) : null),
+		[paperOutline, messages],
+	);
+	const paperSectionMessageIds = useMemo(
+		() => (paperOutline ? derivePaperSectionMessageIds(paperOutline, messages) : undefined),
+		[paperOutline, messages],
+	);
+
+	const paperContinueReady = isPaperContinueReady({
+		kind,
+		paperStatus: paperState?.status,
+		hasPendingQuestion: !!pending || pluginOwnsDock,
+		busy,
+		compacting,
+		hasAssistantTurn: nativeMessages.some((m) => m.role === "assistant"),
+		outline: paperOutline ?? undefined,
+		statuses: paperOutlineStatuses ?? undefined,
+		paper: paperState ?? undefined,
+		activeSectionId: activePaperSectionId,
+	});
+	const continueReady = nextReady || paperContinueReady;
+	const sendNext = useCallback(() => {
+		if (!continueReady || submissionRunner.occupied) return;
+		if (pendingTextInput) { void prepareText(); return; }
+		if (sectionThreadsEnabled && paperContinueReady && paperState) {
+			const nextSectionId = resolveNextPaperSectionId(paperState, activePaperSectionId);
+			if (nextSectionId && nextSectionId !== activePaperSectionId) {
+				const nextMessages = paperState.sections?.[nextSectionId]?.messages ?? [];
+				setPaperState((prev) => (prev ? { ...prev, activeSectionId: nextSectionId } : prev));
+				switchSectionMessages(nextSectionId, nextMessages);
+			}
+		}
+		void send({ type: paperContinueReady ? "paper-continue" : "next" });
+	}, [continueReady, paperContinueReady, sectionThreadsEnabled, paperState, activePaperSectionId, switchSectionMessages, send, submissionRunner, pendingTextInput]);
+
+	/* ENTER FROM ANYWHERE (owner round 16 refinement, 2026-10-06 —
+	 * keyboard-first): the move-on must not require composer focus. The
+	 * window-level Enter (typing surfaces and buttons excluded — a
+	 * focused composer/button keeps its own lane, so no double fire)
+	 * fires the signal from body focus, a scroll, anywhere. sendNext
+	 * self-guards on continueReady, so the listener is inert outside the
+	 * pause — the dock-mounted listeners are gone by then (docks unmount
+	 * when nothing is active; the two never overlap). */
+	useEnterSubmits(sendNext, sessionFindScopeRef);
+	const submitPaperJump = useCallback(
+		(sectionId: string) => {
+			if (busy || pending || pluginOwnsDock) return;
+			setPaperOutlineOpen(false);
+			void send({ type: "paper-jump", sectionId });
+		},
+		[busy, pending, pluginOwnsDock, send],
+	);
+	const stagePaperJump = useCallback(
+		(section: PaperOutlineSection) => {
+			recordComposerText(formatPaperJumpDraft(section));
+			setComposerDraftRevision((r) => r + 1);
+		},
+		[recordComposerText],
+	);
+	const locatePaperSection = useCallback(
+		(sectionId: string) => {
+			const messageId = paperSectionMessageIds?.get(sectionId);
+			const container = transcriptElementRef.current;
+			const target = messageId
+				? (container?.querySelector(`[data-message-id="${messageId}"]`) as HTMLElement | null)
+				: null;
+			if (!target) {
+				const section = paperOutline?.sections.find((s) => s.id === sectionId);
+				if (busy || pending || pluginOwnsDock) {
+					if (section) stagePaperJump(section);
+				} else {
+					submitPaperJump(sectionId);
+				}
+				return;
+			}
+			setPaperOutlineOpen(false);
+			requestAnimationFrame(() => {
+				if (typeof target.scrollIntoView === "function") {
+					target.scrollIntoView({ behavior: "smooth", block: "center" });
+				}
+				target.classList.add("lh-source-highlight");
+				setTimeout(() => {
+					target.classList.remove("lh-source-highlight");
+				}, 1600);
+			});
+		},
+		[
+			busy,
+			paperOutline?.sections,
+			paperSectionMessageIds,
+			pending,
+			pluginOwnsDock,
+			stagePaperJump,
+			submitPaperJump,
+		],
+	);
 
 	// ── Session usage (wave-4 stats bar) ──
 	// The money channel: the record's turns log and read-time server Pi
@@ -1331,6 +1586,7 @@ export function Chat({
 		// branch — the re-fire-on-dep-churn wart, fixed S3).
 		prevStatusRef.current = status;
 		if (!transitioned) return;
+		if (kind === "paper") void refreshPaperState();
 		// immediate: turns-only refetch — the stats bar updates even while
 		// the server's persist/endTurn lags the client by milliseconds
 		void syncTurns();
@@ -1619,8 +1875,9 @@ export function Chat({
 		<SessionMermaidContext.Provider
 			value={{
 				openMermaid: setMermaidFocus,
-				openFigure: (svg, inverted) => setFigureFocus({ svg, inverted }),
+				openFigure: (svg, inverted, echartsSpec) => setFigureFocus({ svg, inverted, echartsSpec }),
 				openImage: image => setFigureFocus({ image }),
+				openDemo: setDemoFocus,
 			}}
 		>
 		<JobsContext.Provider value={jobs}>
@@ -1715,7 +1972,16 @@ export function Chat({
 					{/* The plan chip (owner, plan-placement round): session-level
 					    structure beside the phase chip — access to the full-DAG popup
 					    at every width; the marginalia is the wide-screen glance view. */}
-					{planTree && (
+					{kind === "paper" && ((sectionThreadsEnabled && paperDirectoryEntries.length > 0) || (paperOutline && paperOutlineStatuses)) ? (
+						<PaperOutlineChip
+							outline={paperOutline}
+							statuses={paperOutlineStatuses}
+							directoryEntries={sectionThreadsEnabled ? paperDirectoryEntries : undefined}
+							activeSectionId={sectionThreadsEnabled ? activePaperSectionId : undefined}
+							open={paperOutlineOpen}
+							onClick={() => setPaperOutlineOpen((v) => !v)}
+						/>
+					) : kind !== "paper" && planTree ? (
 						<Hint label="Open the full plan" side="bottom">
 <button
 							type="button"
@@ -1730,7 +1996,7 @@ export function Chat({
 							Plan
 						</button>
 </Hint>
-					)}
+					) : null}
 					{/* The extraction ring (owner-locked redesign, 2026-09-24): fills
 					    with uncovered vs the chunk threshold, pulses while a run is in
 					    flight, vanishes when the graph is off. Click → the exact
@@ -1751,24 +2017,109 @@ export function Chat({
 							<DumbbellIcon className="size-3" />
 							Practice
 						</span>
+					) : kind === "paper" ? (
+						<span className="flex shrink-0 items-center gap-1">
+							<span
+								data-testid="phase-chip"
+								data-phase="paper"
+								aria-hidden="true"
+								className="pointer-events-none flex shrink-0 select-none items-center gap-1 text-xs font-medium uppercase tracking-wide text-muted-foreground"
+							>
+								<BookOpenIcon className="size-3" />
+								Paper
+							</span>
+							{paperLocalDirPath(paperState) && (
+								<PaperOpenFolderButton chatId={chatId} dirPath={paperLocalDirPath(paperState)!} />
+							)}
+						</span>
 					) : (
 						<PhaseChip phase={phases.at(-1) ?? "probe"} />
 					)}
 					<PluginSessionTopBarActions readContext={actionContext} captureContext={captureActionContext} refreshRef={refreshPluginActions} />
 				</TopBar>
 
-				<SessionFind scopeRef={sessionFindScopeRef} scrollContextRef={scrollContextRef} />
+				<SessionFind scopeRef={sessionFindScopeRef} scrollContextRef={scrollContextRef} paperSearch={sectionThreadsEnabled && activePaperSectionId ? { activeSectionId: activePaperSectionId, entries: paperDirectoryEntries, sections: paperState?.sections, activeMessages: nativeMessages, onSelectSection: selectPaperSection } : undefined} />
 				<div ref={sessionFindScopeRef} className="relative flex min-h-0 flex-1">
-				<Conversation className="h-full min-w-0 flex-1" initial="instant" contextRef={scrollContextRef}>
+				{(() => {
+					const conversationNode = (
+						<Conversation className="h-full min-w-0 flex-1" initial="instant" contextRef={scrollContextRef}>
+					{sectionThreadsEnabled && paperState?.status === "ready" && activePaperSectionId && (
+						<PaperSectionSwitcher
+							entries={paperDirectoryEntries}
+							activeSectionId={activePaperSectionId}
+							runningSectionId={runningSectionId}
+							canReread={!busy && !pending && !pluginOwnsDock && !isArchivedPaperSection && messages.length > 0}
+							canReset={!isArchivedPaperSection && runningSectionId !== activePaperSectionId && messages.length > 0}
+							canExport={messages.length > 0}
+							onExportSection={() => {
+								const link = document.createElement("a");
+								link.href = `/api/chats/${encodeURIComponent(chatId)}/markdown?sectionId=${encodeURIComponent(activePaperSectionId)}`;
+								link.click();
+							}}
+							onSelectSection={selectPaperSection}
+							onOpenFind={() => window.dispatchEvent(new CustomEvent(kbdEventForChat("find")))}
+							onRereadSection={() => void send({ type: "paper-reread" })}
+							onResetSection={() => {
+								const targetId = activePaperSectionId;
+								void fetch(`/api/chats/${encodeURIComponent(chatId)}/paper`, {
+									method: "POST",
+									headers: { "Content-Type": "application/json" },
+									body: JSON.stringify({ action: "reset-section", sectionId: targetId }),
+								})
+									.then(async (res) => {
+										if (!res.ok) return;
+										const data = (await res.json().catch(() => null)) as { paper?: PaperSessionState } | null;
+										const resetSection = data?.paper?.sections?.[targetId];
+										if (resetSection) {
+											setPaperState((prev) => prev ? {
+												...prev,
+												sections: { ...prev.sections, [targetId]: resetSection },
+											} : prev);
+										}
+										if (activePaperSectionRef.current === targetId) switchSectionMessages(targetId, []);
+									})
+									.catch(() => {});
+							}}
+						/>
+					)}
 					<SessionMessageNavigation />
 					<TranscriptElementReporter onElement={setTranscriptElement} />
 					<ConversationContent className="min-h-full gap-0 p-0">
 						<div data-session-find-root="" className={`${COLUMN} flex flex-1 flex-col gap-4 pt-4`}>
-							{messages.length === 0 && !busy && (
-								<ConversationEmptyState
-									title="New session"
-									description="The teacher will open by probing what you already know."
+							{kind === "paper" && paperState && paperState.status !== "ready" && (
+								<PaperStatusBanner
+									paper={paperState}
+									job={paperJob}
+									readingStarted={hasConfirmedConversation}
+									busy={paperActionBusy}
+									onCancel={() => void handlePaperAction({ action: "cancel" })}
+									onRetry={() => void handlePaperAction({ action: "retry" })}
+									onReplace={(selected: SelectedPaper) =>
+										void handlePaperAction({
+											action: "replace",
+											paper: selected.cacheKey
+												? { cacheKey: selected.cacheKey }
+												: { sourcePath: selected.sourcePath },
+										})
+									}
 								/>
+							)}
+							{messages.length === 0 && !busy && (
+								sectionThreadsEnabled &&
+								paperState?.status === "ready" &&
+								activePaperDirectoryEntry &&
+								activePaperDirectoryEntry.id !== PAPER_OVERVIEW_SECTION_ID ? (
+									<PaperSectionEmptyState
+										entry={activePaperDirectoryEntry}
+										busy={busy}
+										onStart={() => void send({ type: "paper-jump", sectionId: activePaperDirectoryEntry.id })}
+									/>
+								) : (
+									<ConversationEmptyState
+										title="New session"
+										description="The teacher will open by probing what you already know."
+									/>
+								)
 							)}
 
 							{messages.map((m, mi) =>
@@ -1825,6 +2176,30 @@ export function Chat({
 														Next problem
 													</div>
 												);
+											case "data-paper-jump": {
+												const jump = (part.data ?? {}) as { title?: string };
+												return (
+													<div
+														key={pi}
+														data-testid="paper-jump-line"
+														className="my-4 flex items-center justify-center gap-1.5 font-ui text-xs font-medium tracking-wide text-muted-foreground"
+													>
+														<ArrowRightIcon className="size-3" />
+														跳转至：{jump.title ?? "指定小节"}
+													</div>
+												);
+											}
+											case "data-paper-continue":
+												return (
+													<div
+														key={pi}
+														data-testid="paper-continue-line"
+														className="my-4 flex items-center justify-center gap-1.5 font-ui text-xs font-medium tracking-wide text-muted-foreground"
+													>
+														<ArrowRightIcon className="size-3" />
+														继续 / 下一节
+													</div>
+												);
 											default:
 												return null;
 										}
@@ -1869,6 +2244,7 @@ export function Chat({
 										    Rendered WITHOUT the Message wrapper — that is the bubble. */
 											<div
 										data-testid="user-message"
+										data-source-message-id={m.id}
 										data-older-transcript-row={mi < newestTurnFrom ? "" : undefined}
 										/* THE DOCUMENT, ALL-IN (owner rounds two+three, 2026-10-07):
 										    no chat side — the user message is a full-width card-color
@@ -1889,7 +2265,7 @@ export function Chat({
 												<SubmittedImages images={m.parts.filter((part) => part.type === "image").map(part => ({ type: "image" as const, data: part.data as string, mimeType: part.mimeType as string }))} />
 											</div>
 									) : (
-									<Message from="assistant" className="max-w-full" data-older-transcript-row={mi < newestTurnFrom ? "" : undefined}>
+									<Message from="assistant" className="max-w-full" data-message-id={m.id} data-older-transcript-row={mi < newestTurnFrom ? "" : undefined}>
 									<MessageContent className="w-full">
 											{m.parts.map((part, pi) => {
 												if (part.pluginProblem) return <ProblemCard key={pi} part={{ ...part, state: part.state ?? "input-available", toolCallId: part.toolCallId ?? "" }} />;
@@ -1970,7 +2346,7 @@ export function Chat({
 														// transcript; answered ones render as graded records.
 														if (part.state === "output-available") {
 															return (
-																<AnsweredCard key={pi} answer={part.output as QuestionAnswerData} input={part.input} toolCallId={part.toolCallId} />
+																<div key={pi} data-source-message-id={part.sourceMessageId}><AnsweredCard answer={part.output as QuestionAnswerData} input={part.input} toolCallId={part.toolCallId} /></div>
 															);
 														}
 														return null;
@@ -1978,7 +2354,7 @@ export function Chat({
 													default: {
 														// Built-in presentation stays authoritative; plugin renderers
 														// extend only the generic native-tool fallback slot.
-														if (part.type.startsWith("tool-")) return <ToolPartRenderer key={pi} part={part} />;
+														if (part.type.startsWith("tool-")) return <div key={pi} data-source-message-id={part.sourceMessageId}><ToolPartRenderer part={part} /></div>;
 														return null;
 													}
 												}
@@ -2120,6 +2496,44 @@ export function Chat({
 						)
 					}
 					composer={
+						<>
+						{isArchivedPaperSection && (
+							<div
+								data-testid="paper-section-archived-banner"
+								className="pointer-events-auto mb-2 rounded-md border border-border bg-muted/60 px-3 py-2 text-xs text-muted-foreground"
+							>
+								该分节已归档（只读），可随时查阅历史讲解，不支持发起新对话。
+							</div>
+						)}
+						{sectionConflict && (
+							<div
+								data-testid="paper-section-conflict-banner"
+								className="pointer-events-auto mb-2 flex items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-foreground"
+							>
+								<span>{sectionConflict.message}</span>
+								<div className="flex shrink-0 items-center gap-1.5">
+									<button
+										type="button"
+										data-testid="paper-section-conflict-jump"
+										onClick={() => {
+											const target = sectionConflict.runningSectionId;
+											clearSectionConflict();
+											selectPaperSection(target);
+										}}
+										className="cursor-pointer rounded bg-primary px-2 py-1 text-[11px] font-medium text-primary-foreground hover:bg-primary/90"
+									>
+										跳回正在生成的分节
+									</button>
+									<button
+										type="button"
+										onClick={clearSectionConflict}
+										className="cursor-pointer rounded px-1.5 py-1 text-[11px] text-muted-foreground hover:bg-muted"
+									>
+										知道了
+									</button>
+								</div>
+							</div>
+						)}
 						<ChatSessionComposer
 							// Stop aborts ANY in-flight turn (stream-reattach wave): the
 							// square renders while a reattached/wake turn runs too — the
@@ -2139,10 +2553,19 @@ export function Chat({
 							// The pause affordance (owner round 16): the placeholder
 							// IS the hint — empty state, exactly where Enter-on-empty
 							// applies.
-							nextProblem={nextReady}
+							nextProblem={continueReady}
 							onNext={sendNext}
-							placeholder={nextReady ? "Ask anything, or press Enter for the next one." : undefined}
+							nextLabel={paperContinueReady ? "继续 / 下一节" : undefined}
+							nextTestId={paperContinueReady ? "paper-continue-button" : undefined}
+							placeholder={
+								nextReady
+									? "Ask anything, or press Enter for the next one."
+									: paperContinueReady
+										? "随时输入追问，或按 Enter 继续 / 下一节…"
+										: undefined
+							}
 						/>
+						</>
 					}
 					onSubmitAnswer={(output) => {
 						if (!pending) return;
@@ -2165,25 +2588,53 @@ export function Chat({
 					}}
 				/>
 				</Conversation>
-				{sideThread.state?.mode === "panel" && (
-					<SideThreadPanel>
-						<SideThreadBody
-							key={sideThread.state.threadId}
-							state={sideThread.state}
-							chatId={chatId}
-							draft={sideThread.draftFor(sideThread.state.threadId)}
-							readDraft={sideThread.draftFor.bind(null, sideThread.state.threadId)}
-							dictation={sideDictationFor(sideThread.state.threadId)}
-							onDraftChange={sideThread.saveDraft.bind(null, sideThread.state.threadId)}
-							onAsk={(text, retry) => sideThread.ask(text, retry, sideThread.state!.threadId)}
-							onStop={sideThread.stop}
-							onExpand={sideThread.expand}
-							onFloat={sideThread.float}
-							onClose={closeSideThread}
-							onCurrentStep={goToCurrentSideStep}
-						/>
-					</SideThreadPanel>
-				)}
+					);
+					const paperWorkbenchActive = kind === "paper" && paperState?.status === "ready";
+					const sidePanelNode = sideThread.state?.mode === "panel" ? (
+						<SideThreadPanel variant={paperWorkbenchActive ? "overlay" : "column"}>
+							<SideThreadBody
+								key={sideThread.state.threadId}
+								state={sideThread.state}
+								chatId={chatId}
+								draft={sideThread.draftFor(sideThread.state.threadId)}
+								readDraft={sideThread.draftFor.bind(null, sideThread.state.threadId)}
+								dictation={sideDictationFor(sideThread.state.threadId)}
+								onDraftChange={sideThread.saveDraft.bind(null, sideThread.state.threadId)}
+								onAsk={(text, retry) => sideThread.ask(text, retry, sideThread.state!.threadId)}
+								onStop={sideThread.stop}
+								onExpand={sideThread.expand}
+								onFloat={sideThread.float}
+								onClose={closeSideThread}
+								onCurrentStep={goToCurrentSideStep}
+							/>
+						</SideThreadPanel>
+					) : null;
+					return (
+						<>
+							{paperWorkbenchActive ? (
+								<PaperWorkbench
+									chatId={chatId}
+									paperState={paperState}
+									messages={messages}
+									rightOverlay={sidePanelNode}
+									rightScrollElement={transcriptElement}
+									onSelectSection={sectionThreadsEnabled ? selectPaperSection : undefined}
+									onRegisterLeftPane={setPaperLeftPane}
+									onRegisterCitationLocator={(locator) => {
+										paperCitationLocatorRef.current = locator;
+									}}
+								>
+									{conversationNode}
+								</PaperWorkbench>
+							) : (
+								<>
+									{conversationNode}
+									{sidePanelNode}
+								</>
+							)}
+						</>
+					);
+				})()}
 
 				{sideThread.state?.mode === "popover" && (
 					<SideThreadPopover
@@ -2217,8 +2668,33 @@ export function Chat({
 						onClose={() => setFigureFocus(null)}
 					/>
 				)}
+				{demoFocus !== null && (
+					<DemoOverlay demo={demoFocus} onClose={() => setDemoFocus(null)} />
+				)}
 				{planOpen && <PlanPopup messages={messages} onClose={() => setPlanOpen(false)} />}
-				<SelectionToolbar viewport={transcriptElement} actions={selectionActions} />
+				{paperOutlineOpen && ((sectionThreadsEnabled && paperDirectoryEntries.length > 0) || (paperOutline && paperOutlineStatuses)) && (
+					<PaperOutlineDrawer
+						outline={paperOutline}
+						statuses={paperOutlineStatuses}
+						directoryEntries={sectionThreadsEnabled ? paperDirectoryEntries : undefined}
+						activeSectionId={sectionThreadsEnabled ? activePaperSectionId : undefined}
+						sectionMessageIds={paperSectionMessageIds}
+						chatId={chatId}
+						paperDirPath={paperLocalDirPath(paperState)}
+						busy={busy}
+						hasPendingCheck={Boolean(pending || pluginOwnsDock)}
+						onLocate={locatePaperSection}
+						onSelectSection={sectionThreadsEnabled ? selectPaperSection : undefined}
+						onJump={submitPaperJump}
+						onStageJump={stagePaperJump}
+						onClose={() => setPaperOutlineOpen(false)}
+					/>
+				)}
+				<SelectionToolbar
+					viewport={transcriptElement}
+					extraViewports={kind === "paper" && paperState?.status === "ready" && paperLeftPane ? [paperLeftPane] : []}
+					actions={selectionActions}
+				/>
 				{citationEdit && (
 					<CitationCommentPopover
 						key={`${citationEdit.start}:${citationEdit.link}`}

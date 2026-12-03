@@ -6,13 +6,20 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PATHS } from "../../../config.ts";
 import { emit } from "../../core/events.ts";
+import { invalidateArchiveFigureCalibration } from "./paper-figures.ts";
 import {
 	DEFAULT_MINERU_SETTINGS,
 	effectiveMineruTierForPath,
+	isMineruPdfPath,
+	formatMineruProgressActivity,
 	isMineruSupportedPath,
 	isMineruTier,
+	isSafeArchiveFilename,
 	isValidMineruCacheKey,
+	type MineruArchiveOrigin,
 	type MineruCacheEntrySummary,
+	type MineruProgress,
+	type MineruProgressStage,
 	type MineruSettings,
 	type MineruTier,
 } from "../../core/mineru.ts";
@@ -50,6 +57,12 @@ export interface MineruCacheMeta {
 	imageFiles: string[];
 	createdAt: string;
 	updatedAt: string;
+	dirName?: string;
+	markdownFile?: string;
+	originalFile?: string;
+	origin?: MineruArchiveOrigin;
+	title?: string;
+	submittedName?: string;
 }
 
 export interface MineruBridgeRequest {
@@ -80,7 +93,12 @@ export type MineruBridgeResponse =
 
 export type MineruBridgeExecutor = (
 	req: MineruBridgeRequest,
-	ctx: { pythonPath: string; scriptPath: string; signal?: AbortSignal },
+	ctx: {
+		pythonPath: string;
+		scriptPath: string;
+		signal?: AbortSignal;
+		onProgress?: (progress: MineruProgress) => void;
+	},
 ) => Promise<MineruBridgeResponse>;
 
 export type MineruPrepareResult =
@@ -92,6 +110,7 @@ export type MineruPrepareResult =
 			markdownPath: string;
 			pagesJsonPath: string;
 			imagesDir?: string;
+			originalPath?: string;
 			meta: MineruCacheMeta;
 			pages: MineruPageEntry[];
 			markdown: string;
@@ -223,8 +242,46 @@ export function resolveMineruEnvironment(
 	return null;
 }
 
-/** Default executor: spawns `mineru-bridge.py` with stdin JSON and parses one stdout JSON envelope. */
-export const spawnMineruBridge: MineruBridgeExecutor = async (req, { pythonPath, scriptPath, signal }) => {
+const PROGRESS_STAGES = new Set<MineruProgressStage>([
+	"queued",
+	"preflight",
+	"connecting",
+	"parsing",
+	"fetching",
+	"images",
+	"finalizing",
+]);
+
+function parseProgressEvent(raw: unknown): MineruProgress | null {
+	if (!raw || typeof raw !== "object") return null;
+	const obj = raw as Record<string, unknown>;
+	if (obj.type !== "progress") return null;
+	if (typeof obj.stage !== "string" || !PROGRESS_STAGES.has(obj.stage as MineruProgressStage)) return null;
+	if (typeof obj.label !== "string" || !obj.label.trim()) return null;
+	const progress: MineruProgress = {
+		stage: obj.stage as MineruProgressStage,
+		label: obj.label,
+	};
+	if (typeof obj.percent === "number" && Number.isFinite(obj.percent)) {
+		progress.percent = Math.max(0, Math.min(100, Math.round(obj.percent)));
+	}
+	if (typeof obj.completed === "number" && Number.isFinite(obj.completed)) {
+		progress.completed = obj.completed;
+	}
+	if (typeof obj.total === "number" && Number.isFinite(obj.total)) {
+		progress.total = obj.total;
+	}
+	if (obj.unit === "pages" || obj.unit === "images") {
+		progress.unit = obj.unit;
+	}
+	if (typeof obj.detail === "string" && obj.detail.trim()) {
+		progress.detail = obj.detail;
+	}
+	return progress;
+}
+
+/** Default executor: spawns `mineru-bridge.py` with stdin JSON and streams NDJSON progress + final envelope. */
+export const spawnMineruBridge: MineruBridgeExecutor = async (req, { pythonPath, scriptPath, signal, onProgress }) => {
 	signal?.throwIfAborted();
 	const timeoutMs = Number(process.env.LH_MINERU_TIMEOUT_MS) || DEFAULT_BRIDGE_TIMEOUT_MS;
 	return await new Promise<MineruBridgeResponse>((resolve, reject) => {
@@ -232,9 +289,28 @@ export const spawnMineruBridge: MineruBridgeExecutor = async (req, { pythonPath,
 			stdio: ["pipe", "pipe", "pipe"],
 			env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
 		});
-		let stdout = "";
+		let stdoutBuf = "";
 		let stderr = "";
 		let settled = false;
+		let finalResponse: MineruBridgeResponse | null = null;
+
+		const processStdoutLine = (rawLine: string) => {
+			const trimmed = rawLine.trim();
+			if (!trimmed) return;
+			try {
+				const parsed = JSON.parse(trimmed) as unknown;
+				const progress = parseProgressEvent(parsed);
+				if (progress) {
+					onProgress?.(progress);
+					return;
+				}
+				if (parsed && typeof parsed === "object" && typeof (parsed as MineruBridgeResponse).ok === "boolean") {
+					finalResponse = parsed as MineruBridgeResponse;
+				}
+			} catch {
+				/* ignore noisy non-JSON lines */
+			}
+		};
 
 		const cleanup = () => {
 			clearTimeout(timer);
@@ -284,10 +360,17 @@ export const spawnMineruBridge: MineruBridgeExecutor = async (req, { pythonPath,
 		child.stdout.setEncoding("utf8");
 		child.stderr.setEncoding("utf8");
 		child.stdout.on("data", (chunk: string) => {
-			stdout += chunk;
+			stdoutBuf += chunk;
+			let newlineIdx = stdoutBuf.indexOf("\n");
+			while (newlineIdx !== -1) {
+				const line = stdoutBuf.slice(0, newlineIdx);
+				stdoutBuf = stdoutBuf.slice(newlineIdx + 1);
+				processStdoutLine(line);
+				newlineIdx = stdoutBuf.indexOf("\n");
+			}
 		});
 		child.stderr.on("data", (chunk: string) => {
-			if (stderr.length < 16_384) stderr += chunk;
+			stderr = (stderr + chunk).slice(-16_384);
 		});
 		child.once("error", (err) => {
 			if (settled) return;
@@ -299,22 +382,16 @@ export const spawnMineruBridge: MineruBridgeExecutor = async (req, { pythonPath,
 			if (settled) return;
 			settled = true;
 			cleanup();
-			const lines = stdout
-				.split(/\r?\n/)
-				.map((l) => l.trim())
-				.filter(Boolean);
-			for (let i = lines.length - 1; i >= 0; i--) {
-				try {
-					const parsed = JSON.parse(lines[i]!) as MineruBridgeResponse;
-					if (parsed && typeof parsed.ok === "boolean") {
-						resolve(parsed);
-						return;
-					}
-				} catch {
-					/* scan backwards for valid envelope */
-				}
+			if (stdoutBuf.trim()) {
+				processStdoutLine(stdoutBuf);
+				stdoutBuf = "";
 			}
-			const tail = stderr.trim().split(/\r?\n/).slice(-3).join(" ").trim();
+			if (finalResponse) {
+				resolve(finalResponse);
+				return;
+			}
+			const cleanStderr = stderr.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+			const tail = cleanStderr.trim().split(/\r?\n/).slice(-3).join(" ").trim();
 			resolve({
 				ok: false,
 				code: "failed",
@@ -378,11 +455,263 @@ async function verifyAssetFiles(baseDir: string, relPaths: readonly string[]): P
 	return true;
 }
 
+const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i;
+const ARCHIVE_BASE_NAME_MAX_CHARS = 100;
+
+const TITLE_NOISE_EXACT = new Set([
+	"article",
+	"research article",
+	"original article",
+	"review",
+	"review article",
+	"letter",
+	"letters",
+	"brief communication",
+	"communication",
+	"technical note",
+	"perspective",
+	"commentary",
+	"editorial",
+	"erratum",
+	"corrigendum",
+	"preprint",
+	"under review",
+	"draft",
+	"manuscript",
+	"contents",
+	"table of contents",
+	"abstract",
+	"introduction",
+	"references",
+	"acknowledgments",
+	"acknowledgements",
+	"appendix",
+	"supplementary material",
+	"supplementary information",
+	"nature",
+	"science",
+	"nature communications",
+	"pnas",
+	"proceedings",
+	"untitled",
+	"powerpoint presentation",
+	"latex",
+]);
+
+const TITLE_NOISE_PREFIX_RE = /^(?:arxiv:|doi:|https?:\/\/|issn\b|isbn\b|vol\.?\s*\d|volume\s+\d|pp\.?\s*\d|pages?\s*\d|published\s+(?:online|in|as)\b|accepted\s+(?:at|for)\b|submitted\s+to\b|copyright\b|©|microsoft\s+word\s*-)/i;
+
+function stripInlineDecorations(raw: string): string {
+	let s = raw.trim();
+	// Strip leading markdown heading markers if any
+	s = s.replace(/^#{1,6}\s+/, "");
+	// Markdown links [label](url) -> label
+	s = s.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+	// Inline code / bold / italic
+	s = s.replace(/`([^`]*)`/g, "$1");
+	s = s.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/__([^_]+)__/g, "$1");
+	s = s.replace(/\*([^*]+)\*/g, "$1").replace(/_([^_]+)_/g, "$1");
+	// LaTeX math delimiters
+	s = s.replace(/\$\$([^$]+)\$\$/g, "$1").replace(/\$([^$]+)\$/g, "$1");
+	// Common LaTeX text wrappers \cmd{inner} -> inner
+	for (let i = 0; i < 3; i++) {
+		s = s.replace(/\\(?:text|mathrm|mathbf|textbf|textit|emph|mathsf|mathtt|mathcal|title)\{([^{}]*)\}/g, "$1");
+	}
+	// Remaining LaTeX commands without braces
+	s = s.replace(/\\[a-zA-Z]+\s*/g, " ");
+	return s;
+}
+
+export function sanitizeArchiveBaseName(raw: string): string {
+	let s = stripInlineDecorations(raw);
+	// Normalize colons to " - "
+	s = s.replace(/\s*[:：]\s*/g, " - ");
+	// Remove cross-platform illegal characters and control chars
+	s = s.replace(/[\\/*?"<>|\x00-\x1f\x7f]/g, "");
+	// Collapse whitespace
+	s = s.replace(/\s+/g, " ").trim();
+	// Strip trailing dots and spaces (Windows requirement)
+	s = s.replace(/[. ]+$/, "").trim();
+	// Truncate to max chars
+	if (s.length > ARCHIVE_BASE_NAME_MAX_CHARS) {
+		s = s.slice(0, ARCHIVE_BASE_NAME_MAX_CHARS).replace(/[. ]+$/, "").trim();
+	}
+	if (!s) return "Untitled";
+	if (WINDOWS_RESERVED_NAME_RE.test(s)) {
+		const suffix = " _";
+		const maxBase = ARCHIVE_BASE_NAME_MAX_CHARS - suffix.length;
+		s = `${s.slice(0, maxBase)}${suffix}`;
+	}
+	return s;
+}
+
+function isNoiseTitleCandidate(raw: string): boolean {
+	const cleaned = stripInlineDecorations(raw).replace(/\s+/g, " ").trim();
+	if (cleaned.length < 4) return true;
+	const alnumCjk = cleaned.match(/[a-zA-Z0-9\u4e00-\u9fff]/g);
+	if (!alnumCjk || alnumCjk.length < 2) return true;
+	// Pure numbers / punctuation
+	if (/^[\d\s.,\-:;()[\]/]+$/.test(cleaned)) return true;
+	const lower = cleaned.toLowerCase();
+	if (TITLE_NOISE_EXACT.has(lower)) return true;
+	if (TITLE_NOISE_PREFIX_RE.test(cleaned)) return true;
+	return false;
+}
+
+export function extractPaperTitleFromPages(
+	pages: readonly MineruPageEntry[],
+	sourcePath: string,
+	submittedName?: string,
+): string {
+	const fallbackName = submittedName ?? path.basename(sourcePath);
+	const stem = path.basename(fallbackName, path.extname(fallbackName));
+	if (!isMineruPdfPath(sourcePath)) {
+		return sanitizeArchiveBaseName(stem);
+	}
+	const frontPages = pages.slice(0, 2);
+	const h1Candidates: string[] = [];
+	const h2Candidates: string[] = [];
+	for (const page of frontPages) {
+		const lines = page.markdown.replace(/\r\n/g, "\n").split("\n");
+		for (const line of lines) {
+			const trimmed = line.trim();
+			const h1 = /^#\s+(.+?)\s*$/.exec(trimmed);
+			if (h1?.[1]) {
+				h1Candidates.push(h1[1]);
+				continue;
+			}
+			const h2 = /^##\s+(.+?)\s*$/.exec(trimmed);
+			if (h2?.[1]) {
+				h2Candidates.push(h2[1]);
+			}
+		}
+	}
+	for (const candidate of [...h1Candidates, ...h2Candidates]) {
+		if (!isNoiseTitleCandidate(candidate)) {
+			return sanitizeArchiveBaseName(candidate);
+		}
+	}
+	return sanitizeArchiveBaseName(stem);
+}
+
+const ARCHIVE_INDEX_FILE = ".archive-index.json";
+
+async function readArchiveIndex(cacheRoot: string): Promise<Record<string, string>> {
+	try {
+		const raw = await fs.readFile(path.join(cacheRoot, ARCHIVE_INDEX_FILE), "utf8");
+		const parsed = JSON.parse(raw) as unknown;
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+		const out: Record<string, string> = {};
+		for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+			if (isValidMineruCacheKey(k) && isSafeArchiveFilename(v) && !v.startsWith(".")) {
+				out[k] = v;
+			}
+		}
+		return out;
+	} catch {
+		return {};
+	}
+}
+
+async function writeArchiveIndex(cacheRoot: string, index: Record<string, string>): Promise<void> {
+	try {
+		await fs.mkdir(cacheRoot, { recursive: true });
+		const indexPath = path.join(cacheRoot, ARCHIVE_INDEX_FILE);
+		const tmpPath = path.join(cacheRoot, `.archive-index.tmp-${randomUUID()}`);
+		await fs.writeFile(tmpPath, JSON.stringify(index, null, 2), "utf8");
+		await fs.rename(tmpPath, indexPath);
+	} catch {
+		/* best-effort index persistence */
+	}
+}
+
+async function metaMatchesCacheKey(entryDir: string, sha256: string, tier: MineruTier): Promise<boolean> {
+	try {
+		const raw = await fs.readFile(path.join(entryDir, "meta.json"), "utf8");
+		const parsed = JSON.parse(raw) as Partial<MineruCacheMeta>;
+		return parsed?.version === 1 && parsed.sha256 === sha256 && parsed.tier === tier && parsed.parser === "mineru";
+	} catch {
+		return false;
+	}
+}
+
+async function rebuildArchiveIndex(cacheRoot: string): Promise<Record<string, string>> {
+	const index: Record<string, string> = {};
+	let entries: fsSync.Dirent[];
+	try {
+		entries = await fs.readdir(cacheRoot, { withFileTypes: true });
+	} catch {
+		return index;
+	}
+	for (const entry of entries) {
+		if (!entry.isDirectory() || entry.name.startsWith(".") || entry.name.startsWith(".staging-")) continue;
+		const entryDir = path.join(cacheRoot, entry.name);
+		try {
+			const raw = await fs.readFile(path.join(entryDir, "meta.json"), "utf8");
+			const parsed = JSON.parse(raw) as Partial<MineruCacheMeta>;
+			if (
+				parsed?.version === 1 &&
+				typeof parsed.sha256 === "string" &&
+				isMineruTier(parsed.tier) &&
+				parsed.parser === "mineru"
+			) {
+				const key = `${parsed.sha256}_${parsed.tier}`;
+				if (isValidMineruCacheKey(key)) {
+					index[key] = entry.name;
+				}
+			}
+		} catch {
+			/* skip invalid dirs */
+		}
+	}
+	await writeArchiveIndex(cacheRoot, index);
+	return index;
+}
+
+export async function resolveArchiveDirByCacheKey(cacheRoot: string, cacheKey: string): Promise<string | null> {
+	if (!isValidMineruCacheKey(cacheKey)) return null;
+	const resolvedRoot = path.resolve(cacheRoot);
+	const [sha256Raw, tier] = cacheKey.split("_") as [string, string];
+	const sha256 = sha256Raw.toLowerCase();
+	if (!isMineruTier(tier)) return null;
+
+	// 1. Try lightweight index
+	const index = await readArchiveIndex(resolvedRoot);
+	const indexedName = index[cacheKey];
+	if (indexedName) {
+		const candidate = path.resolve(resolvedRoot, indexedName);
+		if (path.dirname(candidate) === resolvedRoot && (await metaMatchesCacheKey(candidate, sha256, tier))) {
+			return candidate;
+		}
+	}
+
+	// 2. Fast path for legacy <sha256>_<tier> dir
+	const legacyCandidate = path.resolve(resolvedRoot, cacheKey);
+	if (path.dirname(legacyCandidate) === resolvedRoot && (await metaMatchesCacheKey(legacyCandidate, sha256, tier))) {
+		index[cacheKey] = cacheKey;
+		await writeArchiveIndex(resolvedRoot, index);
+		return legacyCandidate;
+	}
+
+	// 3. Self-healing scan across all subdirs
+	const rebuilt = await rebuildArchiveIndex(resolvedRoot);
+	const healedName = rebuilt[cacheKey];
+	if (!healedName) return null;
+	const healedDir = path.resolve(resolvedRoot, healedName);
+	return path.dirname(healedDir) === resolvedRoot ? healedDir : null;
+}
+
 export async function readValidMineruCache(
 	cacheDir: string,
 	expectedSha256: string,
 	expectedTier: MineruTier,
-): Promise<{ meta: MineruCacheMeta; pages: MineruPageEntry[]; markdown: string; imagesDir?: string } | null> {
+): Promise<{
+	meta: MineruCacheMeta;
+	pages: MineruPageEntry[];
+	markdown: string;
+	imagesDir?: string;
+	markdownFile: string;
+	originalFile?: string;
+} | null> {
 	try {
 		const metaRaw = await fs.readFile(path.join(cacheDir, "meta.json"), "utf8");
 		const meta = JSON.parse(metaRaw) as MineruCacheMeta;
@@ -398,7 +727,8 @@ export async function readValidMineruCache(
 		) {
 			return null;
 		}
-		const markdown = await fs.readFile(path.join(cacheDir, "markdown.md"), "utf8");
+		const markdownFile = isSafeArchiveFilename(meta.markdownFile) ? meta.markdownFile : "markdown.md";
+		const markdown = await fs.readFile(path.join(cacheDir, markdownFile), "utf8");
 		const pagesParsed = JSON.parse(await fs.readFile(path.join(cacheDir, "pages.json"), "utf8")) as {
 			pageCount?: number;
 			pages?: MineruPageEntry[];
@@ -428,7 +758,16 @@ export async function readValidMineruCache(
 		} catch {
 			/* no images dir */
 		}
-		return { meta, pages, markdown, imagesDir };
+		let originalFile: string | undefined;
+		if (isSafeArchiveFilename(meta.originalFile)) {
+			try {
+				const st = await fs.stat(path.join(cacheDir, meta.originalFile));
+				if (st.isFile() && st.size > 0) originalFile = meta.originalFile;
+			} catch {
+				/* archived original missing */
+			}
+		}
+		return { meta, pages, markdown, imagesDir, markdownFile, ...(originalFile ? { originalFile } : {}) };
 	} catch {
 		return null;
 	}
@@ -476,13 +815,39 @@ function resolveCacheEntryDir(cacheRoot: string, cacheKey: string): string | nul
 
 /** Read a single cache entry's metadata if valid on disk. */
 export async function readMineruCacheEntryMeta(cacheKey: string, cacheDir?: string): Promise<MineruCacheMeta | null> {
+	const resolved = await resolveMineruArchiveArtifacts(cacheKey, cacheDir);
+	return resolved ? resolved.meta : null;
+}
+
+export interface ResolvedMineruArchiveArtifacts {
+	cacheDir: string;
+	markdownPath: string;
+	pagesJsonPath: string;
+	imagesDir?: string;
+	originalPath?: string;
+	meta: MineruCacheMeta;
+}
+
+/** Resolve a valid archive's on-disk directory and artifact paths by `cacheKey`. */
+export async function resolveMineruArchiveArtifacts(
+	cacheKey: string,
+	cacheDir?: string,
+): Promise<ResolvedMineruArchiveArtifacts | null> {
 	const cacheRoot = path.resolve(cacheDir ?? PATHS.mineruCache);
-	const entryDir = resolveCacheEntryDir(cacheRoot, cacheKey);
+	const entryDir = await resolveArchiveDirByCacheKey(cacheRoot, cacheKey);
 	if (!entryDir) return null;
 	const [sha256, tier] = cacheKey.split("_") as [string, string];
 	if (!sha256 || !isMineruTier(tier)) return null;
 	const valid = await readValidMineruCache(entryDir, sha256.toLowerCase(), tier);
-	return valid ? valid.meta : null;
+	if (!valid) return null;
+	return {
+		cacheDir: entryDir,
+		markdownPath: path.join(entryDir, valid.markdownFile),
+		pagesJsonPath: path.join(entryDir, "pages.json"),
+		...(valid.imagesDir ? { imagesDir: valid.imagesDir } : {}),
+		...(valid.originalFile ? { originalPath: path.join(entryDir, valid.originalFile) } : {}),
+		meta: valid.meta,
+	};
 }
 
 /** List all valid MinerU cache entries under `cacheDir` (newest updated first). */
@@ -495,16 +860,25 @@ export async function listMineruCacheEntries(cacheDir?: string): Promise<MineruC
 		return [];
 	}
 	const results: MineruCacheEntrySummary[] = [];
+	const seenKeys = new Set<string>();
 	for (const entry of entries) {
-		if (!entry.isDirectory() || !isValidMineruCacheKey(entry.name)) continue;
-		const [sha256, tier] = entry.name.split("_") as [string, string];
-		if (!sha256 || !isMineruTier(tier)) continue;
-		const entryDir = resolveCacheEntryDir(cacheRoot, entry.name);
-		if (!entryDir) continue;
-		const valid = await readValidMineruCache(entryDir, sha256.toLowerCase(), tier);
+		if (!entry.isDirectory() || entry.name.startsWith(".") || entry.name.startsWith(".staging-")) continue;
+		const entryDir = path.resolve(cacheRoot, entry.name);
+		if (path.dirname(entryDir) !== cacheRoot) continue;
+		let rawMeta: Partial<MineruCacheMeta>;
+		try {
+			rawMeta = JSON.parse(await fs.readFile(path.join(entryDir, "meta.json"), "utf8")) as Partial<MineruCacheMeta>;
+		} catch {
+			continue;
+		}
+		if (typeof rawMeta?.sha256 !== "string" || !isMineruTier(rawMeta.tier)) continue;
+		const cacheKey = `${rawMeta.sha256.toLowerCase()}_${rawMeta.tier}`;
+		if (!isValidMineruCacheKey(cacheKey) || seenKeys.has(cacheKey)) continue;
+		const valid = await readValidMineruCache(entryDir, rawMeta.sha256.toLowerCase(), rawMeta.tier);
 		if (!valid) continue;
+		seenKeys.add(cacheKey);
 		results.push({
-			cacheKey: entry.name,
+			cacheKey,
 			sha256: valid.meta.sha256,
 			tier: valid.meta.tier,
 			backend: valid.meta.backend,
@@ -513,15 +887,23 @@ export async function listMineruCacheEntries(cacheDir?: string): Promise<MineruC
 			imageCount: valid.meta.imageFiles.length,
 			createdAt: valid.meta.createdAt,
 			updatedAt: valid.meta.updatedAt,
+			...(valid.meta.title ? { title: valid.meta.title } : {}),
+			dirName: entry.name,
+			archiveDir: entryDir,
+			markdownFile: valid.markdownFile,
+			...(valid.originalFile ? { originalFile: valid.originalFile } : {}),
+			hasOriginal: Boolean(valid.originalFile),
+			...(valid.meta.origin ? { origin: valid.meta.origin } : {}),
+			...(valid.meta.submittedName ? { submittedName: valid.meta.submittedName } : {}),
 		});
 	}
 	return results.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
-/** Delete a validated `<sha256>_<tier>` MinerU cache directory. Returns true if removed. */
+/** Delete a validated MinerU cache/archive directory by `cacheKey`. Returns true if removed. */
 export async function deleteMineruCacheEntry(cacheKey: string, cacheDir?: string): Promise<boolean> {
 	const cacheRoot = path.resolve(cacheDir ?? PATHS.mineruCache);
-	const entryDir = resolveCacheEntryDir(cacheRoot, cacheKey);
+	const entryDir = await resolveArchiveDirByCacheKey(cacheRoot, cacheKey);
 	if (!entryDir) return false;
 	try {
 		const stat = await fs.stat(entryDir);
@@ -529,7 +911,13 @@ export async function deleteMineruCacheEntry(cacheKey: string, cacheDir?: string
 	} catch {
 		return false;
 	}
+	invalidateArchiveFigureCalibration(cacheKey, cacheDir);
 	await fs.rm(entryDir, { recursive: true, force: true });
+	const index = await readArchiveIndex(cacheRoot);
+	if (index[cacheKey]) {
+		delete index[cacheKey];
+		await writeArchiveIndex(cacheRoot, index);
+	}
 	emit("mineru-changed", {});
 	return true;
 }
@@ -559,14 +947,16 @@ export async function inspectMineruPathCache(
 	const cacheRoot = path.resolve(opts.cacheDir ?? PATHS.mineruCache);
 	const sha256 = await hashFileSha256(sourcePath, opts.abortSignal);
 	const cacheKey = `${sha256}_${effectiveTier}`;
-	const entryDir = path.join(cacheRoot, cacheKey);
 	const flightKey = `${cacheRoot}::${cacheKey}`;
 	if (inFlightMap().has(flightKey)) {
 		return { status: "running", cacheKey, tier: effectiveTier };
 	}
-	const cached = await readValidMineruCache(entryDir, sha256, effectiveTier);
-	if (cached) {
-		return { status: "cached", cacheKey, tier: effectiveTier, pageCount: cached.meta.pageCount };
+	const entryDir = await resolveArchiveDirByCacheKey(cacheRoot, cacheKey);
+	if (entryDir) {
+		const cached = await readValidMineruCache(entryDir, sha256, effectiveTier);
+		if (cached) {
+			return { status: "cached", cacheKey, tier: effectiveTier, pageCount: cached.meta.pageCount };
+		}
 	}
 	return { status: "idle", cacheKey, tier: effectiveTier };
 }
@@ -579,8 +969,15 @@ export interface PrepareMineruOptions {
 	force?: boolean;
 	/** Record `sourcePath` in `meta.json` (true for learner filesystem paths; false for HTTP upload temp files). */
 	recordSourcePath?: boolean;
+	/** Additional sourcePaths to preserve (e.g. when re-parsing from an archived original at a new tier). */
+	seedSourcePaths?: string[];
+	/** Origin of this parse archive ("local" filesystem path or "upload" browser upload). */
+	origin?: MineruArchiveOrigin;
+	/** Original filename when `sourcePath` is a sanitized upload temp path. */
+	submittedName?: string;
 	executor?: MineruBridgeExecutor;
 	onActivity?: (line: string) => void;
+	onProgress?: (progress: MineruProgress) => void;
 	allowAmbientInTest?: boolean;
 }
 
@@ -590,6 +987,53 @@ function mapFailureReason(code: string): Extract<MineruPrepareResult, { ok: fals
 	if (code === "corrupt") return "corrupt";
 	if (code === "unsupported") return "unsupported";
 	return "failed";
+}
+
+async function pathExists(p: string): Promise<boolean> {
+	try {
+		await fs.stat(p);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function readMetaSha256(entryDir: string): Promise<string | null> {
+	try {
+		const raw = await fs.readFile(path.join(entryDir, "meta.json"), "utf8");
+		const parsed = JSON.parse(raw) as Partial<MineruCacheMeta>;
+		return typeof parsed?.sha256 === "string" ? parsed.sha256.toLowerCase() : null;
+	} catch {
+		return null;
+	}
+}
+
+async function resolveTargetArchiveDirName(
+	cacheRoot: string,
+	baseName: string,
+	sha256: string,
+	tier: MineruTier,
+): Promise<string> {
+	const cacheKey = `${sha256}_${tier}`;
+	const cleanPath = path.join(cacheRoot, baseName);
+	if (!(await pathExists(cleanPath)) || (await metaMatchesCacheKey(cleanPath, sha256, tier))) {
+		return baseName;
+	}
+	const collidingSha = await readMetaSha256(cleanPath);
+	const disambiguated =
+		collidingSha === sha256 ? `${baseName} (${tier})` : `${baseName} (${sha256.slice(0, 6)})`;
+	const disambiguatedPath = path.join(cacheRoot, disambiguated);
+	if (!(await pathExists(disambiguatedPath)) || (await metaMatchesCacheKey(disambiguatedPath, sha256, tier))) {
+		return disambiguated;
+	}
+	for (let i = 2; i < 1000; i++) {
+		const numbered = `${disambiguated} (${i})`;
+		const numberedPath = path.join(cacheRoot, numbered);
+		if (!(await pathExists(numberedPath)) || (await metaMatchesCacheKey(numberedPath, sha256, tier))) {
+			return numbered;
+		}
+	}
+	return cacheKey;
 }
 
 export async function prepareMineruDocument(
@@ -612,13 +1056,13 @@ export async function prepareMineruDocument(
 	const cacheRoot = path.resolve(opts.cacheDir ?? PATHS.mineruCache);
 	const sha256 = await hashFileSha256(sourcePath, opts.abortSignal);
 	const cacheKey = `${sha256}_${effectiveTier}`;
-	const entryDir = path.join(cacheRoot, cacheKey);
+	const existingDir = await resolveArchiveDirByCacheKey(cacheRoot, cacheKey);
 	const recordSource = opts.recordSourcePath !== false;
 	const force = opts.force === true;
 
 	// Fast path: valid cache hit on disk (skipped when force re-parsing).
-	if (!force) {
-		const cached = await readValidMineruCache(entryDir, sha256, effectiveTier);
+	if (!force && existingDir) {
+		const cached = await readValidMineruCache(existingDir, sha256, effectiveTier);
 		if (cached) {
 			if (opts.maxPages !== undefined && cached.meta.pageCount > opts.maxPages) {
 				return {
@@ -628,15 +1072,16 @@ export async function prepareMineruDocument(
 					pageCount: cached.meta.pageCount,
 				};
 			}
-			const meta = recordSource ? await appendSourcePathToMeta(entryDir, cached.meta, sourcePath) : cached.meta;
+			const meta = recordSource ? await appendSourcePathToMeta(existingDir, cached.meta, sourcePath) : cached.meta;
 			return {
 				ok: true,
 				hit: true,
 				cacheKey,
-				cacheDir: entryDir,
-				markdownPath: path.join(entryDir, "markdown.md"),
-				pagesJsonPath: path.join(entryDir, "pages.json"),
+				cacheDir: existingDir,
+				markdownPath: path.join(existingDir, cached.markdownFile),
+				pagesJsonPath: path.join(existingDir, "pages.json"),
 				...(cached.imagesDir ? { imagesDir: cached.imagesDir } : {}),
+				...(cached.originalFile ? { originalPath: path.join(existingDir, cached.originalFile) } : {}),
 				meta,
 				pages: cached.pages,
 				markdown: cached.markdown,
@@ -679,8 +1124,9 @@ export async function prepareMineruDocument(
 		const controller = new AbortController();
 		const runPromise = (async (): Promise<MineruPrepareResult> => {
 			// Re-check disk cache once inside single-flight in case another worker just promoted it.
-			if (!force) {
-				const rechecked = await readValidMineruCache(entryDir, sha256, effectiveTier);
+			const currentExistingDir = await resolveArchiveDirByCacheKey(cacheRoot, cacheKey);
+			if (!force && currentExistingDir) {
+				const rechecked = await readValidMineruCache(currentExistingDir, sha256, effectiveTier);
 				if (rechecked) {
 					if (opts.maxPages !== undefined && rechecked.meta.pageCount > opts.maxPages) {
 						return {
@@ -694,10 +1140,11 @@ export async function prepareMineruDocument(
 						ok: true,
 						hit: true,
 						cacheKey,
-						cacheDir: entryDir,
-						markdownPath: path.join(entryDir, "markdown.md"),
-						pagesJsonPath: path.join(entryDir, "pages.json"),
+						cacheDir: currentExistingDir,
+						markdownPath: path.join(currentExistingDir, rechecked.markdownFile),
+						pagesJsonPath: path.join(currentExistingDir, "pages.json"),
 						...(rechecked.imagesDir ? { imagesDir: rechecked.imagesDir } : {}),
+						...(rechecked.originalFile ? { originalPath: path.join(currentExistingDir, rechecked.originalFile) } : {}),
 						meta: rechecked.meta,
 						pages: rechecked.pages,
 						markdown: rechecked.markdown,
@@ -706,12 +1153,16 @@ export async function prepareMineruDocument(
 				}
 			}
 
-			const priorSources = force ? await readExistingSourcePaths(entryDir, sha256, effectiveTier) : [];
+			const priorSources = force && currentExistingDir ? await readExistingSourcePaths(currentExistingDir, sha256, effectiveTier) : [];
 			await fs.mkdir(cacheRoot, { recursive: true });
 			const stagingDir = path.join(cacheRoot, `.staging-${cacheKey}-${randomUUID()}`);
 			await fs.mkdir(stagingDir, { recursive: true });
 
 			try {
+				const emitProgress = (progress: MineruProgress) => {
+					opts.onProgress?.(progress);
+					opts.onActivity?.(formatMineruProgressActivity(effectiveTier, progress));
+				};
 				opts.onActivity?.(`mineru (${effectiveTier}): preprocessing`);
 				const bridgeResp = await runExec(
 					{
@@ -722,7 +1173,7 @@ export async function prepareMineruDocument(
 						autoStartServer,
 						maxPages: opts.maxPages ?? null,
 					},
-					{ pythonPath: env.pythonPath, scriptPath: BRIDGE_SCRIPT_PATH, signal: controller.signal },
+					{ pythonPath: env.pythonPath, scriptPath: BRIDGE_SCRIPT_PATH, signal: controller.signal, onProgress: emitProgress },
 				);
 
 				if (!bridgeResp.ok) {
@@ -734,10 +1185,42 @@ export async function prepareMineruDocument(
 					};
 				}
 
+				// Extract paper title from staged pages.json and rename markdown.md -> <baseName>.md
+				let stagedPages: MineruPageEntry[] = [];
+				try {
+					const pagesRaw = JSON.parse(await fs.readFile(path.join(stagingDir, "pages.json"), "utf8")) as {
+						pages?: MineruPageEntry[];
+					};
+					if (Array.isArray(pagesRaw?.pages)) stagedPages = pagesRaw.pages;
+				} catch {
+					/* validated below */
+				}
+				const submittedName = opts.submittedName ?? path.basename(sourcePath);
+				const baseName = extractPaperTitleFromPages(stagedPages, sourcePath, submittedName);
+				const markdownFile = `${baseName}.md`;
+				if (markdownFile !== "markdown.md") {
+					try {
+						await fs.rename(path.join(stagingDir, "markdown.md"), path.join(stagingDir, markdownFile));
+					} catch {
+						/* validated below */
+					}
+				}
+				const rawExt = path.extname(submittedName) || path.extname(sourcePath);
+				const safeExt = rawExt && !/[\\/\0]/.test(rawExt) ? rawExt : "";
+				const originalFile = safeExt ? `${baseName}${safeExt}` : baseName;
+				await fs.copyFile(sourcePath, path.join(stagingDir, originalFile));
+
+				const isLegacyExisting = currentExistingDir ? path.basename(currentExistingDir) === cacheKey : false;
+				const targetDirName =
+					currentExistingDir && !isLegacyExisting
+						? path.basename(currentExistingDir)
+						: await resolveTargetArchiveDirName(cacheRoot, baseName, sha256, effectiveTier);
+				const targetDir = path.join(cacheRoot, targetDirName);
+
 				const now = new Date().toISOString();
 				const sourcePaths = recordSource
-					? Array.from(new Set([...priorSources, sourcePath]))
-					: priorSources;
+					? Array.from(new Set([...(opts.seedSourcePaths ?? []), ...priorSources, sourcePath]))
+					: Array.from(new Set([...(opts.seedSourcePaths ?? []), ...priorSources]));
 				const meta: MineruCacheMeta = {
 					version: 1,
 					sha256,
@@ -749,11 +1232,17 @@ export async function prepareMineruDocument(
 					imageFiles: bridgeResp.imageFiles,
 					createdAt: now,
 					updatedAt: now,
+					dirName: targetDirName,
+					markdownFile,
+					originalFile,
+					origin: opts.origin ?? (recordSource ? "local" : "upload"),
+					title: baseName,
+					submittedName,
 				};
 				await fs.writeFile(path.join(stagingDir, "meta.json"), JSON.stringify(meta, null, 2), "utf8");
 
 				const stagedValid = await readValidMineruCache(stagingDir, sha256, effectiveTier);
-				if (!stagedValid) {
+				if (!stagedValid || !stagedValid.originalFile) {
 					return {
 						ok: false,
 						reason: "failed",
@@ -761,25 +1250,36 @@ export async function prepareMineruDocument(
 					};
 				}
 
-				// Replace any previously corrupt cache directory and promote staging atomically.
-				await fs.rm(entryDir, { recursive: true, force: true });
+				// Replace any previously corrupt/existing archive directory and promote staging atomically.
+				if (force) {
+					invalidateArchiveFigureCalibration(cacheKey, cacheRoot);
+				}
+				await fs.rm(targetDir, { recursive: true, force: true });
 				try {
-					await fs.rename(stagingDir, entryDir);
+					await fs.rename(stagingDir, targetDir);
 				} catch {
-					const raced = await readValidMineruCache(entryDir, sha256, effectiveTier);
+					const raced = await readValidMineruCache(targetDir, sha256, effectiveTier);
 					if (!raced) throw new Error("Failed to promote MinerU cache entry.");
 				}
+				if (currentExistingDir && path.resolve(currentExistingDir) !== path.resolve(targetDir)) {
+					await fs.rm(currentExistingDir, { recursive: true, force: true }).catch(() => undefined);
+				}
 
-				const finalLoaded = (await readValidMineruCache(entryDir, sha256, effectiveTier)) ?? stagedValid;
+				const index = await readArchiveIndex(cacheRoot);
+				index[cacheKey] = targetDirName;
+				await writeArchiveIndex(cacheRoot, index);
+
+				const finalLoaded = (await readValidMineruCache(targetDir, sha256, effectiveTier)) ?? stagedValid;
 				emit("mineru-changed", {});
 				return {
 					ok: true,
 					hit: false,
 					cacheKey,
-					cacheDir: entryDir,
-					markdownPath: path.join(entryDir, "markdown.md"),
-					pagesJsonPath: path.join(entryDir, "pages.json"),
+					cacheDir: targetDir,
+					markdownPath: path.join(targetDir, finalLoaded.markdownFile),
+					pagesJsonPath: path.join(targetDir, "pages.json"),
 					...(finalLoaded.imagesDir ? { imagesDir: finalLoaded.imagesDir } : {}),
+					...(finalLoaded.originalFile ? { originalPath: path.join(targetDir, finalLoaded.originalFile) } : {}),
 					meta: finalLoaded.meta,
 					pages: finalLoaded.pages,
 					markdown: finalLoaded.markdown,
@@ -829,7 +1329,7 @@ export async function prepareMineruDocument(
 				: []),
 		]);
 		if (result.ok && recordSource) {
-			const updatedMeta = await appendSourcePathToMeta(entryDir, result.meta, sourcePath);
+			const updatedMeta = await appendSourcePathToMeta(result.cacheDir, result.meta, sourcePath);
 			return { ...result, meta: updatedMeta };
 		}
 		return result;

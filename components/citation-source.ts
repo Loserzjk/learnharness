@@ -77,13 +77,21 @@ function pulse(range: Range, reducedMotion: boolean): void {
 
 /** Show a citation's words: highlight the quote, else flash its message,
  *  or open the other chat at that message. */
-export function revealCitationSource({ transcript, scroll, citation, currentChatId, navigate }: {
+export function revealCitationSource({ transcript, scroll, citation, currentChatId, navigate, locatePaper }: {
 	transcript: HTMLElement | null;
 	scroll: SessionScrollContext | null;
 	citation: TutorCitation;
 	currentChatId: string;
 	navigate: (href: string) => void;
+	locatePaper?: (citation: TutorCitation) => boolean;
 }): RevealPlan {
+	if (citation.chatId !== currentChatId) {
+		navigate(citationSourceHref(citation));
+		return "navigate";
+	}
+	if (citation.sourceType === "paper" && locatePaper?.(citation)) {
+		return "highlight";
+	}
 	const range = transcript && citation.chatId === currentChatId ? resolveCitationRange(transcript, citation.messageId, citation) : null;
 	const message = transcript
 		? (transcript.ownerDocument.getElementById(messageAnchorId(citation.messageId)) ?? sourceElements(transcript, citation.messageId)[0] ?? null)

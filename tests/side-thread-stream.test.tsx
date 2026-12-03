@@ -5,7 +5,44 @@ import { parseHTML } from "linkedom";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { collectCitations, type LhMessage, type SideChatThread } from "../src/core/index.ts";
 import { ServerEventsProvider, type NotifySource } from "../components/server-events.tsx";
-import { useSideThread } from "../components/use-side-thread.ts";
+import { useSideThread, type SideThreadState } from "../components/use-side-thread.ts";
+
+test("section switching hides other transcript threads but keeps paper passages available", async () => {
+	const { document, window } = parseHTML("<html><body><div id='root'></div></body></html>");
+	const thread = (id: string, sectionId?: string, paper = false): SideChatThread => ({ id: `side_${id}`, sectionId, anchor: { messageId: id, partId: `${id}-t0`, blockIndex: 0, blockText: id, ...(paper ? { sourceType: "paper" } : {}) }, open: true, createdAt: "2026-01-01", messages: [] });
+	const threads = [thread("a", "a"), thread("b", "b"), thread("paper_p1", undefined, true)];
+	const source: NotifySource = { close() {}, onOpen() {}, onEvent() {} };
+	const previous = new Map<string, PropertyDescriptor | undefined>();
+	const fakeFetch: typeof fetch = async (url) => String(url).endsWith("/side-chats") ? Response.json({ threads, answering: {} }) : new Response("");
+	for (const [key, value] of Object.entries({ React, document, window, fetch: fakeFetch, IS_REACT_ACT_ENVIRONMENT: true })) {
+		previous.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+		Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+	}
+	let section = "a";
+	let side!: ReturnType<typeof useSideThread>;
+	function Harness() { side = useSideThread("chat", [{ ...fauxAssistantMessage("A"), id: section }], undefined, section); return null; }
+	const { createRoot } = await import("react-dom/client");
+	const root = createRoot(document.getElementById("root")!);
+	const render = () => root.render(<ServerEventsProvider connect={() => source}><Harness /></ServerEventsProvider>);
+	try {
+		await act(async () => render());
+		assert.deepEqual(side.threads.map((t) => t.id), ["side_a", "side_paper_p1"]);
+		await act(async () => side.open({ sourceMessageId: "a", anchor: { kind: "composer" } }));
+		assert.equal(side.state?.threadId, "side_a");
+		section = "b";
+		await act(async () => render());
+		assert.equal(side.state, null);
+		assert.deepEqual(side.threads.map((t) => t.id), ["side_b", "side_paper_p1"]);
+		await act(async () => side.open({ sourceMessageId: "paper_p1", anchor: { kind: "composer" } }));
+		assert.equal((side.state as SideThreadState | null)?.threadId, "side_paper_p1");
+		section = "a";
+		await act(async () => render());
+		assert.equal((side.state as SideThreadState | null)?.threadId, "side_paper_p1");
+	} finally {
+		await act(async () => root.unmount());
+		for (const [key, descriptor] of previous) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
+	}
+});
 
 test("a delayed GET cannot rewind newer streamed text; selected quote retains its actual native source", async () => {
 	const { document, window } = parseHTML("<html><body><div id='root'></div></body></html>");

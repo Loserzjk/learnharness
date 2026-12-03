@@ -60,6 +60,8 @@ export function ChatSessionComposer({
 	placeholder,
 	nextProblem,
 	onNext,
+	nextLabel,
+	nextTestId,
 	pendingInput = false,
 }: {
 	busy: boolean;
@@ -76,6 +78,8 @@ export function ChatSessionComposer({
 	placeholder?: string;
 	nextProblem?: boolean;
 	onNext?: () => void;
+	nextLabel?: string;
+	nextTestId?: string;
 	pendingInput?: boolean;
 }) {
 	const [draft, setDraft] = useState(value);
@@ -100,6 +104,8 @@ export function ChatSessionComposer({
 			placeholder={placeholder}
 			nextProblem={nextProblem}
 			onNext={onNext}
+			nextLabel={nextLabel}
+			nextTestId={nextTestId}
 		/>
 	);
 }
@@ -117,6 +123,8 @@ export function Composer({
 	placeholder = "Ask, answer, or steer the lesson…",
 	nextProblem = false,
 	onNext,
+	nextLabel = "Next problem",
+	nextTestId = "next-problem-button",
 	defaultDropTarget = true,
 	fileInsertion = true,
 }: {
@@ -144,6 +152,10 @@ export function Composer({
 	/** The signal's dispatcher (send({type:"next"})) — the chip and the
 	 *  empty-Enter share it. */
 	onNext?: () => void;
+	/** Optional override label for the quick-continue button (e.g. "继续 / 下一节" in Paper mode). */
+	nextLabel?: string;
+	/** Optional override data-testid for the quick-continue button. */
+	nextTestId?: string;
 	/** Neutral plugin composers opt out without changing core defaults. */
 	defaultDropTarget?: boolean;
 	fileInsertion?: boolean;
@@ -215,11 +227,14 @@ export function Composer({
 				{nextProblem && !busy && !canSend ? (
 					<button
 						type="submit"
-						data-testid="next-problem-button"
-						aria-label="Next problem"
-						className="flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-[10px] bg-success px-4 font-ui text-xs font-medium uppercase tracking-wide text-background transition-colors hover:bg-success/85"
+						data-testid={nextTestId}
+						aria-label={nextLabel}
+						className={cn(
+							"flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-[10px] bg-success px-4 font-ui text-xs font-medium tracking-wide text-background transition-colors hover:bg-success/85",
+							nextLabel === "Next problem" && "uppercase",
+						)}
 					>
-						Next problem
+						{nextLabel}
 						<ArrowRightIcon className="size-4" />
 					</button>
 				) : (

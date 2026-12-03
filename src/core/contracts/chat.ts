@@ -8,6 +8,8 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { LhMessage } from "../native-messages.ts";
 import type { Phase3 } from "../phases.ts";
+import type { MineruTier } from "../mineru.ts";
+import type { PaperFigureIndex } from "../paper-figures.ts";
 import type { PlanNodeStatus, PlanTree } from "./plan.ts";
 import type { EmissionStats } from "./graph.ts";
 
@@ -15,8 +17,91 @@ import type { EmissionStats } from "./graph.ts";
 
 /** Session kind: teach is the default when a saved record omits kind.
  * Practice uses the adaptive-practice agent without teaching extraction or
- * graph writes. Reading an absent kind does not require a record migration. */
-export type ChatKind = "teach" | "practice";
+ * graph writes. Paper uses the paper deep-reading agent bound to one main
+ * paper. Reading an absent kind does not require a record migration. */
+export type ChatKind = "teach" | "practice" | "paper";
+
+/** Where a paper session's main paper comes from. */
+export type PaperSourceKind = "mineru-cache" | "pdf" | "mineru-md" | "mineru-dir";
+
+export interface PaperSourceSpec {
+	kind: PaperSourceKind;
+	/** Built-in MinerU cache key (`<sha256>_<tier>`). */
+	cacheKey?: string;
+	/** Local path to raw PDF, external MinerU .md file, or external MinerU dir. */
+	sourcePath?: string;
+	/** Human-friendly label (filename or detected title). */
+	label?: string;
+}
+
+export interface PaperArtifacts {
+	markdownPath: string;
+	pagesJsonPath?: string;
+	imagesDir?: string;
+	pdfPath?: string;
+	pageCount?: number;
+	title?: string;
+	language?: string;
+	tier?: MineruTier;
+	cacheKey?: string;
+}
+
+export interface PaperOutlineSection {
+	id: string;
+	title: string;
+	depth: number;
+	parentId?: string;
+	pageStart?: number;
+	pageEnd?: number;
+	source?: "body" | "appendix";
+}
+
+export interface PaperOutline {
+	version: number;
+	sections: PaperOutlineSection[];
+}
+
+export type PaperSessionStatus = "pending" | "parsing" | "ready" | "error";
+
+export const PAPER_OVERVIEW_SECTION_ID = "overview" as const;
+export const PAPER_SYNTHESIS_SECTION_ID = "synthesis" as const;
+
+export interface PaperSectionDigest {
+	text: string;
+	source: "complete" | "fallback";
+	updatedAt: string;
+}
+
+export interface PaperSectionThread {
+	sectionId: string;
+	messages: LhMessage[];
+	updatedAt: string;
+	digest?: PaperSectionDigest;
+	archived?: boolean;
+	title?: string;
+	pageStart?: number;
+	pageEnd?: number;
+	source?: "body" | "appendix";
+}
+
+export interface PaperSessionState {
+	source: PaperSourceSpec;
+	status: PaperSessionStatus;
+	error?: string;
+	jobId?: string;
+	artifacts?: PaperArtifacts;
+	outline?: PaperOutline;
+	/** Section-threaded reading mode for newly created paper sessions. */
+	sectionMode?: "threads";
+	/** Currently active section thread id (defaults to "overview"). */
+	activeSectionId?: string;
+	/** Independent per-section conversation threads keyed by sectionId. */
+	sections?: Record<string, PaperSectionThread>;
+	/** On-demand paragraph translations keyed by paragraphId (`p1`, `p2`, ...). */
+	translations?: Record<string, string>;
+	/** Persisted figure index for external papers without a managed MinerU archive. */
+	figureIndex?: PaperFigureIndex;
+}
 
 /** One persisted native session under data/chats/<id>.json. Messages retain
  * native agent history; transcript rendering groups them into a separate view.
@@ -33,6 +118,8 @@ export interface ChatRecord {
 	kind?: ChatKind;
 	/** The session's plan tree, written by the native plan tools. */
 	tree?: PlanTree;
+	/** Paper deep-reading binding state (only on kind:"paper" sessions). */
+	paper?: PaperSessionState;
 	/** Append-only usage log, separate from message history: one entry per billed
 	 * turn, deduplicated by request identity. messageId associates usage with the
 	 * transcript; token/cost aggregates are computed from the log at read time. */
@@ -109,7 +196,7 @@ export interface ExtractionRunUsage {
  *  block (Streamdown's markdown block split) of one teacher prose part.
  *  Settled teacher prose never changes, so (partId, blockIndex) is stable. */
 export interface SideChatAnchor {
-	/** The native assistant message carrying the prose. */
+	/** The native assistant message carrying the prose (or `paper_<id>` for paper anchors). */
 	messageId: string;
 	/** projectView's text-part identity (`<messageId>-t<n>`). */
 	partId: string;
@@ -118,6 +205,11 @@ export interface SideChatAnchor {
 	/** The block's markdown source when the thread was opened — the
 	 *  default quote, and the anchor's text if the record is ever re-split. */
 	blockText: string;
+	/** Provenance kind when anchored to a paper paragraph/page (including unread paragraphs). */
+	sourceType?: "transcript" | "paper";
+	paragraphId?: string;
+	paragraphIndex?: number;
+	page?: number;
 }
 
 /** One message in a side thread. Plain text, never native pi history: the
@@ -151,6 +243,8 @@ export interface SideChatMessage {
  * the shared floating/docked companion rather than inline windows. */
 export interface SideChatThread {
 	id: string;
+	/** Transcript threads in sectioned paper sessions belong to one section. */
+	sectionId?: string;
 	anchor: SideChatAnchor;
 	/** Saved open/closed state for this thread. */
 	open: boolean;
@@ -189,6 +283,8 @@ export interface TurnUsage {
 	/** The assistant message the turn produced — provenance, keys this
 	 *  entry to the transcript (the block this turn "belongs" to). */
 	messageId: string;
+	/** Optional section thread id when produced inside a sectioned paper session. */
+	sectionId?: string;
 	at: string;
 	/** The model that ran the turn, provider-qualified ("provider:id")
 	 * for key-independent Pi catalog lookup at read time. */
@@ -263,6 +359,24 @@ export const CONCLUDE_ACK_TEXT =
 export const NEXT_PROBLEM_TEXT =
 	"[NEXT PROBLEM] — the learner's explicit go-ahead: pose the next problem now per the selection rules, or wrap the session in text if the arc is complete.";
 
+/** Model-facing text of a paper-jump marker (Ticket 04): instructs the paper
+ *  agent to switch to the selected section (or re-read it) and advance
+ *  reading position explicitly while preserving remaining upcoming sections. */
+export function paperJumpText(section: Pick<PaperOutlineSection, "id" | "title" | "pageStart" | "pageEnd">): string {
+	const pages =
+		section.pageStart !== undefined
+			? section.pageEnd !== undefined && section.pageEnd !== section.pageStart
+				? `, pp. ${section.pageStart}-${section.pageEnd}`
+				: `, p. ${section.pageStart}`
+			: "";
+	return `[SECTION JUMP] The learner selected "${section.title}" (sectionId: ${section.id}${pages}) from the reading outline. Call paper_advance_section(sectionId="${section.id}", action="enter") and read/explain this section (or re-read it if already visited), while keeping all remaining upcoming sections in the outline intact for continued full-paper coverage.`;
+}
+
+/** Model-facing text of a paper-continue marker (Ticket 05): the learner's
+ *  one-click "继续 / 下一节" or empty-Enter go-ahead when no check is pending. */
+export const PAPER_CONTINUE_TEXT =
+	"[CONTINUE] — the learner clicked Continue / Next section. Proceed with the next logical block or section in the reading outline (calling paper_advance_section as needed), or deliver the structured end-of-paper synthesis (收尾复盘) if all main sections are complete.";
+
 /** The compaction marker's model-facing header (owner round 14,
  *  2026-10-05). The marker's content is this header + the summary — the
  *  single text the provider sees in place of the dropped span. Wording
@@ -308,6 +422,8 @@ export interface ChatSummary {
 	pendingQuestion: boolean;
 	/** A practice problem is posed but not concluded. False on teaching sessions. */
 	pendingProblem: boolean;
+	/** Preparation status for kind:"paper" sessions (absent on teach/practice). */
+	paperStatus?: PaperSessionStatus;
 	/** Saved per-session model/thinking choices included in the list payload. */
 	settings?: ChatSettings;
 }
@@ -361,6 +477,7 @@ export interface ArtifactPartProps {
 		toolCallId: string;
 		input?: unknown;
 		output?: unknown;
+		sourceMessageId?: string;
 		/** The pose-side fold (owner round 17): the whole problem-call
 		 * arguments joined onto the conclude part by projectView — the
 		 * observability drawer's data. */

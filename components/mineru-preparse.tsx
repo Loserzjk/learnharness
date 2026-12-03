@@ -19,6 +19,7 @@ import {
 	AlertCircleIcon,
 	CheckCircle2Icon,
 	ClockIcon,
+	CopyIcon,
 	FileScanIcon,
 	FolderOpenIcon,
 	Loader2Icon,
@@ -33,6 +34,7 @@ import {
 	MINERU_TIERS,
 	directoryReferencePath,
 	filePathLabel,
+	formatMineruProgressLabel,
 	isMineruSupportedPath,
 	quoteFilePath,
 	type MineruCacheEntrySummary,
@@ -41,8 +43,13 @@ import {
 	type MineruPreparseSnapshot,
 	type MineruTier,
 } from "@/src/core";
-import { useActivity } from "@/components/activity-dock";
+import { formatElapsed, useActivity } from "@/components/activity-dock";
 import { HostDialog } from "@/components/host-dialog";
+import {
+	copyTextToClipboard,
+	formatOpenFolderFeedback,
+	requestOpenMineruFolder,
+} from "@/components/mineru-open-folder";
 import { useInteractionLayers, type CloseOutcome } from "@/components/interaction-layers";
 import { MenuShell } from "@/components/menu-shell";
 import { useNotifyHub } from "@/components/server-events";
@@ -489,7 +496,10 @@ function summarizeEnqueue(res: EnqueuePreparseResponse): { notice?: string; erro
 
 function jobStatusLabel(job: MineruPreparseJobSnapshot): string {
 	if (job.status === "queued") return "Queued";
-	if (job.status === "running") return "Parsing…";
+	if (job.status === "running") {
+		if (job.progress) return formatMineruProgressLabel(job.progress);
+		return job.activity || "Parsing…";
+	}
 	if (job.status === "completed") {
 		const pages = job.pageCount !== undefined ? ` (${job.pageCount}p)` : "";
 		return job.hit ? `Cached hit${pages}` : `Parsed${pages}`;
@@ -547,6 +557,20 @@ export function MineruPreparseDialogBody({
 	const [dragging, setDragging] = useState(false);
 	const [notice, setNotice] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
+	const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
+	const [nowMs, setNowMs] = useState(() => Date.now());
+
+	const jobs = snapshot?.jobs ?? [];
+	const hasRunningJob = jobs.some((j) => j.status === "running");
+
+	useEffect(() => {
+		if (!hasRunningJob) return;
+		setNowMs(Date.now());
+		const timer = setInterval(() => {
+			setNowMs(Date.now());
+		}, 1000);
+		return () => clearInterval(timer);
+	}, [hasRunningJob]);
 
 	useEffect(() => {
 		if (!tierMenuOpen) return;
@@ -569,6 +593,31 @@ export function MineruPreparseDialogBody({
 		const summary = summarizeEnqueue(res);
 		setNotice(summary.notice ?? null);
 		setError(summary.error ?? null);
+	};
+
+	const handleOpenFolder = async (cacheKey: string, fallbackDirPath?: string) => {
+		setError(null);
+		const result = await requestOpenMineruFolder({ cacheKey }, fallbackDirPath);
+		const feedback = formatOpenFolderFeedback(result, { fallbackDirPath, locale: "en" });
+		if (feedback.kind === "error") {
+			setError(feedback.message);
+		} else {
+			setNotice(feedback.message);
+		}
+	};
+
+	const handleCopyPath = async (dirPath: string | undefined) => {
+		setError(null);
+		if (!dirPath) {
+			setError("No archive folder path available to copy.");
+			return;
+		}
+		const ok = await copyTextToClipboard(dirPath);
+		if (ok) {
+			setNotice(`Copied path to clipboard: ${dirPath}`);
+		} else {
+			setError("Failed to copy path to clipboard.");
+		}
 	};
 
 	const handleSubmitPaths = async () => {
@@ -721,7 +770,6 @@ export function MineruPreparseDialogBody({
 		}
 	};
 
-	const jobs = snapshot?.jobs ?? [];
 	const cache = snapshot?.cache ?? [];
 	const hasFinished = jobs.some((j) => j.status === "completed" || j.status === "failed" || j.status === "aborted");
 
@@ -999,7 +1047,7 @@ export function MineruPreparseDialogBody({
 								tab === "cache" ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground"
 							}`}
 						>
-							Cache ({cache.length})
+							Archives ({cache.length})
 						</button>
 					</div>
 					<div className="flex items-center gap-2">
@@ -1035,73 +1083,158 @@ export function MineruPreparseDialogBody({
 								No pre-parse tasks yet. Drop files or select a folder above to warm the cache.
 							</p>
 						) : (
-							jobs.map((job) => (
-								<div
-									key={job.id}
-									data-testid={`mineru-job-row-${job.id}`}
-									className="flex items-center justify-between gap-3 rounded-md border border-border/70 bg-background/60 px-3 py-2 text-xs"
-								>
-									<div className="flex min-w-0 flex-1 items-center gap-2">
-										{job.status === "running" && <Loader2Icon className="size-3.5 shrink-0 animate-spin text-primary" />}
-										{job.status === "queued" && <ClockIcon className="size-3.5 shrink-0 text-muted-foreground" />}
-										{job.status === "completed" && <CheckCircle2Icon className="size-3.5 shrink-0 text-success" />}
-										{(job.status === "failed" || job.status === "aborted") && (
-											<AlertCircleIcon className="size-3.5 shrink-0 text-destructive" />
-										)}
-										<div className="min-w-0 flex-1">
-											<div className="flex items-center gap-1.5">
-												<span className="truncate font-medium text-foreground" title={job.sourcePath}>
-													{job.displayName}
-												</span>
-												<span className="rounded bg-muted px-1.5 py-0.5 font-ui text-[10px] text-muted-foreground">
-													{job.tier}
-												</span>
-												<span className="rounded bg-muted/60 px-1.5 py-0.5 font-ui text-[10px] text-muted-foreground">
-													{job.upload ? "upload" : job.source}
-												</span>
-											</div>
-											<div className="mt-0.5 truncate text-[11px] text-muted-foreground" title={job.error ?? job.sourcePath}>
-												{jobStatusLabel(job)} · {job.sourcePath}
+							jobs.map((job) => {
+								const startedMs = job.startedAt ? Date.parse(job.startedAt) : Number.NaN;
+								const finishedMs = job.finishedAt ? Date.parse(job.finishedAt) : Number.NaN;
+								const runningElapsed =
+									job.status === "running" && Number.isFinite(startedMs)
+										? formatElapsed(nowMs - startedMs)
+										: null;
+								const totalDuration =
+									job.status !== "running" &&
+									job.status !== "queued" &&
+									Number.isFinite(startedMs) &&
+									Number.isFinite(finishedMs)
+										? formatElapsed(finishedMs - startedMs)
+										: null;
+								const pct = job.progress?.percent;
+								return (
+									<div
+										key={job.id}
+										data-testid={`mineru-job-row-${job.id}`}
+										className="flex items-center justify-between gap-3 rounded-md border border-border/70 bg-background/60 px-3 py-2 text-xs"
+									>
+										<div className="flex min-w-0 flex-1 items-center gap-2">
+											{job.status === "running" && <Loader2Icon className="size-3.5 shrink-0 animate-spin text-primary" />}
+											{job.status === "queued" && <ClockIcon className="size-3.5 shrink-0 text-muted-foreground" />}
+											{job.status === "completed" && <CheckCircle2Icon className="size-3.5 shrink-0 text-success" />}
+											{(job.status === "failed" || job.status === "aborted") && (
+												<AlertCircleIcon className="size-3.5 shrink-0 text-destructive" />
+											)}
+											<div className="min-w-0 flex-1">
+												<div className="flex items-center gap-1.5">
+													<span className="truncate font-medium text-foreground" title={job.sourcePath}>
+														{job.status === "completed" && job.archiveTitle?.trim()
+															? job.archiveTitle.trim()
+															: job.displayName}
+													</span>
+													<span className="rounded bg-muted px-1.5 py-0.5 font-ui text-[10px] text-muted-foreground">
+														{job.tier}
+													</span>
+													<span className="rounded bg-muted/60 px-1.5 py-0.5 font-ui text-[10px] text-muted-foreground">
+														{job.upload ? "upload" : job.source}
+													</span>
+													{runningElapsed !== null && (
+														<span
+															data-testid="mineru-job-elapsed"
+															className="ml-auto shrink-0 font-ui text-[10px] tabular-nums text-muted-foreground"
+														>
+															{runningElapsed}
+														</span>
+													)}
+													{totalDuration !== null && (
+														<span
+															data-testid="mineru-job-duration"
+															className="ml-auto shrink-0 font-ui text-[10px] tabular-nums text-muted-foreground"
+														>
+															{totalDuration}
+														</span>
+													)}
+												</div>
+												<div className="mt-0.5 truncate text-[11px] text-muted-foreground" title={job.error ?? job.sourcePath}>
+													{jobStatusLabel(job)} · {job.sourcePath}
+												</div>
+												{job.status === "running" && (
+													<div
+														role="progressbar"
+														data-testid="mineru-job-progress-bar"
+														aria-valuemin={0}
+														aria-valuemax={100}
+														{...(pct !== undefined
+															? { "aria-valuenow": pct }
+															: { "aria-valuetext": jobStatusLabel(job) })}
+														className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-muted"
+													>
+														{pct !== undefined ? (
+															<div
+																data-testid="mineru-job-progress-fill"
+																className="h-full rounded-full bg-primary transition-[width] duration-300"
+																style={{ width: `${pct}%` }}
+															/>
+														) : (
+															<div
+																data-testid="mineru-job-progress-indeterminate"
+																className="h-full w-2/5 animate-pulse rounded-full bg-primary/70"
+															/>
+														)}
+													</div>
+												)}
 											</div>
 										</div>
+										<div className="flex shrink-0 items-center gap-1.5">
+											{(job.status === "queued" || job.status === "running") && (
+												<Button
+													type="button"
+													size="xs"
+													variant="ghost"
+													data-testid="mineru-job-abort"
+													aria-label={`Abort ${job.displayName}`}
+													onClick={() => void onAbortJob(job.id)}
+												>
+													<SquareIcon className="mr-1 size-3" />
+													Stop
+												</Button>
+											)}
+											{job.status === "completed" && job.cacheKey && (
+												<>
+													<Button
+														type="button"
+														size="xs"
+														variant="outline"
+														data-testid="mineru-job-open-folder"
+														title={job.archiveDir ?? "Open archive folder"}
+														onClick={() => void handleOpenFolder(job.cacheKey!, job.archiveDir)}
+													>
+														<FolderOpenIcon className="mr-1 size-3" />
+														Open folder
+													</Button>
+													<Button
+														type="button"
+														size="xs"
+														variant="ghost"
+														data-testid="mineru-job-copy-path"
+														title={job.archiveDir ?? job.sourcePath}
+														onClick={() => void handleCopyPath(job.archiveDir ?? job.sourcePath)}
+													>
+														<CopyIcon className="mr-1 size-3" />
+														Copy path
+													</Button>
+												</>
+											)}
+											{(job.status === "failed" || job.status === "aborted") && !job.upload && (
+												<Button
+													type="button"
+													size="xs"
+													variant="outline"
+													disabled={!canSubmit}
+													data-testid="mineru-job-retry"
+													onClick={() =>
+														void onPreparsePaths({
+															paths: [job.sourcePath],
+															tier: job.tier,
+															allowDirectories: false,
+															force: forceReparse,
+															source: "manual",
+														}).then(applyResult)
+													}
+												>
+													Retry
+												</Button>
+											)}
+										</div>
 									</div>
-									<div className="flex shrink-0 items-center gap-1.5">
-										{(job.status === "queued" || job.status === "running") && (
-											<Button
-												type="button"
-												size="xs"
-												variant="ghost"
-												data-testid="mineru-job-abort"
-												aria-label={`Abort ${job.displayName}`}
-												onClick={() => void onAbortJob(job.id)}
-											>
-												<SquareIcon className="mr-1 size-3" />
-												Stop
-											</Button>
-										)}
-										{(job.status === "failed" || job.status === "aborted") && !job.upload && (
-											<Button
-												type="button"
-												size="xs"
-												variant="outline"
-												disabled={!canSubmit}
-												data-testid="mineru-job-retry"
-												onClick={() =>
-													void onPreparsePaths({
-														paths: [job.sourcePath],
-														tier: job.tier,
-														allowDirectories: false,
-														force: forceReparse,
-														source: "manual",
-													}).then(applyResult)
-												}
-											>
-												Retry
-											</Button>
-										)}
-									</div>
-								</div>
-							))
+								);
+							})
 						)}
 					</div>
 				) : (
@@ -1113,66 +1246,149 @@ export function MineruPreparseDialogBody({
 						) : (
 							cache.map((entry: MineruCacheEntrySummary) => {
 								const primary = entry.sourcePaths[0];
-								const title = primary ? filePathLabel(primary) : `Uploaded (${entry.sha256.slice(0, 10)}…)`;
+								const title =
+									entry.title?.trim() ||
+									(primary
+										? filePathLabel(primary)
+										: entry.submittedName?.trim() || `Uploaded (${entry.sha256.slice(0, 10)}…)`);
+								const hasOriginal = entry.hasOriginal === true;
+								const canReparse = canSubmit && (hasOriginal || entry.sourcePaths.length > 0);
+								const isConfirmingDelete = confirmDeleteKey === entry.cacheKey;
 								return (
 									<div
 										key={entry.cacheKey}
 										data-testid={`mineru-cache-row-${entry.cacheKey}`}
-										className="flex items-center justify-between gap-3 rounded-md border border-border/70 bg-background/60 px-3 py-2 text-xs"
+										className="flex flex-col gap-2 rounded-md border border-border/70 bg-background/60 px-3 py-2 text-xs"
 									>
-										<div className="min-w-0 flex-1">
-											<div className="flex items-center gap-1.5">
-												<span className="truncate font-medium text-foreground" title={primary ?? entry.cacheKey}>
-													{title}
-												</span>
-												<span className="rounded bg-muted px-1.5 py-0.5 font-ui text-[10px] text-muted-foreground">
-													{entry.tier}
-												</span>
-												<span className="font-ui text-[11px] text-muted-foreground">
-													{entry.pageCount} {entry.pageCount === 1 ? "page" : "pages"}
-													{entry.imageCount > 0 ? ` · ${entry.imageCount} img` : ""}
-												</span>
+										<div className="flex items-center justify-between gap-3">
+											<div className="min-w-0 flex-1">
+												<div className="flex items-center gap-1.5">
+													<span className="truncate font-medium text-foreground" title={primary ?? entry.cacheKey}>
+														{title}
+													</span>
+													<span className="rounded bg-muted px-1.5 py-0.5 font-ui text-[10px] text-muted-foreground">
+														{entry.tier}
+													</span>
+													<span className="font-ui text-[11px] text-muted-foreground">
+														{entry.pageCount} {entry.pageCount === 1 ? "page" : "pages"}
+														{entry.imageCount > 0 ? ` · ${entry.imageCount} img` : ""}
+													</span>
+													<span
+														data-testid="mineru-cache-original-status"
+														className={`rounded px-1.5 py-0.5 font-ui text-[10px] ${
+															hasOriginal
+																? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+																: "bg-muted/60 text-muted-foreground"
+														}`}
+														title={entry.originalFile ?? undefined}
+													>
+														{hasOriginal ? "Original archived" : "No archived original"}
+													</span>
+												</div>
+												<div
+													className="mt-0.5 truncate text-[11px] text-muted-foreground"
+													title={entry.sourcePaths.join("\n") || entry.cacheKey}
+												>
+													{entry.sourcePaths.length > 0
+														? entry.sourcePaths.join(", ")
+														: entry.origin === "upload"
+															? "Uploaded archive"
+															: "Uploaded file (no recorded local path)"}
+													{` · ${formatDateShort(entry.updatedAt)}`}
+												</div>
 											</div>
+											<div className="flex shrink-0 items-center gap-1">
+												<Button
+													type="button"
+													size="xs"
+													variant="outline"
+													data-testid="mineru-cache-open-folder"
+													title={entry.archiveDir ?? "Open archive folder"}
+													onClick={() => void handleOpenFolder(entry.cacheKey, entry.archiveDir)}
+												>
+													<FolderOpenIcon className="mr-1 size-3" />
+													Open folder
+												</Button>
+												<Button
+													type="button"
+													size="xs"
+													variant="ghost"
+													data-testid="mineru-cache-copy-path"
+													title={entry.archiveDir ?? entry.dirName ?? entry.cacheKey}
+													onClick={() => void handleCopyPath(entry.archiveDir ?? entry.dirName ?? entry.cacheKey)}
+												>
+													<CopyIcon className="mr-1 size-3" />
+													Copy path
+												</Button>
+												<Button
+													type="button"
+													size="xs"
+													variant="outline"
+													disabled={!canReparse}
+													title={
+														!hasOriginal && entry.sourcePaths.length === 0
+															? "No archived original or local source path available to re-parse"
+															: hasOriginal
+																? "Force re-parse from archived original"
+																: "Force re-parse from source file"
+													}
+													data-testid="mineru-cache-reparse"
+													onClick={() =>
+														void onReparseCache(entry.cacheKey, effectiveRequestedTier).then(applyResult)
+													}
+												>
+													<RotateCwIcon className="mr-1 size-3" />
+													Re-parse
+												</Button>
+												<Button
+													type="button"
+													size="xs"
+													variant="ghost"
+													aria-label={`Delete archive for ${title}`}
+													data-testid="mineru-cache-delete"
+													onClick={() => setConfirmDeleteKey(entry.cacheKey)}
+												>
+													<Trash2Icon className="size-3.5 text-muted-foreground hover:text-destructive" />
+												</Button>
+											</div>
+										</div>
+										{isConfirmingDelete && (
 											<div
-												className="mt-0.5 truncate text-[11px] text-muted-foreground"
-												title={entry.sourcePaths.join("\n") || entry.cacheKey}
+												data-testid="mineru-cache-delete-confirm-box"
+												className="flex items-center justify-between gap-2 rounded border border-destructive/40 bg-destructive/5 px-2.5 py-1.5 text-[11px] text-destructive"
 											>
-												{entry.sourcePaths.length > 0
-													? entry.sourcePaths.join(", ")
-													: "Uploaded file (no recorded local path)"}
-												{` · ${formatDateShort(entry.updatedAt)}`}
+												<span>
+													Delete archive? Both parsed results and the archived original
+													{entry.origin === "upload" || entry.sourcePaths.length === 0
+														? " (the only copy of this upload)"
+														: ""}{" "}
+													will be permanently removed.
+												</span>
+												<div className="flex shrink-0 items-center gap-1.5">
+													<Button
+														type="button"
+														size="xs"
+														variant="ghost"
+														data-testid="mineru-cache-delete-cancel"
+														onClick={() => setConfirmDeleteKey(null)}
+													>
+														Cancel
+													</Button>
+													<Button
+														type="button"
+														size="xs"
+														variant="destructive"
+														data-testid="mineru-cache-delete-confirm"
+														onClick={() => {
+															setConfirmDeleteKey(null);
+															void onDeleteCache(entry.cacheKey);
+														}}
+													>
+														Confirm delete
+													</Button>
+												</div>
 											</div>
-										</div>
-										<div className="flex shrink-0 items-center gap-1">
-											<Button
-												type="button"
-												size="xs"
-												variant="outline"
-												disabled={!canSubmit || entry.sourcePaths.length === 0}
-												title={
-													entry.sourcePaths.length === 0
-														? "Uploaded files have no local source path to re-parse"
-														: "Force re-parse from source file"
-												}
-												data-testid="mineru-cache-reparse"
-												onClick={() =>
-													void onReparseCache(entry.cacheKey, effectiveRequestedTier).then(applyResult)
-												}
-											>
-												<RotateCwIcon className="mr-1 size-3" />
-												Re-parse
-											</Button>
-											<Button
-												type="button"
-												size="xs"
-												variant="ghost"
-												aria-label={`Delete cache for ${title}`}
-												data-testid="mineru-cache-delete"
-												onClick={() => void onDeleteCache(entry.cacheKey)}
-											>
-												<Trash2Icon className="size-3.5 text-muted-foreground hover:text-destructive" />
-											</Button>
-										</div>
+										)}
 									</div>
 								);
 							})

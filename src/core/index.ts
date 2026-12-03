@@ -37,6 +37,8 @@ export * from "./events.ts";
 // line existed). Same logic as layout-settle.ts below.
 export * from "./layout.ts";
 export * from "./plan-tree.ts";
+export * from "./paper-outline.ts";
+export * from "./paper-figures.ts";
 export * from "./phases.ts";
 export * from "./pending.ts";
 export * from "./prompt-segments.ts";
@@ -58,6 +60,8 @@ export type { ComposerToken } from "./composer-tokens.ts";
 // the deleted server projection to the client side. Pure, browser-safe.
 export * from "./view.ts";
 export * from "./tool-parts.ts";
+export * from "./paper-excerpt.ts";
+export * from "./paper-workbench-projection.ts";
 export * from "./answer-presentation.ts";
 export * from "./prices.ts";
 export * from "./context-usage.ts";
@@ -78,6 +82,11 @@ export * from "./file-access.ts";
 // presets and the theme → CSS-token adapter — pure, shared by the layout,
 // the provider, Settings and the themes API.
 export * from "./themes.ts";
+export * from "./visual-theme.ts";
+export * from "./visual-echarts.ts";
+export * from "./lh-visual-kit.ts";
+export * from "./lh-math-plot.ts";
+export * from "./visual-demo-assembler.ts";
 export * from "./dictation.ts";
 // graph-deletion.ts (wave 6): the whole module is PURE but storage-port
 // driven — the deletion RUNS server-side only. The shell needs exactly one

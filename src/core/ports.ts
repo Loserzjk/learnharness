@@ -32,6 +32,7 @@ import type {
 	NotesSource,
 } from "./contracts.ts";
 import type { UserSettings } from "./settings.ts";
+import type { PaperFigureIndex } from "./paper-figures.ts";
 import type { Theme, ThemeFile } from "./themes.ts";
 
 // ─── Plugin sessions — plugin-owned data, separate from core chats ──────────
@@ -54,9 +55,9 @@ export interface PluginTaskRecordStore {
 
 export interface ChatStore {
 	/** Create a session record (persisted immediately). */
-	/** Create a session record; kind "practice" marks a practice session
-	 *  (absent = teach, the default). */
-	createChat(title: string, kind?: "practice"): ChatRecord;
+	/** Create a session record; kind "practice" or "paper" marks non-default
+	 *  sessions (absent = teach, the default). */
+	createChat(title: string, kind?: "practice" | "paper", paper?: import("./contracts.ts").PaperSessionState): ChatRecord;
 	/** The full record, or null if unknown id / corrupt file. */
 	getChat(id: string): ChatRecord | null;
 	/** All sessions, newest activity first (the sidebar's list view). */
@@ -64,10 +65,21 @@ export interface ChatStore {
 	/** Persist the full native message list (the record IS the agent
 	 * state — Wave B, owner-approved 2026-09-26). */
 	saveMessages(id: string, messages: LhMessage[]): void;
+	/** Persist one section thread's native message list for section-threaded paper sessions. */
+	saveSectionMessages?(id: string, sectionId: string, messages: LhMessage[]): void;
 	/** Save a processed picture once, without changing conversation activity/order. */
 	saveImageSnapshot(id: string, snapshotId: string, image: ImageSnapshot): void;
 	/** Persist the session plan tree (plan tools call this in execute). */
 	saveTree(id: string, tree: PlanTree): void;
+	/** Persist the paper deep-reading binding state (silent, like saveTree). */
+	savePaperState(id: string, paper: import("./contracts.ts").PaperSessionState): void;
+	/** Atomically merge on-demand paragraph translations into `record.paper.translations`. */
+	mergePaperTranslations(id: string, translations: Record<string, string>): Record<string, string> | null;
+	/** Atomically read-modify-write `record.paper.figureIndex` for external paper sessions. */
+	updatePaperFigureIndex(
+		id: string,
+		update: (current: PaperFigureIndex | undefined) => PaperFigureIndex | undefined,
+	): PaperFigureIndex | null;
 	/** Append one usage entry to the record's turn log (the money channel,
 	 * 2026-09): idempotent per turn id — each request carries its own, so
 	 * a turn persisted twice appends once while continuation turns (which

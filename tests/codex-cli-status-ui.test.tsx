@@ -7,7 +7,7 @@ import { parseHTML } from "linkedom";
 import { CodexCliInstallationStatus } from "../components/settings/codex-cli-status.tsx";
 import { ModelControl } from "../components/model-picker.tsx";
 import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
-import { notifyModelCatalogChanged } from "../components/settings-signal.ts";
+import { notifyModelCatalogChanged, onModelCatalogChanged } from "../components/settings-signal.ts";
 import type { ModelCatalogResponse } from "../src/core/contracts/models.ts";
 
 const dom = parseHTML("<html><body></body></html>");
@@ -146,4 +146,44 @@ test("settings explains provider switching and manual recovery of unavailable sa
 	assert.match(host.textContent ?? "", /Check again after switching providers/);
 	assert.match(host.textContent ?? "", /Unavailable/);
 	assert.match(host.textContent ?? "", /manually select an active model/i);
+});
+
+test("closing settings while Check again is in flight still notifies the model catalog when the check finishes", async () => {
+	let resolveCheck!: (res: Response) => void;
+	const checkPromise = new Promise<Response>((resolve) => { resolveCheck = resolve; });
+	let checkAborted = false;
+	let catalogNotified = 0;
+	const stop = onModelCatalogChanged(() => { catalogNotified++; });
+	try {
+		globalThis.fetch = (async (input, init) => {
+			const url = String(input);
+			if (url === "/api/settings") return Response.json({ settings: { version: 1, codexCli: { enabled: true } } });
+			if (url === "/api/codex-cli" && (init?.method ?? "GET") === "GET") {
+				return Response.json({ state: "available", version: "0.172.0", minimumVersion: "0.171.0", providerConnectivity: "unverified", lastRequestError: null, checking: false });
+			}
+			if (url === "/api/codex-cli" && init?.method === "POST") {
+				init.signal?.addEventListener("abort", () => { checkAborted = true; }, { once: true });
+				return checkPromise;
+			}
+			throw new Error(`Unexpected request: ${url}`);
+		}) as typeof fetch;
+
+		host = document.createElement("div"); document.body.append(host); root = createRoot(host);
+		await act(async () => {
+			root!.render(<CodexCliInstallationStatus />);
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		});
+		const baselineNotifications = catalogNotified;
+		const checkAgain = document.querySelector<HTMLButtonElement>('[data-testid="codex-cli-check-again"]')!;
+		await act(async () => checkAgain.click());
+		await act(async () => root!.unmount());
+
+		resolveCheck(Response.json({ state: "available", version: "0.172.0", minimumVersion: "0.171.0", providerConnectivity: "unverified", lastRequestError: null, checking: false }));
+		await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+		assert.equal(checkAborted, false, "explicit Check again should not be aborted when Settings closes");
+		assert.equal(catalogNotified, baselineNotifications + 1, "model catalog should be notified once the background Check again finishes");
+	} finally {
+		stop();
+	}
 });

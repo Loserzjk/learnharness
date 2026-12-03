@@ -52,7 +52,7 @@ export const toolTimeoutMs = { current: TOOL_TIMEOUT_MS };
  *  partial results within a tick or two (the fs tools check per file). */
 const TOOL_ABORT_GRACE_MS = 250;
 
-function runWithAbortGuard<T>(
+export function runWithAbortGuard<T>(
 	toolName: string,
 	run: (signal: AbortSignal) => T | Promise<T>,
 	parent: AbortSignal | undefined,

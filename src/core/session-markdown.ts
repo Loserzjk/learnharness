@@ -21,6 +21,7 @@
  */
 
 import { citationsToReadableText } from "./citations.ts";
+import { formatBilingualExcerptMarkdown, parseBilingualExcerptDetails } from "./paper-excerpt.ts";
 import type { LhMessage } from "./native-messages.ts";
 import {
 	failedOutputCallIds,
@@ -33,6 +34,7 @@ import {
 } from "./native-messages.ts";
 import { readPluginQuestionMessageAnnotation, readPluginQuestionAnswer, readPluginQuestionCancellation } from "./plugin-questions.ts";
 import { readPluginProblemSnapshot, readPluginProblemSubmission, pluginProblemById } from "./plugin-problems.ts";
+import type { DemoResult, SteerDetails, VisualResult } from "./contracts/jobs.ts";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
 
 /** The practice join context (owner-approved, 2026-10-06 export round):
@@ -46,11 +48,20 @@ export interface MarkdownContext {
 	/** toolCallId → the call part's name + arguments. */
 	calls: Map<string, { name: string; args: Record<string, unknown> | undefined }>;
 	failedOutputCalls?: ReadonlySet<string>;
+	deliveredSteerCalls?: ReadonlySet<string>;
 }
 
 function markdownContext(messages: ReadonlyArray<LhMessage>): MarkdownContext {
 	const calls: MarkdownContext["calls"] = new Map();
+	const deliveredSteerCalls = new Set<string>();
 	for (const message of messages) {
+		if ((message as { role?: string }).role === "custom" && (message as { customType?: string }).customType === "subagent-steer") {
+			const details = (message as { details?: Partial<SteerDetails> }).details;
+			if ((details?.kind === "demo" || details?.kind === "visual") && typeof details.toolCallId === "string" && details.toolCallId) {
+				deliveredSteerCalls.add(details.toolCallId);
+			}
+			continue;
+		}
 		if ((message as { role?: string }).role !== "assistant") continue;
 		const content = (message as { content?: unknown }).content;
 		if (!Array.isArray(content)) continue;
@@ -64,7 +75,73 @@ function markdownContext(messages: ReadonlyArray<LhMessage>): MarkdownContext {
 			}
 		}
 	}
-	return { messages, calls, failedOutputCalls: failedOutputCallIds(messages) };
+	return { messages, calls, failedOutputCalls: failedOutputCallIds(messages), deliveredSteerCalls };
+}
+
+function excerptText(text: string, maxChars: number): string {
+	const trimmed = text.trim();
+	if (trimmed.length <= maxChars) return trimmed;
+	return `${trimmed.slice(0, maxChars).trimEnd()}\n… (truncated)`;
+}
+
+function briefTitle(callArgs: Record<string, unknown> | undefined, fallback: string): string {
+	const title = typeof callArgs?.title === "string" ? callArgs.title.trim() : "";
+	if (title) return title;
+	const brief = typeof callArgs?.brief === "string" ? callArgs.brief.replace(/\s+/g, " ").trim() : "";
+	if (!brief) return fallback;
+	return brief.length > 80 ? `${brief.slice(0, 77).trimEnd()}...` : brief;
+}
+
+function formatVisualMarkdown(
+	visual: Partial<VisualResult>,
+	callArgs?: Record<string, unknown>,
+): { heading: string; body: string[] } {
+	const specTitle =
+		visual.spec && "title" in visual.spec && typeof visual.spec.title === "string" && visual.spec.title.trim()
+			? visual.spec.title.trim()
+			: "";
+	const title = specTitle || briefTitle(callArgs, "Visual Figure");
+	const heading = `Visual: ${title}`;
+	const svg = typeof visual.svg === "string" ? visual.svg.trim() : "";
+	if (!svg) {
+		return { heading, body: [visual.notes?.trim() || "Visual generation failed."] };
+	}
+	const body: string[] = [];
+	const engine = visual.renderMeta?.engine ?? visual.spec?.kind;
+	if (engine) body.push(`**Engine:** ${engine}`);
+	if (visual.image?.path) {
+		body.push(`**Source:** ${visual.image.path}${visual.image.page !== undefined ? ` (page ${visual.image.page})` : ""}`);
+	}
+	if (typeof visual.notes === "string" && visual.notes.trim()) {
+		body.push(`**Notes:** ${visual.notes.trim()}`);
+	}
+	if (visual.spec) {
+		body.push(`\`\`\`json\n${excerptText(JSON.stringify(visual.spec, null, 2), 2000)}\n\`\`\``);
+	} else {
+		body.push(`\`\`\`svg\n${excerptText(svg, 1200)}\n\`\`\``);
+	}
+	return { heading, body };
+}
+
+function formatDemoMarkdown(
+	demo: Partial<DemoResult>,
+	callArgs?: Record<string, unknown>,
+): { heading: string; body: string[] } {
+	const title = (typeof demo.title === "string" && demo.title.trim()) || briefTitle(callArgs, "Interactive Demo");
+	const heading = `Interactive Demo: ${title}`;
+	const html = typeof demo.html === "string" ? demo.html.trim() : "";
+	if (!html) {
+		return { heading, body: [demo.notes?.trim() || "Interactive demo failed."] };
+	}
+	const body: string[] = [];
+	if (Array.isArray(demo.kits) && demo.kits.length > 0) {
+		body.push(`**Kits:** ${demo.kits.join(", ")}`);
+	}
+	if (typeof demo.notes === "string" && demo.notes.trim()) {
+		body.push(`**Notes:** ${demo.notes.trim()}`);
+	}
+	body.push(`\`\`\`html\n${excerptText(html, 1600)}\n\`\`\``);
+	return { heading, body };
 }
 
 /** solvedWithHints → "Solved with hints" — the outcome enum reads as prose. */
@@ -169,6 +246,53 @@ function toolResultBody(result: ToolResultMessage, ctx?: MarkdownContext): { hea
 		return { heading: "Question", body };
 	}
 
+	if (result.toolName === "paper_bilingual_excerpt") {
+		const excerpt = parseBilingualExcerptDetails(result.details);
+		if (excerpt) {
+			return {
+				heading: excerpt.bilingual ? "Bilingual Excerpt" : "Original Excerpt",
+				body: [formatBilingualExcerptMarkdown(excerpt)],
+			};
+		}
+	}
+
+	if (result.toolName === "show_image") {
+		const imgDetails = result.details as { path?: unknown; caption?: unknown } | undefined;
+		const callArgs = ctx?.calls.get(result.toolCallId)?.args;
+		const imgPath =
+			typeof imgDetails?.path === "string" && imgDetails.path.trim()
+				? imgDetails.path.trim()
+				: typeof callArgs?.path === "string" && callArgs.path.trim()
+					? callArgs.path.trim()
+					: "";
+		const caption =
+			typeof imgDetails?.caption === "string" && imgDetails.caption.trim()
+				? imgDetails.caption.trim()
+				: typeof callArgs?.caption === "string" && callArgs.caption.trim()
+					? callArgs.caption.trim()
+					: undefined;
+		if (imgPath) {
+			return {
+				heading: "Figure",
+				body: [`![${caption ?? "Figure"}](${imgPath})`],
+			};
+		}
+	}
+
+	if (result.toolName === "visual") {
+		return formatVisualMarkdown((result.details ?? {}) as Partial<VisualResult>, ctx?.calls.get(result.toolCallId)?.args);
+	}
+
+	if (result.toolName === "demo") {
+		const callArgs = ctx?.calls.get(result.toolCallId)?.args;
+		const demo = result.details as Partial<DemoResult> | undefined;
+		if (demo && typeof demo.html === "string") {
+			return formatDemoMarkdown(demo, callArgs);
+		}
+		const title = briefTitle(callArgs, "Interactive Demo");
+		return { heading: `Interactive Demo: ${title}`, body: [`Dispatched: **${title}**`] };
+	}
+
 	// Parity with the line builder: other clean tool results are one line.
 	return { heading: "Tool", body: [`*${result.toolName} result delivered*`] };
 }
@@ -191,6 +315,21 @@ export function messageMarkdown(
 	if (message.role === "custom" && message.customType === "plugin-problem-submission") {
 		const submitted = readPluginProblemSubmission(message.details);
 		if (submitted) parts.push(`### Learner${anchor}\n\n\`\`\`json\n${JSON.stringify({ submission: submitted.submission, thinking: submitted.thinking, ...(submitted.processing ? { processing: submitted.processing } : {}) }, null, 2)}\n\`\`\``);
+	} else if (message.role === "custom" && message.customType === "subagent-steer") {
+		const details = message.details as Partial<SteerDetails> | undefined;
+		if (!details?.aborted && details?.kind === "demo" && details.result) {
+			const { heading, body } = formatDemoMarkdown(
+				details.result as Partial<DemoResult>,
+				details.toolCallId ? ctx?.calls.get(details.toolCallId)?.args : undefined,
+			);
+			parts.push(`### ${heading}${anchor}\n\n${citationsToReadableText(body.join("\n\n"))}`);
+		} else if (!details?.aborted && details?.kind === "visual" && details.result) {
+			const { heading, body } = formatVisualMarkdown(
+				details.result as Partial<VisualResult>,
+				details.toolCallId ? ctx?.calls.get(details.toolCallId)?.args : undefined,
+			);
+			parts.push(`### ${heading}${anchor}\n\n${citationsToReadableText(body.join("\n\n"))}`);
+		}
 	} else if (role === "user") {
 		for (const text of userFacingTextOf((message as { content: unknown }).content)) {
 			parts.push(`### Learner${anchor}\n\n${citationsToReadableText(text).trim()}`);
@@ -209,6 +348,10 @@ export function messageMarkdown(
 	} else if (role === "toolResult") {
 		const result = message as ToolResultMessage;
 		if (result.isError || result.toolName === SEND_TO_USER_TOOL) return null; // retry context or output ack, not learning evidence
+		if (result.toolName === "demo" && ctx?.deliveredSteerCalls?.has(result.toolCallId)) {
+			const details = result.details as Partial<DemoResult> | undefined;
+			if (!details || typeof details.html !== "string") return null;
+		}
 		const { heading, body } = toolResultBody(result, ctx);
 		parts.push(`### ${heading}${anchor}\n\n${citationsToReadableText(body.join("\n\n"))}`);
 	}

@@ -8,6 +8,7 @@ import { isDirectoryReference } from "../../core/file-paths.ts";
 import {
 	DEFAULT_MINERU_SETTINGS,
 	effectiveMineruTierForPath,
+	formatMineruProgressActivity,
 	isMineruSupportedPath,
 	isMineruTier,
 	MINERU_PREPARSE_CONCURRENCY_MAX,
@@ -18,6 +19,7 @@ import {
 	type MineruPreparseJobSnapshot,
 	type MineruPreparseSnapshot,
 	type MineruPreparseStatus,
+	type MineruProgress,
 	type MineruTier,
 } from "../../core/mineru.ts";
 import { isWithin, resolvePolicy, type ResolvedFileAccessPolicy } from "../tools/file-access.ts";
@@ -27,7 +29,7 @@ import {
 	listMineruCacheEntries,
 	mineruRunnerOverride,
 	prepareMineruDocument,
-	readMineruCacheEntryMeta,
+	resolveMineruArchiveArtifacts,
 	resolveMineruEnvironment,
 	type MineruBridgeExecutor,
 } from "./mineru.ts";
@@ -43,6 +45,7 @@ export interface ActivePreparseActivity {
 	status: "queued" | "running";
 	source: "manual" | "auto";
 	activity: string;
+	progress?: MineruProgress;
 	startedAt: number;
 }
 
@@ -94,6 +97,7 @@ interface InternalPreparseJob {
 	upload: boolean;
 	force: boolean;
 	recordSourcePath: boolean;
+	seedSourcePaths?: string[];
 	tempDir?: string;
 	status: MineruPreparseStatus;
 	createdAt: string;
@@ -105,6 +109,12 @@ interface InternalPreparseJob {
 	backend?: "doclib" | "local";
 	error?: string;
 	activity?: string;
+	archiveTitle?: string;
+	archiveDir?: string;
+	submittedName?: string;
+	progress?: MineruProgress;
+	progressTimer?: ReturnType<typeof setTimeout>;
+	lastProgressNotifyAt?: number;
 	controller: AbortController;
 }
 
@@ -145,7 +155,30 @@ function toSnapshot(job: InternalPreparseJob): MineruPreparseJobSnapshot {
 		...(job.backend !== undefined ? { backend: job.backend } : {}),
 		...(job.error !== undefined ? { error: job.error } : {}),
 		...(job.activity !== undefined ? { activity: job.activity } : {}),
+		...(job.archiveTitle !== undefined ? { archiveTitle: job.archiveTitle } : {}),
+		...(job.archiveDir !== undefined ? { archiveDir: job.archiveDir } : {}),
+		...(job.progress !== undefined ? { progress: job.progress } : {}),
 	};
+}
+
+function isSameProgress(a: MineruProgress | undefined, b: MineruProgress): boolean {
+	if (!a) return false;
+	return (
+		a.stage === b.stage &&
+		a.label === b.label &&
+		a.percent === b.percent &&
+		a.completed === b.completed &&
+		a.total === b.total &&
+		a.unit === b.unit &&
+		a.detail === b.detail
+	);
+}
+
+function clearProgressTimer(job: InternalPreparseJob): void {
+	if (job.progressTimer) {
+		clearTimeout(job.progressTimer);
+		job.progressTimer = undefined;
+	}
 }
 
 function isFinishedStatus(status: MineruPreparseStatus): boolean {
@@ -234,32 +267,62 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				abortSignal: job.controller.signal,
 				force: job.force,
 				recordSourcePath: job.recordSourcePath,
+				...(job.seedSourcePaths ? { seedSourcePaths: job.seedSourcePaths } : {}),
+				origin: job.upload ? "upload" : "local",
+				...(job.submittedName ? { submittedName: job.submittedName } : {}),
 				executor: deps.executor,
 				allowAmbientInTest: deps.allowAmbientInTest,
-				onActivity: (line) => {
-					if (job.status === "running") {
-						job.activity = line;
+				onProgress: (progress) => {
+					if (job.status !== "running" || job.controller.signal.aborted) return;
+					if (isSameProgress(job.progress, progress)) return;
+					const prevStage = job.progress?.stage;
+					job.progress = progress;
+					job.activity = formatMineruProgressActivity(job.tier, progress);
+					const now = Date.now();
+					if (
+						prevStage !== progress.stage ||
+						progress.percent === 100 ||
+						!job.lastProgressNotifyAt ||
+						now - job.lastProgressNotifyAt >= 100
+					) {
+						clearProgressTimer(job);
+						job.lastProgressNotifyAt = now;
 						notifyChange();
+					} else if (!job.progressTimer) {
+						const wait = Math.max(10, 100 - (now - job.lastProgressNotifyAt));
+						job.progressTimer = setTimeout(() => {
+							job.progressTimer = undefined;
+							if (job.status === "running" && !job.controller.signal.aborted) {
+								job.lastProgressNotifyAt = Date.now();
+								notifyChange();
+							}
+						}, wait);
+						job.progressTimer.unref?.();
 					}
 				},
 			});
 
+			clearProgressTimer(job);
 			if (job.status === "aborted" || job.controller.signal.aborted) {
 				job.status = "aborted";
 				job.finishedAt ??= new Date().toISOString();
 				job.error ??= "Pre-parse aborted.";
 				job.activity = undefined;
+				job.progress = undefined;
 				return;
 			}
 
 			job.finishedAt = new Date().toISOString();
 			job.activity = undefined;
+			job.progress = undefined;
 			if (result.ok) {
 				job.status = "completed";
 				job.hit = result.hit;
 				job.cacheKey = result.cacheKey;
 				job.pageCount = result.meta.pageCount;
 				job.backend = result.meta.backend;
+				if (result.meta.title) job.archiveTitle = result.meta.title;
+				job.archiveDir = result.cacheDir;
 				job.error = undefined;
 			} else if (result.reason === "aborted") {
 				job.status = "aborted";
@@ -270,6 +333,7 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				if (result.pageCount !== undefined) job.pageCount = result.pageCount;
 			}
 		} catch (err) {
+			clearProgressTimer(job);
 			if (job.status === "aborted" || (err instanceof Error && err.name === "AbortError")) {
 				job.status = "aborted";
 				job.finishedAt ??= new Date().toISOString();
@@ -280,7 +344,9 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				job.error = err instanceof Error ? err.message : String(err);
 			}
 			job.activity = undefined;
+			job.progress = undefined;
 		} finally {
+			clearProgressTimer(job);
 			runningIds.delete(job.id);
 			if (job.tempDir) {
 				await fs.rm(job.tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -300,7 +366,9 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 			if (!job || job.status !== "queued" || job.controller.signal.aborted) continue;
 			job.status = "running";
 			job.startedAt = new Date().toISOString();
-			job.activity = `mineru (${job.tier}): preprocessing`;
+			job.progress = { stage: "preflight", label: "Preparing document" };
+			job.activity = formatMineruProgressActivity(job.tier, job.progress);
+			job.lastProgressNotifyAt = Date.now();
 			runningIds.add(job.id);
 			started = true;
 			void runJob(job);
@@ -477,6 +545,7 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				status: "queued",
 				createdAt: now,
 				activity: `queued (${effectiveTier})`,
+				progress: { stage: "queued", label: "Queued" },
 				controller: new AbortController(),
 			};
 			jobs.push(job);
@@ -551,10 +620,12 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				upload: true,
 				force: opts.force === true,
 				recordSourcePath: false,
+				submittedName: file.name,
 				tempDir,
 				status: "queued",
 				createdAt: now,
 				activity: `queued (${effectiveTier})`,
+				progress: { stage: "queued", label: "Queued" },
 				controller: new AbortController(),
 			};
 			jobs.push(job);
@@ -571,10 +642,72 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 	}
 
 	async function reparseCacheEntry(cacheKey: string, tier?: MineruTier): Promise<EnqueuePreparseResult> {
-		const meta = await readMineruCacheEntryMeta(cacheKey, deps.cacheDir);
-		if (!meta) {
+		const resolvedArchive = await resolveMineruArchiveArtifacts(cacheKey, deps.cacheDir);
+		if (!resolvedArchive) {
 			return { ok: false, reason: "invalid", error: "Cache entry not found." };
 		}
+		const { meta, originalPath } = resolvedArchive;
+		const settings = getSettings();
+		const availability = getAvailability();
+		if (!availability.enabled) {
+			return { ok: false, reason: "disabled", error: availability.reason! };
+		}
+		if (!availability.available) {
+			return { ok: false, reason: "unavailable", error: availability.reason! };
+		}
+		const requestedTier = tier !== undefined ? (isMineruTier(tier) ? tier : null) : meta.tier;
+		if (requestedTier === null) {
+			return { ok: false, reason: "invalid", error: "Invalid MinerU quality tier." };
+		}
+
+		// Prefer the self-contained archived original so uploads and moved/deleted local files can re-parse directly.
+		if (originalPath && isMineruSupportedPath(originalPath)) {
+			try {
+				const st = await fs.stat(originalPath);
+				if (st.isFile() && st.size > 0) {
+					const submittedName = meta.submittedName ?? path.basename(originalPath);
+					const effectiveTier = effectiveMineruTierForPath(submittedName, requestedTier);
+					const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "lh-mineru-preparse-"));
+					const safeBase = path.basename(submittedName).replace(/[^a-zA-Z0-9._-]/g, "_") || "document.bin";
+					const tmpPath = path.join(tempDir, safeBase);
+					try {
+						await fs.copyFile(originalPath, tmpPath);
+					} catch (err) {
+						await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+						return { ok: false, reason: "invalid", error: err instanceof Error ? err.message : String(err) };
+					}
+					const isUpload = meta.origin === "upload" || (meta.origin !== "local" && meta.sourcePaths.length === 0);
+					const now = new Date().toISOString();
+					const job: InternalPreparseJob = {
+						id: `preparse_${randomUUID()}`,
+						sourcePath: isUpload ? submittedName : (meta.sourcePaths[0] ?? submittedName),
+						execPath: tmpPath,
+						displayName: meta.title ?? displayNameOf(submittedName),
+						tier: effectiveTier,
+						source: "manual",
+						upload: isUpload,
+						force: true,
+						recordSourcePath: false,
+						...(!isUpload && meta.sourcePaths.length > 0 ? { seedSourcePaths: meta.sourcePaths } : {}),
+						submittedName,
+						tempDir,
+						status: "queued",
+						createdAt: now,
+						activity: `queued (${effectiveTier})`,
+						progress: { stage: "queued", label: "Queued" },
+						controller: new AbortController(),
+					};
+					jobs.push(job);
+					queue.push(job.id);
+					notifyChange();
+					pumpQueue();
+					return { ok: true, enqueued: [toSnapshot(job)], deduplicated: [], skipped: [], errors: [] };
+				}
+			} catch {
+				/* fall back to external sourcePaths below */
+			}
+		}
+
 		let policy: ResolvedFileAccessPolicy;
 		try {
 			policy = getPolicy();
@@ -588,7 +721,7 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				if (stat.isFile() && stat.size > 0 && isMineruSupportedPath(resolved)) {
 					return await enqueuePaths({
 						paths: [resolved],
-						tier: tier ?? meta.tier,
+						tier: requestedTier,
 						allowDirectories: false,
 						force: true,
 						source: "manual",
@@ -613,10 +746,12 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 		}
 		const queueIndex = queue.indexOf(jobId);
 		if (queueIndex !== -1) queue.splice(queueIndex, 1);
+		clearProgressTimer(job);
 		job.status = "aborted";
 		job.finishedAt = new Date().toISOString();
 		job.error = "Pre-parse aborted.";
 		job.activity = undefined;
+		job.progress = undefined;
 		job.controller.abort();
 		if (job.tempDir && !runningIds.has(job.id)) {
 			void fs.rm(job.tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -654,6 +789,7 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 				status: job.status,
 				source: job.source,
 				activity: job.activity ?? (job.status === "queued" ? `queued (${job.tier})` : `mineru (${job.tier}): preprocessing`),
+				...(job.progress ? { progress: job.progress } : {}),
 				startedAt: Date.parse(job.startedAt ?? job.createdAt) || Date.now(),
 			});
 		}
@@ -711,6 +847,8 @@ export function createMineruPreparseManager(deps: MineruPreparseManagerDeps = {}
 					path: rawPath,
 					status: matchedActive.status === "running" ? "running" : "queued",
 					tier: effectiveTier,
+					...(matchedActive.activity ? { activity: matchedActive.activity } : {}),
+					...(matchedActive.progress ? { progress: matchedActive.progress } : {}),
 				});
 				continue;
 			}
