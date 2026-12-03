@@ -220,6 +220,38 @@ export function composeGraphTools(agent: AgentSettings | undefined, on: boolean)
 	return { ...agent, graphTools: { enabled: on } };
 }
 
+/** Compose: one visual-engine role's model/thinking override. Empty model
+ *  and empty thinking clears the override so the role follows its slot.
+ *  Pure — exported for tests. */
+export function composeRoleModel(
+	agent: AgentSettings | undefined,
+	role: "visualMaker" | "demoBuilder",
+	provider: string,
+	id: string,
+	thinking: string,
+): AgentSettings {
+	const prev = agent?.models?.[role];
+	const nextModels = { ...agent?.models };
+	if (!provider && !id && !thinking) {
+		delete nextModels[role];
+		const next = { ...agent };
+		if (Object.keys(nextModels).length === 0) delete next.models;
+		else next.models = nextModels;
+		return next;
+	}
+	nextModels[role] = {
+		...(provider && id ? { model: { provider, id } } : prev?.model ? { model: prev.model } : {}),
+		...(thinking ? { thinkingLevel: thinking as ThinkingLevel } : {}),
+	};
+	return { ...agent, models: nextModels };
+}
+
+/** Compose: optional vision-model first-screen screenshot review for demos.
+ *  Pure — exported for tests. */
+export function composeDemoVisionReview(agent: AgentSettings | undefined, on: boolean): AgentSettings {
+	return { ...agent, demoVisionReview: on };
+}
+
 /** Compose: one slot's model/thinking override. Empty model = absent
  *  override (Default — falls to the factory pin); empty thinking = the
  *  tier keeps its resolved thinking budget. Per-field independence, same
@@ -485,7 +517,10 @@ export function AgentSection({
 	const [switchError, setSwitchError] = useState<string | null>(null);
 	/** One open dropdown for the whole section: which slot (or the search
 	 *  row), which kind. */
-	const [openMenu, setOpenMenu] = useState<{ target: ModelSlotName | "search" | "mineru-tier"; kind: "model" | "thinking" | "engine" | "cache" | "mineru-tier" } | null>(null);
+	const [openMenu, setOpenMenu] = useState<{
+		target: ModelSlotName | "visualMaker" | "demoBuilder" | "search" | "mineru-tier";
+		kind: "model" | "thinking" | "engine" | "cache" | "mineru-tier";
+	} | null>(null);
 	const [advancedModels, setAdvancedModels] = useState(false);
 	const [workerConcurrencyError, setWorkerConcurrencyError] = useState<string | null>(null);
 	const [mineruConcurrencyError, setMineruConcurrencyError] = useState<string | null>(null);
@@ -569,7 +604,9 @@ export function AgentSection({
 					? "search-engine-menu"
 					: openMenu.target === "mineru-tier"
 						? "mineru-tier-menu"
-						: `slot-${openMenu.kind}-menu-${openMenu.target}`;
+						: openMenu.target === "visualMaker" || openMenu.target === "demoBuilder"
+							? `visual-engine-${openMenu.kind}-menu-${openMenu.target}`
+							: `slot-${openMenu.kind}-menu-${openMenu.target}`;
 			if (!interactions.isElementEligible(document.querySelector<HTMLElement>(`[data-testid="${testid}"]`))) return;
 			const target = e.target as Node;
 			if (menuAnchorRef.current?.contains(target)) return;
@@ -860,6 +897,120 @@ export function AgentSection({
 						/>
 						{workerConcurrencyError && <p role="alert" className="text-xs text-error">{workerConcurrencyError}</p>}
 					</div>
+				</SettingsRow>
+			</SettingsGroup>
+			<SettingsGroup label="Visual Engine (可视化引擎)" testid="group-visual-engine">
+				{([
+					{ role: "visualMaker", label: "Visual Maker (教学图解)", defaultSlot: "vision", hint: "Defaults to Vision slot — static figures & image/PDF annotations" },
+					{ role: "demoBuilder", label: "Demo Builder (交互图解)", defaultSlot: "strong", hint: "Defaults to Strong slot — interactive demos" },
+				] as const).map(({ role, label, defaultSlot, hint }) => {
+					const override = agent?.models?.[role];
+					const modelId = override?.model?.id ?? "";
+					const provider = override?.model?.provider ?? "";
+					const thinking = override?.thinkingLevel ?? "";
+					const slotPin = models?.[defaultSlot] ?? slots?.[defaultSlot];
+					const coord = override?.model ?? slotPin?.model;
+					const chosen = coord ? catalog?.find((m) => m.id === coord.id && m.provider === coord.provider) : undefined;
+					const levels = chosen ? chosen.supportedLevels : THINKING_LEVELS;
+					const thisMenuOpen = openMenu?.target === role ? openMenu.kind : null;
+					return (
+						<SettingsRow
+							key={role}
+							label={label}
+							hint={hint}
+							testid={`visual-engine-role-${role}`}
+						>
+							<span ref={thisMenuOpen ? menuAnchorRef : undefined} className="relative flex items-center gap-2">
+								<MenuTrigger
+									value={modelId ? prettyModel(modelId) : ""}
+									hint={modelId ? `${provider}:${modelId}` : undefined}
+									emptyLabel="Follow slot"
+									ariaLabel={`${label} model`}
+									testid={`visual-engine-model-${role}`}
+									open={thisMenuOpen === "model"}
+									onClick={() => setOpenMenu(thisMenuOpen === "model" ? null : { target: role, kind: "model" })}
+									widthClass="min-w-24"
+								/>
+								<MenuTrigger
+									value={thinking}
+									emptyLabel="Slot default"
+									ariaLabel={`${label} thinking`}
+									testid={`visual-engine-thinking-${role}`}
+									open={thisMenuOpen === "thinking"}
+									onClick={() => setOpenMenu(thisMenuOpen === "thinking" ? null : { target: role, kind: "thinking" })}
+									widthClass="w-24"
+								/>
+								{thisMenuOpen === "model" && (
+									<MenuShell
+										preferredSide="down"
+										anchorTestid={`visual-engine-model-${role}`}
+										testid={`visual-engine-model-menu-${role}`}
+										onClose={() => { setOpenMenu(null); return "closed"; }}
+										menuClass="flex w-[22rem] flex-col rounded-xl border border-border bg-card p-2 text-xs shadow-xl"
+									>
+										{modelId && (
+											<button
+												type="button"
+												data-testid={`visual-engine-reset-${role}`}
+												onClick={() => {
+													onSectionChange(composeRoleModel(agent, role, "", "", ""));
+													setOpenMenu(null);
+												}}
+												className="mb-1 flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-muted-foreground transition-colors hover:bg-muted hover:text-card-foreground"
+											>
+												<span>Follow {defaultSlot} slot</span>
+											</button>
+										)}
+										<ModelMenuList
+											models={catalog ?? undefined}
+											effectiveId={modelId || undefined}
+											effectiveProvider={provider || undefined}
+											vision={role === "visualMaker"}
+											onPick={(entry) => {
+												const next = populateLevel(thinking || undefined, entry.supportedLevels, entry.defaultThinkingLevel);
+												onSectionChange(composeRoleModel(agent, role, entry.provider, entry.id, next));
+												setOpenMenu(null);
+											}}
+											footer={
+												catalog && catalog.length === 0
+													? "No models — add a provider key in Keys"
+													: `Overrides ${defaultSlot} slot for ${role}`
+											}
+										/>
+									</MenuShell>
+								)}
+								{thisMenuOpen === "thinking" && (
+									<MenuShell
+										preferredSide="down"
+										anchorTestid={`visual-engine-thinking-${role}`}
+										testid={`visual-engine-thinking-menu-${role}`}
+										onClose={() => { setOpenMenu(null); return "closed"; }}
+										menuClass="flex w-44 flex-col gap-0.5 rounded-xl border border-border bg-card p-2 text-xs shadow-xl"
+									>
+										<ThinkingMenuList
+											levels={levels.map(String)}
+											effectiveLevel={thinking || undefined}
+											onPick={(level) => {
+												onSectionChange(composeRoleModel(agent, role, provider, modelId, level));
+												setOpenMenu(null);
+											}}
+										/>
+									</MenuShell>
+								)}
+							</span>
+						</SettingsRow>
+					);
+				})}
+				<SettingsRow
+					label="Interactive demo screenshot review"
+					hint="Run a vision-model first-screen check after headless verification (off by default for speed)"
+					testid="demo-vision-review-row"
+				>
+					<Toggle
+						checked={resolvedAgent.demoVisionReview}
+						label="Interactive demo screenshot review"
+						onChange={(on) => onSectionChange(composeDemoVisionReview(agent, on))}
+					/>
 				</SettingsRow>
 			</SettingsGroup>
 

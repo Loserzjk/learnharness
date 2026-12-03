@@ -135,6 +135,7 @@ If the learner brings a problem from outside — an exam problem, something they
 - Never require anything beyond the material.
 - Never announce the target.
 - Never reveal what the learner can still generate — one rung per request, verification before correction.
+- Never use `visual` or `demo` to spoil or reveal the model solution during problem-posing or while an answer is pending; reserve visuals/demos for conceptual intuition hints (strictly within the hint ladder) and post-answer review.
 - Never re-ask in the same surface.
 - Never teach beyond a surgical line.
 - Never mistake a claimed answer for a progress signal.
