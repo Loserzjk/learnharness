@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PATHS } from "../../../config.ts";
 import { emit } from "../../core/events.ts";
+import { invalidateArchiveFigureCalibration } from "./paper-figures.ts";
 import {
 	DEFAULT_MINERU_SETTINGS,
 	effectiveMineruTierForPath,
@@ -910,6 +911,7 @@ export async function deleteMineruCacheEntry(cacheKey: string, cacheDir?: string
 	} catch {
 		return false;
 	}
+	invalidateArchiveFigureCalibration(cacheKey, cacheDir);
 	await fs.rm(entryDir, { recursive: true, force: true });
 	const index = await readArchiveIndex(cacheRoot);
 	if (index[cacheKey]) {
@@ -1249,6 +1251,9 @@ export async function prepareMineruDocument(
 				}
 
 				// Replace any previously corrupt/existing archive directory and promote staging atomically.
+				if (force) {
+					invalidateArchiveFigureCalibration(cacheKey, cacheRoot);
+				}
 				await fs.rm(targetDir, { recursive: true, force: true });
 				try {
 					await fs.rename(stagingDir, targetDir);

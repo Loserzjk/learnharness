@@ -15,6 +15,7 @@ import { emit } from "../core/events.ts";
 import type { ChatStore } from "../core/ports.ts";
 import type { ChatRecord, ChatSettings, ChatSummary, ExtractionRunUsage, ImageSnapshot, PaperSessionState, PlanTree, SideChatThread, TurnUsage } from "../core/contracts.ts";
 import { CURRENT_CHAT_VERSION } from "../core/contracts.ts";
+import type { PaperFigureIndex } from "../core/paper-figures.ts";
 import type { LhMessage } from "../core/native-messages.ts";
 import { activeProblemOf, danglingQuestionOf } from "../core/native-messages.ts";
 import { phaseAt3Lh } from "../core/phases.ts";
@@ -246,6 +247,23 @@ function mergePaperTranslations(id: string, translations: Record<string, string>
 	return merged;
 }
 
+function updatePaperFigureIndex(
+	id: string,
+	update: (current: PaperFigureIndex | undefined) => PaperFigureIndex | undefined,
+): PaperFigureIndex | null {
+	const record = getChat(id);
+	if (!record || !record.paper) return null;
+	const next = update(record.paper.figureIndex);
+	if (next) {
+		record.paper = { ...record.paper, figureIndex: next };
+	} else {
+		const { figureIndex: _removed, ...rest } = record.paper;
+		record.paper = rest;
+	}
+	writeChat(record);
+	return next ?? null;
+}
+
 /** Side-question threads (2026-11-02): one synchronous read-modify-write,
  *  so a concurrent turn's saveMessages (which re-reads the record) never
  *  loses a thread and a thread write never loses messages. Null when the
@@ -270,6 +288,7 @@ export const chatStore: ChatStore = {
 	saveTree,
 	savePaperState,
 	mergePaperTranslations,
+	updatePaperFigureIndex,
 	saveSettings,
 	renameChat,
 	deleteChat,

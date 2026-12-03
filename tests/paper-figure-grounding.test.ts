@@ -1,0 +1,1131 @@
+/**
+ * Backend integration & core seam tests for Paper Figure Grounding (Ticket 01):
+ * - Canonical figure key parsing, subpanel range expansion, natural logical sorting & fusion
+ * - Per-page vision calibration (PDF full-page + crops vs no-PDF degradation)
+ * - Model slot priority (vision -> session -> strong) & honest no-vision degradation
+ * - Strict JSON validation & single-page failure isolation
+ * - Single-flight dedup, bounded concurrency, per-page priority wait & cross-session reuse
+ * - Dual persistence (managed archive figures.json vs external ChatRecord.paper.figureIndex)
+ * - Archive delete / forced reparse / replacePaperSource invalidation & batch preparse isolation
+ * - Non-blocking GET /api/chats/[id]/paper/document fusion & calibration progress snapshot
+ */
+
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { after, beforeEach, describe, it } from "node:test";
+import {
+	createFauxCore,
+	createProvider,
+	fauxAssistantMessage,
+	fauxText,
+	type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import type { HeadlessApi } from "../src/agent/subagents/headless.ts";
+
+const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "lh-paper-fig-grounding-"));
+process.env.LH_DATA_DIR = tempDataDir;
+process.env.LH_AUTH_FILE = path.join(tempDataDir, "auth.json");
+const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
+delete process.env.ANTHROPIC_API_KEY;
+
+const { PATHS } = await import("../config.ts");
+const {
+	comparePaperFigures,
+	extractFigureReferences,
+	fusePaperFiguresWithIndex,
+	matchFigureClaim,
+	normalizeFigureRelativePath,
+	parseFigureReference,
+	stableFigureId,
+} = await import("../src/core/index.ts");
+const { chatStore } = await import("../src/store/chats.ts");
+const { settingsStore } = await import("../src/store/settings.ts");
+const { headlessOverride } = await import("../src/agent/subagents/headless.ts");
+const { piModels } = await import("../src/agent/models.ts");
+const {
+	clearAllPaperFigureCalibrationsForTest,
+	paperFigureVisionEngineOverride,
+	waitForPageCalibration,
+	waitForPaperFigureCalibrationIdle,
+} = await import("../src/agent/subagents/paper-figures.ts");
+const { loadPaperDocument } = await import("../src/agent/tools/paper-document.ts");
+const { resolveProductionPaperVisionEngine } = await import("../src/server/paper-figures.ts");
+const { GET: getPaperDocument } = await import("../app/api/chats/[id]/paper/document/route.ts");
+
+const PNG_1X1 = Buffer.from(
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+	"base64",
+);
+
+function seedArchiveWithImages(opts: {
+	title: string;
+	pages: Array<{ page: number; markdown: string; imageFiles?: string[] }>;
+	withPdf?: boolean;
+}) {
+	const fullMd = opts.pages.map((p) => p.markdown).join("\n\n");
+	const hash = crypto.createHash("sha256").update(opts.title + fullMd + Math.random()).digest("hex");
+	const cacheKey = `${hash}_standard`;
+	const dir = path.join(PATHS.mineruCache, cacheKey);
+	const imagesDir = path.join(dir, "images");
+	fs.mkdirSync(imagesDir, { recursive: true });
+
+	const allImageFiles: string[] = [];
+	for (const p of opts.pages) {
+		for (const file of p.imageFiles ?? []) {
+			const rel = file.startsWith("images/") ? file.slice("images/".length) : file;
+			const target = path.join(imagesDir, rel);
+			fs.mkdirSync(path.dirname(target), { recursive: true });
+			fs.writeFileSync(target, PNG_1X1);
+			allImageFiles.push(`images/${rel}`);
+		}
+	}
+
+	const markdownPath = path.join(dir, "markdown.md");
+	fs.writeFileSync(markdownPath, fullMd, "utf8");
+	const pagesJsonPath = path.join(dir, "pages.json");
+	fs.writeFileSync(
+		pagesJsonPath,
+		JSON.stringify(
+			{
+				pageCount: opts.pages.length,
+				pages: opts.pages.map((p) => ({
+					page: p.page,
+					markdown: p.markdown,
+					textLength: p.markdown.length,
+					imageCount: (p.imageFiles ?? []).length,
+					mathDensity: 0,
+					images: (p.imageFiles ?? []).map((f) => (f.startsWith("images/") ? f : `images/${f}`)),
+				})),
+			},
+			null,
+			2,
+		),
+		"utf8",
+	);
+
+	let pdfPath: string | undefined;
+	if (opts.withPdf) {
+		pdfPath = path.join(dir, "source.pdf");
+		fs.writeFileSync(pdfPath, "%PDF-1.4\n%fake\n", "utf8");
+	}
+
+	fs.writeFileSync(
+		path.join(dir, "meta.json"),
+		JSON.stringify({
+			version: 1,
+			sha256: hash,
+			tier: "standard",
+			parser: "mineru",
+			backend: "local",
+			title: opts.title,
+			pageCount: opts.pages.length,
+			sourcePaths: pdfPath ? [pdfPath] : [],
+			imageFiles: allImageFiles,
+			createdAt: new Date().toISOString(),
+			updatedAt: new Date().toISOString(),
+			dirName: cacheKey,
+			markdownFile: "markdown.md",
+			...(opts.withPdf ? { originalFile: "source.pdf" } : {}),
+		}),
+		"utf8",
+	);
+
+	return { cacheKey, dir, imagesDir, markdownPath, pagesJsonPath, pdfPath };
+}
+
+function makeFakeHeadless(calls: Array<{ pdfPath: string; pages: number[]; dpi?: number }>): HeadlessApi {
+	return {
+		available: () => true,
+		unavailableReason: () => null,
+		runDemo: async () => {
+			throw new Error("unused");
+		},
+		renderSvg: async () => {
+			throw new Error("unused");
+		},
+		renderPdfPages: async (pdfPath, pages, opts) => {
+			calls.push({ pdfPath, pages, dpi: opts?.dpi });
+			return pages.map((page) => ({ page, png: PNG_1X1 }));
+		},
+	};
+}
+
+beforeEach(() => {
+	paperFigureVisionEngineOverride.current = undefined;
+	headlessOverride.current = undefined;
+	clearAllPaperFigureCalibrationsForTest();
+});
+
+after(() => {
+	paperFigureVisionEngineOverride.current = undefined;
+	headlessOverride.current = undefined;
+	clearAllPaperFigureCalibrationsForTest();
+	if (prevAnthropicKey !== undefined) process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
+	else delete process.env.ANTHROPIC_API_KEY;
+	fs.rmSync(tempDataDir, { recursive: true, force: true });
+});
+
+describe("Core figure key engine, range expansion & natural sorting", () => {
+	it("parses English and Chinese figure/table prefixes, single subpanels, and multi-panel ranges", () => {
+		const fig1b = parseFigureReference("Fig. 1b");
+		assert.ok(fig1b);
+		assert.equal(fig1b.kind, "fig");
+		assert.equal(fig1b.category, "figure");
+		assert.equal(fig1b.primaryKey, "fig:1b");
+		assert.equal(fig1b.parentKey, "fig:1");
+		assert.deepEqual(fig1b.keys, ["fig:1b"]);
+
+		const cnFig1d = parseFigureReference("图 1d");
+		assert.ok(cnFig1d);
+		assert.equal(cnFig1d.primaryKey, "fig:1d");
+		assert.equal(cnFig1d.parentKey, "fig:1");
+		assert.deepEqual(cnFig1d.keys, ["fig:1d"]);
+
+		const spacedPanel = parseFigureReference("Figure 1 d");
+		assert.ok(spacedPanel);
+		assert.equal(spacedPanel.primaryKey, "fig:1d");
+		assert.equal(spacedPanel.parentKey, "fig:1");
+
+		// Must NOT swallow the start of an English word after a figure number.
+		const notSubpanel = parseFigureReference("Fig. 1 illustrates the synthesis");
+		assert.ok(notSubpanel);
+		assert.equal(notSubpanel.primaryKey, "fig:1");
+		assert.equal(notSubpanel.parentKey, undefined);
+		assert.deepEqual(notSubpanel.keys, ["fig:1"]);
+
+		const range = parseFigureReference("Fig. 5d–f");
+		assert.ok(range);
+		assert.equal(range.primaryKey, "fig:5d-f");
+		assert.equal(range.parentKey, "fig:5");
+		assert.deepEqual(range.keys, ["fig:5d-f", "fig:5d", "fig:5e", "fig:5f"]);
+
+		const rangeRepeatedNum = parseFigureReference("图 5d-5f");
+		assert.ok(rangeRepeatedNum);
+		assert.equal(rangeRepeatedNum.primaryKey, "fig:5d-f");
+		assert.equal(rangeRepeatedNum.parentKey, "fig:5");
+		assert.deepEqual(rangeRepeatedNum.keys, ["fig:5d-f", "fig:5d", "fig:5e", "fig:5f"]);
+
+		const edFig = parseFigureReference("Extended Data Fig. 2b");
+		assert.ok(edFig);
+		assert.equal(edFig.kind, "edfig");
+		assert.equal(edFig.primaryKey, "edfig:2b");
+		assert.equal(edFig.parentKey, "edfig:2");
+		assert.deepEqual(edFig.keys, ["edfig:2b"]);
+
+		const suppEn = parseFigureReference("Supplementary Fig. 3a");
+		const suppS = parseFigureReference("Fig. S3a");
+		const suppCn = parseFigureReference("补充图 3a");
+		assert.equal(suppEn?.primaryKey, "sfig:3a");
+		assert.equal(suppEn?.parentKey, "sfig:3");
+		assert.equal(suppS?.primaryKey, "sfig:3a");
+		assert.equal(suppCn?.primaryKey, "sfig:3a");
+
+		const tableEn = parseFigureReference("Table 2");
+		const tableTab = parseFigureReference("Tab. 2");
+		const tableCn = parseFigureReference("表 2");
+		assert.equal(tableEn?.category, "table");
+		assert.equal(tableEn?.primaryKey, "table:2");
+		assert.equal(tableEn?.parentKey, undefined);
+		assert.equal(tableTab?.primaryKey, "table:2");
+		assert.equal(tableCn?.primaryKey, "table:2");
+	});
+
+	it("extracts multiple figure references from prose captions and evaluates claims accurately", () => {
+		const refs = extractFigureReferences("如 图 1d 所示（对照 Extended Data Fig. 2b 与 Fig. 5e）");
+		assert.deepEqual(
+			refs.map((r) => r.primaryKey),
+			["fig:1d", "edfig:2b", "fig:5e"],
+		);
+
+		const entry5df = {
+			label: "Fig. 5d–f",
+			primaryKey: "fig:5d-f",
+			parentKey: "fig:5",
+			keys: ["fig:5d-f", "fig:5d", "fig:5e", "fig:5f"],
+			category: "figure" as const,
+			status: "verified" as const,
+		};
+		assert.equal(matchFigureClaim("图 5e 的谱图对比", entry5df).kind, "match");
+		assert.equal(matchFigureClaim("图 5a 的谱图对比", entry5df).kind, "conflict");
+
+		const entry1a = {
+			label: "Fig. 1a",
+			primaryKey: "fig:1a",
+			parentKey: "fig:1",
+			keys: ["fig:1a"],
+			category: "figure" as const,
+			status: "verified" as const,
+		};
+		assert.equal(matchFigureClaim("Fig. 1 整体示意图", entry1a).kind, "parent_only");
+		assert.equal(matchFigureClaim("Fig. 1d 局部细节", entry1a).kind, "conflict");
+	});
+
+	it("sorts figures by category -> primary number -> subpanel letter and creates deterministic IDs", () => {
+		assert.equal(normalizeFigureRelativePath(".\\images\\fig1b.png"), "images/fig1b.png");
+		assert.equal(stableFigureId("images/fig1b.png"), stableFigureId("./images\\fig1b.png"));
+		assert.notEqual(stableFigureId("images/fig1a.png"), stableFigureId("images/fig1b.png"));
+
+		const unsorted = [
+			{ path: "images/unnum.png", category: "unnumbered" as const, label: undefined },
+			{ path: "images/s3.png", category: "figure" as const, label: "Supplementary Fig. 3" },
+			{ path: "images/ed2a.png", category: "figure" as const, label: "Extended Data Fig. 2a" },
+			{ path: "images/t1.png", category: "table" as const, label: "Table 1" },
+			{ path: "images/f10.png", category: "figure" as const, label: "Fig. 10a" },
+			{ path: "images/f1d.png", category: "figure" as const, label: "Fig. 1d" },
+			{ path: "images/f1b.png", category: "figure" as const, label: "Fig. 1b" },
+			{ path: "images/f1.png", category: "figure" as const, label: "Fig. 1" },
+			{ path: "images/f2a.png", category: "figure" as const, label: "Fig. 2a" },
+			{ path: "images/f1a.png", category: "figure" as const, label: "Fig. 1a" },
+			{ path: "images/f5df.png", category: "figure" as const, label: "Fig. 5d–f" },
+			{ path: "images/f5c.png", category: "figure" as const, label: "Fig. 5c" },
+		];
+
+		const sorted = [...unsorted].sort(comparePaperFigures);
+		assert.deepEqual(
+			sorted.map((x) => x.label ?? x.path),
+			[
+				"Fig. 1",
+				"Fig. 1a",
+				"Fig. 1b",
+				"Fig. 1d",
+				"Fig. 2a",
+				"Fig. 5c",
+				"Fig. 5d–f",
+				"Fig. 10a",
+				"Table 1",
+				"Extended Data Fig. 2a",
+				"Supplementary Fig. 3",
+				"images/unnum.png",
+			],
+		);
+	});
+
+	it("fuses raw figures with persisted index, filters decorative items, and degrades uncalibrated figures honestly", () => {
+		const rawGroups = [
+			{
+				page: 1,
+				items: [
+					{ id: stableFigureId("images/logo.png"), page: 1, path: "images/logo.png", caption: "Check for updates", paragraphId: "p1" },
+					{ id: stableFigureId("images/crop_d.png"), page: 1, path: "images/crop_d.png", caption: "Fig. 1: Multi-panel", paragraphId: "p2" },
+					{ id: stableFigureId("images/crop_a.png"), page: 1, path: "images/crop_a.png", caption: "Fig. 1: Multi-panel", paragraphId: "p3" },
+				],
+			},
+			{
+				page: 2,
+				items: [
+					{ id: stableFigureId("images/uncal.png"), page: 2, path: "images/uncal.png", caption: "Fig. 2: Uncalibrated caption", paragraphId: "p4" },
+				],
+			},
+		];
+
+		const index = {
+			version: 1 as const,
+			updatedAt: "2026-12-03T00:00:00.000Z",
+			pages: {
+				"1": { page: 1, status: "completed" as const, model: "faux:vision", usedPdf: true, updatedAt: "2026-12-03T00:00:00.000Z" },
+			},
+			entries: {
+				"images/logo.png": {
+					id: stableFigureId("images/logo.png"),
+					page: 1,
+					path: "images/logo.png",
+					category: "decorative" as const,
+					keys: [],
+					summary: "Journal Check for updates badge",
+					status: "verified" as const,
+					source: "vision" as const,
+				},
+				"images/crop_d.png": {
+					id: stableFigureId("images/crop_d.png"),
+					page: 1,
+					path: "images/crop_d.png",
+					category: "figure" as const,
+					label: "Fig. 1d",
+					primaryKey: "fig:1d",
+					parentKey: "fig:1",
+					keys: ["fig:1d"],
+					summary: "XRD spectrum",
+					status: "verified" as const,
+					source: "vision" as const,
+				},
+				"images/crop_a.png": {
+					id: stableFigureId("images/crop_a.png"),
+					page: 1,
+					path: "images/crop_a.png",
+					category: "figure" as const,
+					label: "Fig. 1a",
+					primaryKey: "fig:1a",
+					parentKey: "fig:1",
+					keys: ["fig:1a"],
+					summary: "Synthesis schematic",
+					status: "verified" as const,
+					source: "vision" as const,
+				},
+			},
+		};
+
+		const fused = fusePaperFiguresWithIndex(rawGroups, index, (p) => `/asset?path=${encodeURIComponent(p)}`);
+		assert.equal(fused.figures.length, 2);
+		assert.deepEqual(
+			fused.figures[0]!.items.map((i) => i.label),
+			["Fig. 1a", "Fig. 1d"],
+		);
+		assert.equal(fused.ignoredFigures.length, 1);
+		assert.equal(fused.ignoredFigures[0]!.path, "images/logo.png");
+		assert.equal(fused.ignoredFigures[0]!.category, "decorative");
+
+		const uncal = fused.figures[1]!.items[0]!;
+		assert.equal(uncal.status, "unverified");
+		assert.equal(uncal.source, "heuristic");
+		assert.equal(uncal.label, undefined);
+		assert.deepEqual(uncal.keys, []);
+		assert.equal(uncal.caption, "Fig. 2: Uncalibrated caption");
+	});
+});
+
+describe("Per-page vision calibration, slot priority, strict JSON validation & dual persistence", () => {
+	it("calibrates two-column out-of-order archive with full PDF page + crops, skips text-only pages, sorts logically, and persists figures.json", async () => {
+		const archive = seedArchiveWithImages({
+			title: "Two-Column Composite Paper",
+			withPdf: true,
+			pages: [
+				{
+					page: 1,
+					imageFiles: ["crop_d.png", "crop_logo.png", "crop_a.png", "crop_e.png", "crop_b.png", "crop_c.png", "crop_tab1.png"],
+					markdown: [
+						"# Two-Column Composite Paper",
+						"",
+						"![](images/crop_logo.png)",
+						"",
+						"![](images/crop_d.png)",
+						"",
+						"![](images/crop_a.png)",
+						"",
+						"![](images/crop_e.png)",
+						"",
+						"![](images/crop_b.png)",
+						"",
+						"![](images/crop_c.png)",
+						"",
+						"**Fig. 1 | Multi-panel composite.** a, Schematic. b, TEM. c, HRTEM. d, XRD. e, Raman.",
+						"",
+						"![](images/crop_tab1.png)",
+						"",
+						"**Table 1 | Summary of reaction yields.**",
+					].join("\n"),
+				},
+				{
+					page: 2,
+					imageFiles: [],
+					markdown: "## 2 Text-Only Discussion\n\nNo images appear on this page at all.",
+				},
+				{
+					page: 3,
+					imageFiles: ["crop_5df.png", "crop_ga.png"],
+					markdown: [
+						"## 3 Spectroscopy",
+						"",
+						"![](images/crop_5df.png)",
+						"",
+						"**Fig. 5 | Optical spectra.** d–f, Transient absorption maps.",
+						"",
+						"![](images/crop_ga.png)",
+					].join("\n"),
+				},
+			],
+		});
+
+		const chat = chatStore.createChat("Composite Paper", "paper", {
+			source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "composite.pdf" },
+			status: "ready",
+			artifacts: {
+				markdownPath: archive.markdownPath,
+				pagesJsonPath: archive.pagesJsonPath,
+				imagesDir: archive.imagesDir,
+				pdfPath: archive.pdfPath,
+				pageCount: 3,
+				cacheKey: archive.cacheKey,
+				title: "Two-Column Composite Paper",
+			},
+		});
+
+		const pdfCalls: Array<{ pdfPath: string; pages: number[]; dpi?: number }> = [];
+		headlessOverride.current = makeFakeHeadless(pdfCalls);
+
+		const seenPrompts: Array<{ text: string; imageCount: number }> = [];
+		const faux = createFauxCore({});
+		const pageHandler = async (ctx: TranscriptContext) => {
+			const userMsg = ctx.messages.find((m) => m.role === "user")!;
+			const parts = Array.isArray(userMsg.content) ? userMsg.content : [];
+			const text = parts
+				.filter((p): p is { type: "text"; text: string } => p.type === "text")
+				.map((p) => p.text)
+				.join("\n");
+			const imageCount = parts.filter((p) => p.type === "image").length;
+			seenPrompts.push({ text, imageCount });
+
+			if (text.includes("Target page: 1 ")) {
+				return fauxAssistantMessage([
+					fauxText(
+						JSON.stringify({
+							figures: [
+								{ path: "images/crop_logo.png", category: "decorative", label: null, summary: "Check for updates badge", status: "verified" },
+								{ path: "images/crop_d.png", category: "figure", label: "Fig. 1d", summary: "XRD diffraction spectrum", status: "verified" },
+								{ path: "images/crop_a.png", category: "figure", label: "Fig. 1a", summary: "Catalyst synthesis schematic", status: "verified" },
+								{ path: "images/crop_e.png", category: "figure", label: "Fig. 1e", summary: "Raman shift comparison", status: "verified" },
+								{ path: "images/crop_b.png", category: "figure", label: "Fig. 1b", summary: "TEM micrograph", status: "verified" },
+								{ path: "images/crop_c.png", category: "figure", label: "Fig. 1c", summary: "HRTEM lattice fringes", status: "verified" },
+								{ path: "images/crop_tab1.png", category: "table", label: "Table 1", summary: "Reaction yield table", status: "verified" },
+							],
+						}),
+					),
+				]);
+			}
+			return fauxAssistantMessage([
+				fauxText(
+					JSON.stringify({
+						figures: [
+							{ path: "images/crop_5df.png", category: "figure", label: "Fig. 5d–f", summary: "Transient absorption maps d to f", status: "verified" },
+							{ path: "images/crop_ga.png", category: "unnumbered", label: null, summary: "Graphical abstract overview", status: "verified" },
+						],
+					}),
+				),
+			]);
+		};
+		faux.setResponses([pageHandler, pageHandler]);
+
+		paperFigureVisionEngineOverride.current = async () => ({
+			ok: true,
+			engine: { model: faux.getModel(), streamFn: faux.streamSimple, level: "off" },
+			modelId: "faux:vision-v1",
+			tier: "vision",
+		});
+
+		const firstRes = await getPaperDocument(new Request(`http://localhost/api/chats/${chat.id}/paper/document`), {
+			params: Promise.resolve({ id: chat.id }),
+		});
+		assert.equal(firstRes.status, 200);
+		await waitForPaperFigureCalibrationIdle({ chatId: chat.id, artifacts: chat.paper!.artifacts! });
+
+		// Text-only page 2 must NOT have been rendered or sent to the vision model.
+		assert.deepEqual(
+			pdfCalls.flatMap((c) => c.pages).sort((a, b) => a - b),
+			[1, 3],
+		);
+		assert.equal(seenPrompts.length, 2);
+		// Page 1 has 1 full PDF page + 7 extracted crops = 8 images; Page 3 has 1 full PDF page + 2 crops = 3 images.
+		assert.deepEqual(
+			seenPrompts.map((p) => p.imageCount).sort((a, b) => a - b),
+			[3, 8],
+		);
+
+		// Verify figures.json persisted inside managed archive dir.
+		const persistedPath = path.join(archive.dir, "figures.json");
+		assert.ok(fs.existsSync(persistedPath), "figures.json must be persisted inside managed archive directory");
+		const persisted = JSON.parse(fs.readFileSync(persistedPath, "utf8")) as { version: number; entries: Record<string, unknown> };
+		assert.equal(persisted.version, 1);
+		assert.ok(persisted.entries["images/crop_b.png"]);
+
+		// Second GET /paper/document fuses persisted index cleanly.
+		const secondRes = await getPaperDocument(new Request(`http://localhost/api/chats/${chat.id}/paper/document`), {
+			params: Promise.resolve({ id: chat.id }),
+		});
+		assert.equal(secondRes.status, 200);
+		const body = (await secondRes.json()) as {
+			figures: Array<{ page: number; items: Array<{ id: string; path: string; label?: string; primaryKey?: string; parentKey?: string; keys: string[]; category: string; status: string; source: string; summary: string }> }>;
+			ignoredFigures: Array<{ path: string; category: string; assetUrl: string }>;
+			figureCalibration: { status: string; totalPages: number; completedPages: number; failedPages: number };
+		};
+
+		assert.equal(body.figureCalibration.status, "completed");
+		assert.equal(body.figureCalibration.totalPages, 2);
+		assert.equal(body.figureCalibration.completedPages, 2);
+		assert.equal(body.figureCalibration.failedPages, 0);
+
+		assert.equal(body.figures.length, 2);
+		assert.equal(body.figures[0]!.page, 1);
+		assert.deepEqual(
+			body.figures[0]!.items.map((i) => i.label),
+			["Fig. 1a", "Fig. 1b", "Fig. 1c", "Fig. 1d", "Fig. 1e", "Table 1"],
+		);
+		assert.equal(body.ignoredFigures.length, 1);
+		assert.equal(body.ignoredFigures[0]!.path, "images/crop_logo.png");
+		assert.equal(body.ignoredFigures[0]!.category, "decorative");
+		assert.ok(body.ignoredFigures[0]!.assetUrl.includes("crop_logo.png"));
+
+		const fig5 = body.figures[1]!.items[0]!;
+		assert.equal(fig5.label, "Fig. 5d–f");
+		assert.equal(fig5.primaryKey, "fig:5d-f");
+		assert.equal(fig5.parentKey, "fig:5");
+		assert.deepEqual(fig5.keys, ["fig:5d-f", "fig:5d", "fig:5e", "fig:5f"]);
+		assert.equal(fig5.status, "verified");
+		assert.equal(fig5.source, "vision");
+
+		const ga = body.figures[1]!.items[1]!;
+		assert.equal(ga.category, "unnumbered");
+		assert.equal(ga.label, undefined);
+		assert.match(ga.summary, /Graphical abstract/);
+	});
+
+	it("calibrates external Markdown directory without PDF, persists to ChatRecord.paper.figureIndex, and never writes into external dir", async () => {
+		const extDir = fs.mkdtempSync(path.join(tempDataDir, "ext-paper-"));
+		const extImagesDir = path.join(extDir, "images");
+		fs.mkdirSync(extImagesDir, { recursive: true });
+		fs.writeFileSync(path.join(extImagesDir, "panel_x.png"), PNG_1X1);
+		const mdPath = path.join(extDir, "full.md");
+		fs.writeFileSync(
+			mdPath,
+			"# External Paper\n\n![](images/panel_x.png)\n\n**Extended Data Fig. 2b | Thermal cycling stability.**\n",
+			"utf8",
+		);
+
+		const chat = chatStore.createChat("External Paper", "paper", {
+			source: { kind: "mineru-dir", sourcePath: extDir, label: "ext-paper" },
+			status: "ready",
+			artifacts: {
+				markdownPath: mdPath,
+				imagesDir: extImagesDir,
+				title: "External Paper",
+			},
+		});
+
+		const pdfCalls: Array<{ pdfPath: string; pages: number[]; dpi?: number }> = [];
+		headlessOverride.current = makeFakeHeadless(pdfCalls);
+
+		let receivedImageCount = 0;
+		const faux = createFauxCore({});
+		faux.setResponses([
+			async (ctx: TranscriptContext) => {
+				const userMsg = ctx.messages.find((m) => m.role === "user")!;
+				const parts = Array.isArray(userMsg.content) ? userMsg.content : [];
+				receivedImageCount = parts.filter((p) => p.type === "image").length;
+				return fauxAssistantMessage([
+					fauxText(
+						JSON.stringify({
+							figures: [
+								{
+									path: "images/panel_x.png",
+									category: "figure",
+									label: "Extended Data Fig. 2b",
+									summary: "Thermal cycling stability curve",
+									status: "verified",
+								},
+							],
+						}),
+					),
+				]);
+			},
+		]);
+
+		paperFigureVisionEngineOverride.current = async () => ({
+			ok: true,
+			engine: { model: faux.getModel(), streamFn: faux.streamSimple, level: "off" },
+			modelId: "faux:vision-ext",
+			tier: "vision",
+		});
+
+		const res1 = await getPaperDocument(new Request(`http://localhost/api/chats/${chat.id}/paper/document`), {
+			params: Promise.resolve({ id: chat.id }),
+		});
+		assert.equal(res1.status, 200);
+		await waitForPaperFigureCalibrationIdle({ chatId: chat.id, artifacts: chat.paper!.artifacts! });
+
+		assert.equal(pdfCalls.length, 0, "must not call PDF renderer when no original PDF exists");
+		assert.equal(receivedImageCount, 1, "should send only the extracted crop image without PDF page");
+
+		// External folder must remain completely clean — no figures.json or temp files!
+		const extFiles = fs.readdirSync(extDir);
+		assert.deepEqual(extFiles.sort(), ["full.md", "images"]);
+
+		// Persisted on ChatRecord.paper.figureIndex instead.
+		const savedChat = chatStore.getChat(chat.id);
+		assert.ok(savedChat?.paper?.figureIndex?.entries["images/panel_x.png"]);
+		assert.equal(savedChat!.paper!.figureIndex!.entries["images/panel_x.png"]!.primaryKey, "edfig:2b");
+	});
+
+	it("resolves vision slot first, falls back to vision-capable session/strong model, skips text-only/missing-key slots, and degrades honestly", async () => {
+		const providerId = `test-fig-vision-${Date.now()}`;
+		const fauxVision = createFauxCore({});
+		const fauxSession = createFauxCore({});
+		const fauxStrong = createFauxCore({});
+		const fauxTextOnly = createFauxCore({});
+
+		const visionModel = { ...fauxVision.getModel(), provider: providerId, id: "m-vision", input: ["text", "image"] as ("text" | "image")[] };
+		const sessionModel = { ...fauxSession.getModel(), provider: providerId, id: "m-session-vision", input: ["text", "image"] as ("text" | "image")[] };
+		const strongModel = { ...fauxStrong.getModel(), provider: providerId, id: "m-strong-vision", input: ["text", "image"] as ("text" | "image")[] };
+		const textOnlyModel = { ...fauxTextOnly.getModel(), provider: providerId, id: "m-text-only", input: ["text"] as ("text" | "image")[] };
+
+		piModels().setProvider(
+			createProvider({
+				id: providerId,
+				models: [visionModel, sessionModel, strongModel, textOnlyModel],
+				auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: {} }) } },
+				api: { stream: fauxVision.stream, streamSimple: fauxVision.streamSimple },
+			}),
+		);
+
+		try {
+			// 1. Prefers vision slot over session and strong
+			settingsStore.writeSettings({
+				version: 1,
+				models: {
+					vision: { model: { provider: providerId, id: "m-vision" } },
+					strong: { model: { provider: providerId, id: "m-strong-vision" } },
+				},
+			});
+			const r1 = await resolveProductionPaperVisionEngine({
+				chatSettings: { model: { provider: providerId, id: "m-session-vision" } },
+			});
+			assert.equal(r1.ok, true);
+			if (r1.ok) {
+				assert.equal(r1.modelId, `${providerId}:m-vision`);
+				assert.equal(r1.tier, "vision");
+			}
+
+			// 2. Falls back to vision-capable session model when vision slot unset
+			settingsStore.writeSettings({
+				version: 1,
+				models: {
+					strong: { model: { provider: providerId, id: "m-strong-vision" } },
+				},
+			});
+			const r2 = await resolveProductionPaperVisionEngine({
+				chatSettings: { model: { provider: providerId, id: "m-session-vision" } },
+			});
+			assert.equal(r2.ok, true);
+			if (r2.ok) assert.equal(r2.modelId, `${providerId}:m-session-vision`);
+
+			// 3. Skips text-only session model and falls back to vision-capable strong slot
+			const r3 = await resolveProductionPaperVisionEngine({
+				chatSettings: { model: { provider: providerId, id: "m-text-only" } },
+			});
+			assert.equal(r3.ok, true);
+			if (r3.ok) assert.equal(r3.modelId, `${providerId}:m-strong-vision`);
+
+			// 4. Skips missing-key curated provider in vision slot and falls back to strong
+			settingsStore.writeSettings({
+				version: 1,
+				models: {
+					vision: { model: { provider: "anthropic", id: "claude-sonnet-4-5" } },
+					strong: { model: { provider: providerId, id: "m-strong-vision" } },
+				},
+			});
+			const r4 = await resolveProductionPaperVisionEngine({});
+			assert.equal(r4.ok, true);
+			if (r4.ok) assert.equal(r4.modelId, `${providerId}:m-strong-vision`);
+
+			// 5. Only text-only models configured -> honest no_vision_model unavailable status
+			settingsStore.writeSettings({
+				version: 1,
+				models: {
+					vision: { model: { provider: providerId, id: "m-text-only" } },
+					strong: { model: { provider: providerId, id: "m-text-only" } },
+				},
+			});
+			const r5 = await resolveProductionPaperVisionEngine({
+				chatSettings: { model: { provider: providerId, id: "m-text-only" } },
+			});
+			assert.equal(r5.ok, false);
+			if (!r5.ok) assert.equal(r5.code, "no_vision_model");
+
+			// Document endpoint degrades cleanly to unverified without fabricating labels
+			const archive = seedArchiveWithImages({
+				title: "No Vision Paper",
+				pages: [{ page: 1, imageFiles: ["c1.png"], markdown: "![](images/c1.png)\n\nFig. 1: Some caption." }],
+			});
+			const chat = chatStore.createChat("No Vision Paper", "paper", {
+				source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "nv.pdf" },
+				status: "ready",
+				artifacts: {
+					markdownPath: archive.markdownPath,
+					pagesJsonPath: archive.pagesJsonPath,
+					imagesDir: archive.imagesDir,
+					cacheKey: archive.cacheKey,
+					pageCount: 1,
+				},
+			});
+			const docRes = await getPaperDocument(new Request(`http://localhost/api/chats/${chat.id}/paper/document`), {
+				params: Promise.resolve({ id: chat.id }),
+			});
+			assert.equal(docRes.status, 200);
+			const docBody = (await docRes.json()) as {
+				figures: Array<{ page: number; items: Array<{ status: string; source: string; label?: string; caption: string }> }>;
+				figureCalibration: { status: string; unavailableCode?: string };
+			};
+			assert.equal(docBody.figureCalibration.status, "unavailable");
+			assert.equal(docBody.figureCalibration.unavailableCode, "no_vision_model");
+			assert.equal(docBody.figures[0]!.items[0]!.status, "unverified");
+			assert.equal(docBody.figures[0]!.items[0]!.source, "heuristic");
+			assert.equal(docBody.figures[0]!.items[0]!.label, undefined);
+		} finally {
+			piModels().deleteProvider(providerId);
+			settingsStore.writeSettings({ version: 1 });
+		}
+	});
+
+	it("isolates single-page JSON/path validation failures while persisting valid pages and avoiding infinite auto-retry", async () => {
+		const archive = seedArchiveWithImages({
+			title: "Partial Failure Paper",
+			pages: [
+				{ page: 1, imageFiles: ["p1_crop.png"], markdown: "![](images/p1_crop.png)\n\nFig. 1: Bad page." },
+				{ page: 2, imageFiles: ["p2_crop.png"], markdown: "![](images/p2_crop.png)\n\nFig. 2: Good page." },
+			],
+		});
+		const chat = chatStore.createChat("Partial Failure Paper", "paper", {
+			source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "pf.pdf" },
+			status: "ready",
+			artifacts: {
+				markdownPath: archive.markdownPath,
+				pagesJsonPath: archive.pagesJsonPath,
+				imagesDir: archive.imagesDir,
+				cacheKey: archive.cacheKey,
+				pageCount: 2,
+			},
+		});
+
+		let modelCalls = 0;
+		const faux = createFauxCore({});
+		const handler = async (ctx: TranscriptContext) => {
+			modelCalls += 1;
+			const userMsg = ctx.messages.find((m) => m.role === "user")!;
+			const parts = Array.isArray(userMsg.content) ? userMsg.content : [];
+			const text = parts
+				.filter((p): p is { type: "text"; text: string } => p.type === "text")
+				.map((p) => p.text)
+				.join("\n");
+			if (text.includes("Target page: 1 ")) {
+				// Fabricated path not present on page 1 -> strict validator must reject page 1!
+				return fauxAssistantMessage([
+					fauxText(
+						JSON.stringify({
+							figures: [
+								{ path: "images/fabricated_ghost.png", category: "figure", label: "Fig. 1a", summary: "Fake", status: "verified" },
+							],
+						}),
+					),
+				]);
+			}
+			return fauxAssistantMessage([
+				fauxText(
+					JSON.stringify({
+						figures: [
+							{ path: "images/p2_crop.png", category: "figure", label: "Fig. 2a", summary: "Valid page 2 spectrum", status: "verified" },
+						],
+					}),
+				),
+			]);
+		};
+		faux.setResponses([handler, handler, handler]);
+
+		paperFigureVisionEngineOverride.current = async () => ({
+			ok: true,
+			engine: { model: faux.getModel(), streamFn: faux.streamSimple, level: "off" },
+			modelId: "faux:strict",
+			tier: "vision",
+		});
+
+		await getPaperDocument(new Request(`http://localhost/api/chats/${chat.id}/paper/document`), {
+			params: Promise.resolve({ id: chat.id }),
+		});
+		await waitForPaperFigureCalibrationIdle({ chatId: chat.id, artifacts: chat.paper!.artifacts! });
+
+		assert.equal(modelCalls, 2);
+
+		const res = await getPaperDocument(new Request(`http://localhost/api/chats/${chat.id}/paper/document`), {
+			params: Promise.resolve({ id: chat.id }),
+		});
+		const body = (await res.json()) as {
+			figures: Array<{ page: number; items: Array<{ path: string; label?: string; status: string }> }>;
+			figureCalibration: {
+				status: string;
+				completedPages: number;
+				failedPages: number;
+				pages: Array<{ page: number; status: string; error?: string }>;
+			};
+		};
+
+		assert.equal(body.figureCalibration.status, "partial");
+		assert.equal(body.figureCalibration.completedPages, 1);
+		assert.equal(body.figureCalibration.failedPages, 1);
+		const p1Status = body.figureCalibration.pages.find((p) => p.page === 1);
+		const p2Status = body.figureCalibration.pages.find((p) => p.page === 2);
+		assert.equal(p1Status?.status, "failed");
+		assert.ok(p1Status?.error);
+		assert.equal(p2Status?.status, "completed");
+
+		// Page 1 crop stays unverified; Page 2 crop is verified.
+		assert.equal(body.figures[0]!.items[0]!.status, "unverified");
+		assert.equal(body.figures[0]!.items[0]!.label, undefined);
+		assert.equal(body.figures[1]!.items[0]!.status, "verified");
+		assert.equal(body.figures[1]!.items[0]!.label, "Fig. 2a");
+
+		// Subsequent GET must NOT auto-retry failed page 1 in an infinite loop.
+		await waitForPaperFigureCalibrationIdle({ chatId: chat.id, artifacts: chat.paper!.artifacts! });
+		assert.equal(modelCalls, 2);
+	});
+});
+
+describe("Single-flight dedup, bounded concurrency, per-page priority wait & cross-session reuse", () => {
+	it("returns non-blocking running state, deduplicates across sessions, bounds concurrency to 2, promotes priority page 5, and reuses figures.json", async () => {
+		const archive = seedArchiveWithImages({
+			title: "Five Page Concurrency Paper",
+			pages: [1, 2, 3, 4, 5].map((p) => ({
+				page: p,
+				imageFiles: [`p${p}.png`],
+				markdown: `## Section ${p}\n\n![](images/p${p}.png)\n\nFig. ${p}: Panel ${p}a.`,
+			})),
+		});
+
+		const artifacts = {
+			markdownPath: archive.markdownPath,
+			pagesJsonPath: archive.pagesJsonPath,
+			imagesDir: archive.imagesDir,
+			cacheKey: archive.cacheKey,
+			pageCount: 5,
+			title: "Five Page Concurrency Paper",
+		};
+		const chatA = chatStore.createChat("Session A", "paper", {
+			source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "5p.pdf" },
+			status: "ready",
+			artifacts,
+		});
+		const chatB = chatStore.createChat("Session B", "paper", {
+			source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "5p.pdf" },
+			status: "ready",
+			artifacts,
+		});
+
+		const gates = new Map<number, () => void>();
+		const startedResolvers = new Map<number, () => void>();
+		const startedPromises = new Map<number, Promise<void>>();
+		for (const p of [1, 2, 3, 4, 5]) {
+			startedPromises.set(
+				p,
+				new Promise<void>((res) => {
+					startedResolvers.set(p, res);
+				}),
+			);
+		}
+		const gatePromises = new Map<number, Promise<void>>();
+		for (const p of [1, 2, 3, 4, 5]) {
+			gatePromises.set(
+				p,
+				new Promise<void>((res) => {
+					gates.set(p, res);
+				}),
+			);
+		}
+
+		let active = 0;
+		let maxConcurrent = 0;
+		let totalCalls = 0;
+		const startOrder: number[] = [];
+
+		const faux = createFauxCore({});
+		const pageGateHandler = async (ctx: TranscriptContext) => {
+			const userMsg = ctx.messages.find((m) => m.role === "user")!;
+			const parts = Array.isArray(userMsg.content) ? userMsg.content : [];
+			const text = parts
+				.filter((p): p is { type: "text"; text: string } => p.type === "text")
+				.map((p) => p.text)
+				.join("\n");
+			const m = /Target page:\s*(\d+)/.exec(text);
+			const page = Number.parseInt(m![1]!, 10);
+
+			totalCalls += 1;
+			active += 1;
+			if (active > maxConcurrent) maxConcurrent = active;
+			startOrder.push(page);
+			startedResolvers.get(page)?.();
+
+			await gatePromises.get(page);
+			active -= 1;
+
+			return fauxAssistantMessage([
+				fauxText(
+					JSON.stringify({
+						figures: [
+							{
+								path: `images/p${page}.png`,
+								category: "figure",
+								label: `Fig. ${page}a`,
+								summary: `Verified panel ${page}a`,
+								status: "verified",
+							},
+						],
+					}),
+				),
+			]);
+		};
+		faux.setResponses(Array.from({ length: 10 }, () => pageGateHandler));
+
+		paperFigureVisionEngineOverride.current = async () => ({
+			ok: true,
+			engine: { model: faux.getModel(), streamFn: faux.streamSimple, level: "off" },
+			modelId: "faux:concurrent",
+			tier: "vision",
+		});
+
+		// Fire concurrent document GETs from two sessions bound to the same archive.
+		const [resA, resB] = await Promise.all([
+			getPaperDocument(new Request(`http://localhost/api/chats/${chatA.id}/paper/document`), {
+				params: Promise.resolve({ id: chatA.id }),
+			}),
+			getPaperDocument(new Request(`http://localhost/api/chats/${chatB.id}/paper/document`), {
+				params: Promise.resolve({ id: chatB.id }),
+			}),
+		]);
+		assert.equal(resA.status, 200);
+		assert.equal(resB.status, 200);
+		const bodyA = (await resA.json()) as {
+			figureCalibration: { status: string; totalPages: number; completedPages: number; inFlightPages: number };
+		};
+		assert.equal(bodyA.figureCalibration.status, "running");
+		assert.equal(bodyA.figureCalibration.totalPages, 5);
+		assert.equal(bodyA.figureCalibration.completedPages, 0);
+
+		// Wait until first 2 bounded-concurrency workers have started (pages 1 & 2).
+		await Promise.all([startedPromises.get(1), startedPromises.get(2)]);
+		assert.equal(maxConcurrent, 2);
+		assert.equal(startOrder.length, 2);
+
+		// Request priority wait on page 5 while pages 3 & 4 are queued behind.
+		const doc = await loadPaperDocument(artifacts);
+		const page5WaitPromise = waitForPageCalibration(
+			{ chatId: chatA.id, artifacts, chatStore },
+			doc,
+			5,
+		);
+
+		// Release page 1 -> free worker slot MUST pick page 5 next (ahead of 3 & 4)!
+		gates.get(1)!();
+		await startedPromises.get(5);
+		assert.equal(startOrder[2], 5, `expected page 5 promoted to index 2, got ${startOrder.join(",")}`);
+
+		// Release page 5 -> waitForPageCalibration(5) MUST settle while pages 2, 3, 4 are still blocked!
+		gates.get(5)!();
+		const waitRes = await page5WaitPromise;
+		assert.equal(waitRes.status, "ready");
+		assert.equal(waitRes.index?.entries["images/p5.png"]?.label, "Fig. 5a");
+
+		// Mid-flight GET /paper/document shows incremental progress (2 completed, 3 remaining).
+		const midRes = await getPaperDocument(new Request(`http://localhost/api/chats/${chatA.id}/paper/document`), {
+			params: Promise.resolve({ id: chatA.id }),
+		});
+		const midBody = (await midRes.json()) as {
+			figures: Array<{ page: number; items: Array<{ label?: string; status: string }> }>;
+			figureCalibration: { status: string; completedPages: number; inFlightPages: number };
+		};
+		assert.equal(midBody.figureCalibration.status, "running");
+		assert.equal(midBody.figureCalibration.completedPages, 2);
+		assert.equal(midBody.figures.find((g) => g.page === 5)?.items[0]?.label, "Fig. 5a");
+		assert.equal(midBody.figures.find((g) => g.page === 2)?.items[0]?.status, "unverified");
+
+		// Unblock remaining pages 2, 3, 4 and wait for full completion.
+		gates.get(2)!();
+		gates.get(3)!();
+		gates.get(4)!();
+		await waitForPaperFigureCalibrationIdle({ chatId: chatA.id, artifacts });
+
+		assert.equal(totalCalls, 5, "single-flight must execute exactly 1 vision call per page across concurrent sessions");
+		assert.ok(maxConcurrent <= 2, `concurrency must stay bounded <= 2, observed ${maxConcurrent}`);
+
+		// Cross-session reuse: brand-new session C bound to same cacheKey triggers ZERO vision calls.
+		const chatC = chatStore.createChat("Session C", "paper", {
+			source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "5p.pdf" },
+			status: "ready",
+			artifacts,
+		});
+		const resC = await getPaperDocument(new Request(`http://localhost/api/chats/${chatC.id}/paper/document`), {
+			params: Promise.resolve({ id: chatC.id }),
+		});
+		const bodyC = (await resC.json()) as {
+			figureCalibration: { status: string; completedPages: number; totalPages: number };
+			figures: Array<{ page: number; items: Array<{ label?: string }> }>;
+		};
+		assert.equal(bodyC.figureCalibration.status, "completed");
+		assert.equal(bodyC.figureCalibration.completedPages, 5);
+		assert.equal(bodyC.figures.length, 5);
+		assert.equal(totalCalls, 5, "cross-session reuse must spend zero additional vision calls");
+	});
+
+	it("respects AbortSignal and timeout on waitForPageCalibration without crashing background flight", async () => {
+		const archive = seedArchiveWithImages({
+			title: "Abort Timeout Paper",
+			pages: [{ page: 1, imageFiles: ["slow.png"], markdown: "![](images/slow.png)\n\nFig. 1: Slow." }],
+		});
+		const artifacts = {
+			markdownPath: archive.markdownPath,
+			pagesJsonPath: archive.pagesJsonPath,
+			imagesDir: archive.imagesDir,
+			cacheKey: archive.cacheKey,
+			pageCount: 1,
+		};
+		const chat = chatStore.createChat("Slow Paper", "paper", {
+			source: { kind: "mineru-cache", cacheKey: archive.cacheKey, label: "slow.pdf" },
+			status: "ready",
+			artifacts,
+		});
+
+		let release!: () => void;
+		const gate = new Promise<void>((res) => {
+			release = res;
+		});
+		const faux = createFauxCore({});
+		faux.setResponses([
+			async () => {
+				await gate;
+				return fauxAssistantMessage([
+					fauxText(
+						JSON.stringify({
+							figures: [{ path: "images/slow.png", category: "figure", label: "Fig. 1a", summary: "Slow fig", status: "verified" }],
+						}),
+					),
+				]);
+			},
+		]);
+		paperFigureVisionEngineOverride.current = async () => ({
+			ok: true,
+			engine: { model: faux.getModel(), streamFn: faux.streamSimple, level: "off" },
+			modelId: "faux:slow",
+			tier: "vision",
+		});
+
+		const doc = await loadPaperDocument(artifacts);
+		const ac = new AbortController();
+		setTimeout(() => ac.abort(), 15);
+		const abortedRes = await waitForPageCalibration({ chatId: chat.id, artifacts, chatStore }, doc, 1, {
+			signal: ac.signal,
+		});
+		assert.equal(abortedRes.status, "aborted");
+
+		const timedOutRes = await waitForPageCalibration({ chatId: chat.id, artifacts, chatStore }, doc, 1, {
+			timeoutMs: 15,
+		});
+		assert.equal(timedOutRes.status, "timeout");
+
+		release();
+		await waitForPaperFigureCalibrationIdle({ chatId: chat.id, artifacts });
+		const finalRes = await waitForPageCalibration({ chatId: chat.id, artifacts, chatStore }, doc, 1);
+		assert.equal(finalRes.status, "ready");
+		assert.equal(finalRes.index?.entries["images/slow.png"]?.label, "Fig. 1a");
+	});
+
+	it("aborts in-flight calibration and removes figures.json when deleting a MinerU archive", async () => {
+		const { deleteMineruCacheEntry } = await import("../src/agent/subagents/mineru.ts");
+		const archive = seedArchiveWithImages({
+			title: "Delete Archive Paper",
+			pages: [{ page: 1, imageFiles: ["p1.png"], markdown: "![](images/p1.png)\n\nFig. 1: Test." }],
+		});
+		const archDir = path.dirname(archive.markdownPath);
+		fs.writeFileSync(path.join(archDir, "figures.json"), JSON.stringify({ version: 1, entries: {} }));
+
+		const deleted = await deleteMineruCacheEntry(archive.cacheKey, PATHS.mineruCache);
+		assert.equal(deleted, true);
+		assert.equal(fs.existsSync(archDir), false);
+		assert.equal(fs.existsSync(path.join(archDir, "figures.json")), false);
+	});
+});

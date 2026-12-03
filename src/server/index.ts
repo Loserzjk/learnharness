@@ -6,6 +6,7 @@
 
 export * from "./chat-handler.ts";
 export * from "./paper.ts";
+export * from "./paper-figures.ts";
 export * from "./events-stream.ts";
 export * from "./chats.ts";
 export * from "./graph.ts";
