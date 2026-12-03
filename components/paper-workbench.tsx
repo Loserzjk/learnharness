@@ -864,6 +864,7 @@ export function PaperWorkbench({
 				paragraphId: para.id,
 				paragraphIndex: para.index,
 				paragraphText: para.text,
+				regions: para.regions,
 				paragraphOrderInPage: computeParagraphOrderInPage(doc.paragraphs, para),
 			});
 		},
@@ -1385,6 +1386,7 @@ export function PaperWorkbench({
 				paragraphId: para.id,
 				paragraphIndex: para.index,
 				paragraphText: para.text,
+				regions: para.regions,
 				paragraphOrderInPage: computeParagraphOrderInPage(doc.paragraphs, para),
 			});
 		};
@@ -1514,6 +1516,7 @@ export function PaperWorkbench({
 			activeFigureId={stageCollapsed ? null : activeFigureId}
 			onPinFigure={handlePinCatalogFigure}
 			onLocatePdfParagraph={doc?.hasPdf ? handleLocatePdfParagraph : undefined}
+			bodyClickLocatesPdf={effectiveViewMode === "dual"}
 		/>
 	);
 

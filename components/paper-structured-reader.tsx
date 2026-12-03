@@ -139,6 +139,7 @@ interface StructuredBilingualReaderProps {
 	activeFigureId?: string | null;
 	onPinFigure?: (fig: PaperDocumentFigure) => void;
 	onLocatePdfParagraph?: (paragraph: PaperWorkbenchParagraph) => void;
+	bodyClickLocatesPdf?: boolean;
 }
 
 function InlineFigureReferenceBar({
@@ -226,6 +227,7 @@ function ParagraphBlock({
 	activeFigureId,
 	onPinFigure,
 	onLocatePdfParagraph,
+	bodyClickLocatesPdf = false,
 }: {
 	paragraph: PaperWorkbenchParagraph;
 	proseText: string;
@@ -249,6 +251,7 @@ function ParagraphBlock({
 	activeFigureId?: string | null;
 	onPinFigure?: (fig: PaperDocumentFigure) => void;
 	onLocatePdfParagraph?: (paragraph: PaperWorkbenchParagraph) => void;
+	bodyClickLocatesPdf?: boolean;
 }) {
 	const headingMatch = HEADING_RE.exec(proseText.trim());
 	const isHeading = Boolean(headingMatch);
@@ -265,6 +268,15 @@ function ParagraphBlock({
 	return (
 		<article
 			id={`paper-p-${paragraph.id}`}
+			onClick={(event) => {
+				if (!onLocatePdfParagraph || (!bodyClickLocatesPdf && !event.altKey)) return;
+				const target = event.target as HTMLElement;
+				if (target.closest('a, button, input, select, textarea, [role="button"], [contenteditable="true"], [data-testid="paper-inline-figure-bar"]')) return;
+				if (!target.closest('[data-paper-original-id], [data-paper-translation-id]')) return;
+				const selection = window.getSelection?.();
+				if (selection && !selection.isCollapsed && selection.toString().trim()) return;
+				onLocatePdfParagraph(paragraph);
+			}}
 			data-paper-paragraph-id={paragraph.id}
 			data-paper-paragraph-index={paragraph.index}
 			data-paper-page={paragraph.page}
@@ -285,7 +297,7 @@ function ParagraphBlock({
 						data-paragraph-pdf-jump="true"
 						onClick={() => onLocatePdfParagraph(paragraph)}
 						title={`在原版 PDF 第 ${paragraph.page} 页定位此段`}
-						className="inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-primary/10 hover:text-primary"
+						className="inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 transition-colors group-hover:bg-primary/10 group-hover:text-primary hover:bg-primary/15 hover:text-primary"
 					>
 						<span>
 							¶{paragraph.index} · p. {paragraph.page}
@@ -298,6 +310,17 @@ function ParagraphBlock({
 				)}
 
 				<div className="flex items-center gap-1.5">
+					{onLocatePdfParagraph && (
+						<button
+							type="button"
+							data-testid={`paper-paragraph-hover-locate-${paragraph.id}`}
+							onClick={() => onLocatePdfParagraph(paragraph)}
+							aria-label={`定位原版 PDF ¶${paragraph.index}`}
+							className="rounded px-1.5 py-0.5 text-primary opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+						>
+							定位原版
+						</button>
+					)}
 					{!isHeading && explainedTurn && onLocateExplanation && (
 						<button
 							type="button"
@@ -488,6 +511,7 @@ export function StructuredBilingualReader({
 	activeFigureId,
 	onPinFigure,
 	onLocatePdfParagraph,
+	bodyClickLocatesPdf = false,
 }: StructuredBilingualReaderProps) {
 	const [isReaderNarrow, setIsReaderNarrow] = useState(false);
 
@@ -609,6 +633,7 @@ export function StructuredBilingualReader({
 									activeFigureId={activeFigureId}
 									onPinFigure={onPinFigure}
 									onLocatePdfParagraph={onLocatePdfParagraph}
+									bodyClickLocatesPdf={bodyClickLocatesPdf}
 								/>
 							);
 						})}

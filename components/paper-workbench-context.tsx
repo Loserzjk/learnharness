@@ -12,6 +12,7 @@ import {
 	type PaperFigureStatus,
 	type PaperParagraphTurnAnchor,
 	type PaperStageFigure,
+	type PaperRegion,
 } from "@/src/core";
 
 export type { PaperParagraphTurnAnchor, PaperStageFigure };
@@ -22,6 +23,7 @@ export {
 };
 
 export interface PaperWorkbenchParagraph {
+	regions?: PaperRegion[];
 	index: number;
 	id: string;
 	page: number;
