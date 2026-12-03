@@ -7,6 +7,7 @@ import {
 	LockIcon,
 	Maximize2Icon,
 	Minimize2Icon,
+	PencilIcon,
 	RotateCcwIcon,
 	UnlockIcon,
 	ZoomInIcon,
@@ -14,6 +15,7 @@ import {
 } from "lucide-react";
 import { useImageSnapshot } from "@/components/artifacts/use-image-snapshot";
 import { fitGraphView, fitZoomFor, zoomedGraphView, type Viewport } from "@/components/pan-zoom";
+import { PaperFigureEditForm, type PaperFigurePatchPayload } from "@/components/paper-figure-edit-form";
 import { getFigureStatusBadge, type PaperStageFigure } from "@/components/paper-workbench-context";
 import { cn } from "@/lib/utils";
 
@@ -98,6 +100,7 @@ interface PaperFigureStageProps {
 	heightPercent: number;
 	hasPdf?: boolean;
 	onViewPdfPage?: (page: number) => void;
+	onEditFigure?: (patch: PaperFigurePatchPayload) => Promise<void>;
 }
 
 export function PaperFigureStage({
@@ -114,7 +117,9 @@ export function PaperFigureStage({
 	heightPercent,
 	hasPdf,
 	onViewPdfPage,
+	onEditFigure,
 }: PaperFigureStageProps) {
+	const [editingStageFigure, setEditingStageFigure] = useState(false);
 	const viewportRef = useRef<HTMLDivElement | null>(null);
 	const activeFigure = useMemo(
 		() => queue.find((f) => f.id === activeFigureId) ?? queue[0] ?? null,
@@ -293,6 +298,20 @@ export function PaperFigureStage({
 
 					<span className="mx-0.5 h-3.5 w-px bg-border/60" />
 
+					{onEditFigure && activeFigure.path && (
+						<button
+							type="button"
+							data-testid="paper-figure-stage-edit-button"
+							aria-expanded={editingStageFigure}
+							onClick={() => setEditingStageFigure((prev) => !prev)}
+							title="手动编辑图表编号与摘要"
+							className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+						>
+							<PencilIcon className="size-3" />
+							<span>编辑编号</span>
+						</button>
+					)}
+
 					{hasPdf && activeFigure.page && onViewPdfPage && (
 						<button
 							type="button"
@@ -348,6 +367,21 @@ export function PaperFigureStage({
 					</button>
 				</div>
 			</div>
+
+			{editingStageFigure && onEditFigure && activeFigure.path && (
+				<div className="shrink-0 border-b border-border/50 bg-background/95 px-3 pb-2">
+					<PaperFigureEditForm
+						key={activeFigure.path}
+						figurePath={activeFigure.path}
+						initialLabel={activeFigure.label ?? ""}
+						initialSummary={activeFigure.summary ?? ""}
+						initialDecorative={activeFigure.category === "decorative"}
+						testIdPrefix="paper-figure-stage-edit"
+						onSave={onEditFigure}
+						onCancel={() => setEditingStageFigure(false)}
+					/>
+				</div>
+			)}
 
 			{queuedNotice && (
 				<div

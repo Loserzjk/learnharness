@@ -1,7 +1,19 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { ChevronDownIcon, ChevronRightIcon, FileTextIcon, ImagesIcon, PanelLeftCloseIcon, PanelTopOpenIcon, XIcon } from "lucide-react";
+import {
+	ChevronDownIcon,
+	ChevronRightIcon,
+	FileTextIcon,
+	ImagesIcon,
+	PanelLeftCloseIcon,
+	PanelTopOpenIcon,
+	PencilIcon,
+	RefreshCwIcon,
+	RotateCcwIcon,
+	XIcon,
+} from "lucide-react";
+import { PaperFigureEditForm, type PaperFigurePatchPayload } from "@/components/paper-figure-edit-form";
 import {
 	getFigureStatusBadge,
 	type PaperDocumentFigure,
@@ -26,6 +38,11 @@ interface PaperReaderToolbarProps {
 	onReopenStage?: () => void;
 	onPinCatalogFigure?: (fig: PaperDocumentFigure) => void;
 	onViewPdfPage?: (page: number) => void;
+	onRecalibrateAll?: () => void;
+	onRecalibratePage?: (page: number) => void;
+	recalibrating?: boolean;
+	calibrationError?: string | null;
+	onEditFigure?: (patch: PaperFigurePatchPayload) => Promise<void>;
 }
 
 export function PaperReaderToolbar({
@@ -41,9 +58,15 @@ export function PaperReaderToolbar({
 	onReopenStage,
 	onPinCatalogFigure,
 	onViewPdfPage,
+	onRecalibrateAll,
+	onRecalibratePage,
+	recalibrating,
+	calibrationError,
+	onEditFigure,
 }: PaperReaderToolbarProps) {
 	const [catalogOpen, setCatalogOpen] = useState(false);
 	const [ignoredOpen, setIgnoredOpen] = useState(false);
+	const [editingFigureId, setEditingFigureId] = useState<string | null>(null);
 
 	const { figureGroups, totalFigures, ignoredFigures } = useMemo(() => {
 		const rawGroups = document?.figures ?? [];
@@ -226,27 +249,74 @@ export function PaperReaderToolbar({
 					aria-label="全部图表索引"
 					className="absolute top-11 right-3 left-3 z-30 max-h-[65vh] overflow-y-auto rounded-lg border border-border bg-background/98 p-3 shadow-lg backdrop-blur-xs"
 				>
-					<div className="mb-2.5 flex items-center justify-between border-b border-border/50 pb-2">
+					<div className="mb-2.5 flex items-center justify-between gap-2 border-b border-border/50 pb-2">
 						<span className="text-xs font-semibold text-foreground">全部图表 ({totalFigures})</span>
-						<button
-							type="button"
-							aria-label="关闭全部图表索引"
-							onClick={() => setCatalogOpen(false)}
-							className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
-						>
-							<XIcon className="size-3.5" />
-						</button>
+						<div className="flex items-center gap-1.5">
+							{onRecalibrateAll && (
+								<button
+									type="button"
+									data-testid="paper-recalibrate-all-button"
+									disabled={Boolean(recalibrating || calibration?.status === "running")}
+									onClick={() => onRecalibrateAll()}
+									className="inline-flex items-center gap-1 rounded border border-border/70 bg-muted/40 px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+								>
+									<RefreshCwIcon
+										className={cn(
+											"size-3",
+											(recalibrating || calibration?.status === "running") && "animate-spin",
+										)}
+									/>
+									<span>
+										{recalibrating || calibration?.status === "running" ? "校准中…" : "重新校准整篇"}
+									</span>
+								</button>
+							)}
+							<button
+								type="button"
+								aria-label="关闭全部图表索引"
+								onClick={() => setCatalogOpen(false)}
+								className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+							>
+								<XIcon className="size-3.5" />
+							</button>
+						</div>
 					</div>
+
+					{calibrationError && (
+						<div
+							data-testid="paper-calibration-error"
+							role="alert"
+							className="mb-2.5 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive"
+						>
+							{calibrationError}
+						</div>
+					)}
 
 					<div className="space-y-3">
 						{figureGroups.map((group) => (
 							<div key={group.page} data-testid="paper-catalog-page-group" data-page={group.page}>
-								<div className="mb-1.5 text-[11px] font-medium text-muted-foreground">
-									第 {group.page} 页
+								<div className="mb-1.5 flex items-center justify-between gap-2">
+									<span className="text-[11px] font-medium text-muted-foreground">
+										第 {group.page} 页
+									</span>
+									{onRecalibratePage && (
+										<button
+											type="button"
+											data-testid="paper-recalibrate-page-button"
+											data-page={group.page}
+											disabled={Boolean(recalibrating || calibration?.status === "running")}
+											onClick={() => onRecalibratePage(group.page)}
+											className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+										>
+											<RefreshCwIcon className="size-2.5" />
+											<span>重校此页</span>
+										</button>
+									)}
 								</div>
 								<div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
 									{group.items.map((fig) => {
 										const badge = getFigureStatusBadge(fig);
+										const isEditing = editingFigureId === fig.id;
 										return (
 											<div
 												key={fig.id}
@@ -290,22 +360,50 @@ export function PaperReaderToolbar({
 													</div>
 												</button>
 
-												{hasPdf && onViewPdfPage && (
-													<div className="flex justify-end border-t border-border/40 pt-1">
-														<button
-															type="button"
-															data-testid="paper-catalog-view-pdf-page"
-															data-page={fig.page}
-															onClick={() => {
-																onViewPdfPage(fig.page);
-																setCatalogOpen(false);
-															}}
-															className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10"
-														>
-															<FileTextIcon className="size-3" />
-															<span>查看原版 PDF 第 {fig.page} 页</span>
-														</button>
+												{(onEditFigure || (hasPdf && onViewPdfPage)) && (
+													<div className="flex items-center justify-end gap-2 border-t border-border/40 pt-1">
+														{onEditFigure && (
+															<button
+																type="button"
+																data-testid="paper-catalog-edit-figure-button"
+																data-figure-id={fig.id}
+																onClick={() =>
+																	setEditingFigureId((prev) => (prev === fig.id ? null : fig.id))
+																}
+																className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+															>
+																<PencilIcon className="size-3" />
+																<span>编辑编号</span>
+															</button>
+														)}
+														{hasPdf && onViewPdfPage && (
+															<button
+																type="button"
+																data-testid="paper-catalog-view-pdf-page"
+																data-page={fig.page}
+																onClick={() => {
+																	onViewPdfPage(fig.page);
+																	setCatalogOpen(false);
+																}}
+																className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10"
+															>
+																<FileTextIcon className="size-3" />
+																<span>查看原版 PDF 第 {fig.page} 页</span>
+															</button>
+														)}
 													</div>
+												)}
+
+												{isEditing && onEditFigure && (
+													<PaperFigureEditForm
+														figurePath={fig.path}
+														initialLabel={fig.label ?? ""}
+														initialSummary={fig.summary ?? ""}
+														initialDecorative={fig.category === "decorative"}
+														testIdPrefix="paper-figure-edit"
+														onSave={onEditFigure}
+														onCancel={() => setEditingFigureId(null)}
+													/>
 												)}
 											</div>
 										);
@@ -334,32 +432,50 @@ export function PaperReaderToolbar({
 									className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2"
 								>
 									{ignoredFigures.map((fig) => (
-										<button
+										<div
 											key={fig.id}
-											type="button"
-											data-testid="paper-catalog-ignored-item"
-											onClick={() => {
-												onPinCatalogFigure?.(fig);
-												setCatalogOpen(false);
-											}}
-											className="flex items-start gap-2 rounded-md border border-border/50 bg-muted/15 p-2 text-left opacity-80 transition-opacity hover:opacity-100"
+											className="flex flex-col gap-1.5 rounded-md border border-border/50 bg-muted/15 p-2 opacity-85 transition-opacity hover:opacity-100"
 										>
-											{/* eslint-disable-next-line @next/next/no-img-element */}
-											<img
-												src={fig.assetUrl}
-												alt={fig.label || fig.caption}
-												className="h-10 w-12 shrink-0 rounded border border-border/40 bg-background object-cover"
-												draggable={false}
-											/>
-											<div className="min-w-0 flex-1">
-												<div className="truncate text-[11px] font-medium text-muted-foreground">
-													{fig.label || fig.path.split(/[\\/]/).pop() || `p.${fig.page}`} · 第 {fig.page} 页
+											<button
+												type="button"
+												data-testid="paper-catalog-ignored-item"
+												onClick={() => {
+													onPinCatalogFigure?.(fig);
+													setCatalogOpen(false);
+												}}
+												className="flex items-start gap-2 text-left"
+											>
+												{/* eslint-disable-next-line @next/next/no-img-element */}
+												<img
+													src={fig.assetUrl}
+													alt={fig.label || fig.caption}
+													className="h-10 w-12 shrink-0 rounded border border-border/40 bg-background object-cover"
+													draggable={false}
+												/>
+												<div className="min-w-0 flex-1">
+													<div className="truncate text-[11px] font-medium text-muted-foreground">
+														{fig.label || fig.path.split(/[\\/]/).pop() || `p.${fig.page}`} · 第 {fig.page} 页
+													</div>
+													<p className="mt-0.5 line-clamp-1 text-[10px] text-muted-foreground/80">
+														{fig.summary || fig.caption}
+													</p>
 												</div>
-												<p className="mt-0.5 line-clamp-1 text-[10px] text-muted-foreground/80">
-													{fig.summary || fig.caption}
-												</p>
-											</div>
-										</button>
+											</button>
+											{onEditFigure && (
+												<div className="flex justify-end border-t border-border/40 pt-1">
+													<button
+														type="button"
+														data-testid="paper-catalog-restore-figure-button"
+														data-figure-id={fig.id}
+														onClick={() => void onEditFigure({ path: fig.path, decorative: false })}
+														className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-primary hover:bg-primary/10"
+													>
+														<RotateCcwIcon className="size-2.5" />
+														<span>恢复为正文图表</span>
+													</button>
+												</div>
+											)}
+										</div>
 									))}
 								</div>
 							)}
