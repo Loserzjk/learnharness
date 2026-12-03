@@ -11,7 +11,11 @@ import {
 	ListTreeIcon,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import type { PaperDirectoryEntry, PaperSectionStatus } from "@/src/core";
+import {
+	summarizePaperDirectoryProgress,
+	type PaperDirectoryEntry,
+	type PaperSectionStatus,
+} from "@/src/core";
 
 function formatPageRange(entry: Pick<PaperDirectoryEntry, "pageStart" | "pageEnd">): string | null {
 	if (entry.pageStart === undefined) return null;
@@ -48,16 +52,10 @@ export function PaperSectionSwitcher({
 }) {
 	const [open, setOpen] = useState(false);
 
-	const clickableEntries = entries.filter((e) => e.clickable);
-	const currentIndex = clickableEntries.findIndex((e) => e.id === activeSectionId);
-	const activeEntry = currentIndex >= 0 ? clickableEntries[currentIndex]! : clickableEntries[0];
+	const { clickableEntries, currentIndex, activeEntry, coveredCount, totalCount } =
+		summarizePaperDirectoryProgress(entries, activeSectionId);
 	const prevEntry = currentIndex > 0 ? clickableEntries[currentIndex - 1] : undefined;
 	const nextEntry = currentIndex >= 0 && currentIndex < clickableEntries.length - 1 ? clickableEntries[currentIndex + 1] : undefined;
-
-	const bodyEntries = clickableEntries.filter((e) => e.kind === "section");
-	const progressSource = bodyEntries.length > 0 ? bodyEntries : clickableEntries;
-	const coveredCount = progressSource.filter((e) => e.status === "visited" || e.status === "current").length;
-	const totalCount = progressSource.length;
 
 	return (
 		<div

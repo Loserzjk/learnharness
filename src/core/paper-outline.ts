@@ -751,3 +751,28 @@ export function buildPaperCrossSectionContextPack(
 	return lines.join("\n");
 }
 
+export function summarizePaperDirectoryProgress(
+	entries: readonly PaperDirectoryEntry[],
+	activeSectionId?: string,
+): {
+	clickableEntries: PaperDirectoryEntry[];
+	currentIndex: number;
+	activeEntry: PaperDirectoryEntry | undefined;
+	coveredCount: number;
+	totalCount: number;
+} {
+	const clickableEntries = entries.filter((e) => e.clickable);
+	const currentIndex = activeSectionId ? clickableEntries.findIndex((e) => e.id === activeSectionId) : -1;
+	const activeEntry = currentIndex >= 0 ? clickableEntries[currentIndex] : clickableEntries[0];
+	const bodyEntries = clickableEntries.filter((e) => e.kind === "section");
+	const progressSource = bodyEntries.length > 0 ? bodyEntries : clickableEntries;
+	const coveredCount = progressSource.filter((e) => e.status === "visited" || e.status === "current").length;
+	return {
+		clickableEntries,
+		currentIndex,
+		activeEntry,
+		coveredCount,
+		totalCount: progressSource.length,
+	};
+}
+
