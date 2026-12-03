@@ -376,4 +376,241 @@ describe("Paper section-threads UI (Ticket 01)", () => {
 			}
 		}
 	});
+
+	it("updates StatsBar context-window reading per selected section while keeping session-wide total cost", async () => {
+		const env = installDom();
+		restoreDom = env.restore;
+		let root: Root | null = null;
+		try {
+			const { AppRouterContext } = await import("next/dist/shared/lib/app-router-context.shared-runtime.js");
+			const { PathnameContext } = await import("next/dist/shared/lib/hooks-client-context.shared-runtime.js");
+			const { Chat } = await import("../components/chat.tsx");
+			const { InteractionLayersProvider } = await import("../components/interaction-layers.tsx");
+			const { ServerEventsProvider } = await import("../components/server-events.tsx");
+			const { PluginsProvider } = await import("../components/plugins.tsx");
+			const { AppearanceProvider } = await import("../components/settings/appearance.tsx");
+			const { SettingsDialogProvider } = await import("../components/settings/settings-dialog.tsx");
+			const { DEFAULT_THEME } = await import("../src/core/themes.ts");
+			const { SidebarProvider } = await import("../components/sidebar.tsx");
+			const { ActivityProvider } = await import("../components/activity-dock.tsx");
+
+			const paperState = makeSectionedPaper("overview");
+			paperState.sections!.overview!.messages = [
+				{
+					id: "m_ov_u",
+					role: "user",
+					content: [{ type: "text", text: "Overview" }],
+					timestamp: Date.now(),
+				},
+				{
+					id: "m_ov_a",
+					role: "assistant",
+					content: [{ type: "text", text: "Overview reply" }],
+					api: "openai-completions",
+					provider: "openrouter",
+					model: "test-model",
+					usage: {
+						input: 1200,
+						output: 300,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 1500,
+						cost: { input: 0.01, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.02 },
+					},
+					stopReason: "stop",
+					timestamp: Date.now(),
+				},
+			];
+			paperState.sections!.abstract!.messages = [
+				{
+					id: "m_ab_u",
+					role: "user",
+					content: [{ type: "text", text: "Abstract" }],
+					timestamp: Date.now(),
+				},
+				{
+					id: "m_ab_a",
+					role: "assistant",
+					content: [{ type: "text", text: "Abstract reply" }],
+					api: "openai-completions",
+					provider: "openrouter",
+					model: "test-model",
+					usage: {
+						input: 3800,
+						output: 400,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 4200,
+						cost: { input: 0.03, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.04 },
+					},
+					stopReason: "stop",
+					timestamp: Date.now(),
+				},
+			];
+
+			const sessionTurns = [
+				{
+					id: "t1",
+					messageId: "m_ov_a",
+					sectionId: "overview",
+					at: new Date().toISOString(),
+					model: "openrouter:test-model",
+					steps: [{ inputTokens: 1200, outputTokens: 300, cacheReadTokens: 0, cacheWriteTokens: 0, cacheWrite1hTokens: 0, reasoningTokens: 0 }],
+				},
+				{
+					id: "t2",
+					messageId: "m_ab_a",
+					sectionId: "abstract",
+					at: new Date().toISOString(),
+					model: "openrouter:test-model",
+					steps: [{ inputTokens: 3800, outputTokens: 400, cacheReadTokens: 0, cacheWriteTokens: 0, cacheWrite1hTokens: 0, reasoningTokens: 0 }],
+				},
+			];
+			const sessionPricing = {
+				cost: 0.06,
+				unpriced: 0,
+				subscription: 0,
+				turnCosts: { t1: 0.02, t2: 0.04 },
+			};
+
+			globalThis.fetch = (async (input: RequestInfo | URL) => {
+				const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+				if (url === "/api/settings") {
+					return new Response(JSON.stringify({ models: { strong: { provider: "openrouter", id: "test-model" } }, agent: {} }), { status: 200 });
+				}
+				if (url === "/api/models") {
+					return Response.json({
+						models: [
+							{
+								provider: "openrouter",
+								id: "test-model",
+								name: "Test Model",
+								contextWindow: 100_000,
+								maxTokens: 4096,
+								reasoning: false,
+								input: ["text"],
+							},
+						],
+						providers: [{ id: "openrouter", name: "OpenRouter", keyPresent: true }],
+					});
+				}
+				if (url.includes("/paper/document")) {
+					return new Response(JSON.stringify({ title: "Test Paper", pageCount: 2, hasPdf: false, bilingual: false, sections: [], paragraphs: [], figures: [], ignoredFigures: [], translations: {} }), { status: 200 });
+				}
+				if (url.includes("/side-chats")) {
+					return new Response(JSON.stringify({ threads: [] }), { status: 200 });
+				}
+				if (url.includes("/paper/") && !url.includes("/document")) {
+					return Response.json({
+					plugins: [],
+					providers: [{ id: "openrouter", name: "OpenRouter", keyPresent: true }],
+					models: [],
+					chats: [],
+					jobs: [],
+				});
+				}
+				if (url.startsWith("/api/chats/paper_stats_1")) {
+					const active = paperState.activeSectionId ?? "overview";
+					return Response.json({
+						id: "paper_stats_1",
+						title: "Test Paper",
+						kind: "paper",
+						paper: paperState,
+						messages: paperState.sections?.[active]?.messages ?? [],
+						turns: sessionTurns,
+						pricing: sessionPricing,
+						turnInFlight: false,
+						compacting: false,
+					});
+				}
+				return Response.json({
+					plugins: [],
+					providers: [{ id: "openrouter", name: "OpenRouter", keyPresent: true }],
+					models: [],
+					chats: [],
+					jobs: [],
+				});
+			}) as typeof globalThis.fetch;
+
+			const router = {
+				bfcacheId: "test",
+				push: () => {},
+				replace: () => {},
+				refresh: () => {},
+				back: () => {},
+				forward: () => {},
+				prefetch: async () => {},
+			};
+
+			const container = env.dom.document.getElementById("root")!;
+			root = createRoot(container);
+			await act(async () => {
+				root!.render(
+					<AppRouterContext.Provider value={router}>
+						<PathnameContext.Provider value="/c/paper_stats_1">
+							<ServerEventsProvider connect={() => ({ onEvent: () => () => {}, onOpen: () => () => {}, close: () => {} }) as never}>
+								<PluginsProvider>
+									<AppearanceProvider initialAppearance={undefined} initialTheme={DEFAULT_THEME}>
+										<SidebarProvider>
+											<ActivityProvider>
+												<InteractionLayersProvider>
+													<SettingsDialogProvider>
+														<Chat
+															key="paper_stats_1"
+															chatId="paper_stats_1"
+															title="Test Paper"
+															kind="paper"
+															initialConfigured={true}
+															initialPaper={paperState}
+															initialMessages={paperState.sections!.overview!.messages}
+														/>
+													</SettingsDialogProvider>
+												</InteractionLayersProvider>
+											</ActivityProvider>
+										</SidebarProvider>
+									</AppearanceProvider>
+								</PluginsProvider>
+							</ServerEventsProvider>
+						</PathnameContext.Provider>
+					</AppRouterContext.Provider>,
+				);
+				await new Promise((r) => setTimeout(r, 30));
+			});
+
+			const statsContext = () => container.querySelector('[data-testid="stats-context"]')?.textContent ?? "";
+			const statsCost = () => container.querySelector('[data-testid="stats-cost"]')?.textContent ?? "";
+
+			for (let i = 0; i < 20 && !statsCost().includes("0.06"); i++) {
+				await act(async () => {
+					await new Promise((r) => setTimeout(r, 25));
+				});
+			}
+
+			assert.ok(statsContext().startsWith("1.5k"), `Expected overview context 1.5k, got: ${statsContext()}`);
+			assert.ok(statsCost().includes("0.06"), `Expected session-wide cost $0.06, got: ${statsCost()}`);
+
+			// Switch to Abstract (4.2k tokens)
+			const dirToggle = container.querySelector('[data-testid="paper-section-directory-toggle"]') as HTMLElement;
+			await act(async () => { dirToggle.click(); });
+			const abstractBtn = container.querySelector('[data-section-item="abstract"]') as HTMLButtonElement;
+			await act(async () => { abstractBtn.click(); });
+
+			assert.ok(statsContext().startsWith("4.2k"), `Expected abstract context 4.2k, got: ${statsContext()}`);
+			assert.ok(statsCost().includes("0.06"), `Session cost should remain $0.06 after switching, got: ${statsCost()}`);
+
+			// Switch to unread Method Encoder (empty -> "?")
+			await act(async () => { dirToggle.click(); });
+			const encoderBtn = container.querySelector('[data-section-item="method-encoder"]') as HTMLButtonElement;
+			await act(async () => { encoderBtn.click(); });
+
+			assert.ok(statsContext().startsWith("?"), `Expected unread section context '?', got: ${statsContext()}`);
+			assert.ok(statsCost().includes("0.06"), `Session cost should remain $0.06 on empty section, got: ${statsCost()}`);
+		} finally {
+			if (root) {
+				await act(async () => {
+					root!.unmount();
+				});
+			}
+		}
+	});
 });

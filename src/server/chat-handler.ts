@@ -83,6 +83,7 @@ import {
 import { steerDelivered } from "../core/contracts.ts";
 import type {CallUsage} from "../core/contracts.ts";
 import {
+	buildPaperCrossSectionContextPack,
 	isPaperSectionThreadsEnabled,
 	isWritablePaperSectionId,
 	resolveActivePaperSectionId,
@@ -437,7 +438,13 @@ export async function handleChatInput(
 	const modelIdForCompaction = `${conversationEngine.model.provider}:${conversationEngine.model.id}`;
 	const contextWindow = catalogContextLimits().get(modelIdForCompaction);
 	const thresholdTokens = effectiveThresholdTokens(effective.compaction?.thresholdTokens, contextWindow);
-	const systemPromptTokens = Math.ceil(composeInstructions(instructionRoleForKind(record.kind)).length / 4);
+	const paperContextPack =
+		record.kind === "paper" && isPaperSectionThreadsEnabled(record.paper) && targetSectionId && record.paper
+			? buildPaperCrossSectionContextPack(record.paper, targetSectionId)
+			: undefined;
+	const systemPromptTokens = Math.ceil(
+		(composeInstructions(instructionRoleForKind(record.kind)).length + (paperContextPack ? paperContextPack.length + 5 : 0)) / 4,
+	);
 	const estimateModel = effective.compaction.includeReasoning ? conversationEngine.model : undefined;
 	const fitsSideContext = (messages: readonly LhMessage[]) => {
 		const live = messages.filter((message) => (message as { role: string }).role !== "system");
@@ -463,10 +470,12 @@ export async function handleChatInput(
 			canStart: () => !isTurnRunning(chatId) && connectionBackgroundAllowed(conversation.provider),
 			modelId: modelIdForCompaction,
 			kind: compactionKindForRecord(record),
+			...(targetSectionId ? { sectionId: targetSectionId } : {}),
 			includeReasoning: effective.compaction.includeReasoning,
 			thresholdTokens,
 			systemPromptTokens,
-			projectMessages: (current) => {
+			projectMessages: (rawCurrent) => {
+				const current = sectionScopedRecord(rawCurrent);
 				try {
 					if (input.type === "plugin-question-answer" || input.type === "plugin-problem-submission") {
 						// The processed result does not exist yet. Count only saved
@@ -769,8 +778,9 @@ export async function handleChatInput(
 		},
 		contextUpdates: (messages) => {
 			pendingSideBudgetError = undefined;
-			const current = stores.chatStore.getChat(chatId);
-			if (!current) return [];
+			const rawCurrent = stores.chatStore.getChat(chatId);
+			if (!rawCurrent) return [];
+			const current = sectionScopedRecord(rawCurrent);
 			const saved = new Set(current.messages.map((message) => message.id));
 			// Only unsaved null-detail SDK acknowledgements are placeholders;
 			// real graded answers and legacy saved null results still resolve.
@@ -798,6 +808,7 @@ export async function handleChatInput(
 		// point as the tool delta — the agent layer composes the system
 		// prompt fresh per turn, swapping in any enabled override segments.
 		promptSwitches: effective.agent.prompts,
+		...(paperContextPack ? { systemPromptSuffix: paperContextPack } : {}),
 	};
 	// PRACTICE BRANCH (owner design, 2026-10-04): a kind:"practice"
 	// session builds the practitioner from turn 1 — no prober→teacher
@@ -1018,18 +1029,25 @@ export async function handleChatInput(
 						const kickModelId = `${kickEngine.model.provider}:${kickEngine.model.id}`;
 						const freshRecord = stores.chatStore.getChat(chatId);
 						if (!freshRecord) return null;
+						const kickContextPack =
+							freshRecord.kind === "paper" && isPaperSectionThreadsEnabled(freshRecord.paper) && targetSectionId && freshRecord.paper
+								? buildPaperCrossSectionContextPack(freshRecord.paper, targetSectionId)
+								: undefined;
 						return {
 							chatStore: stores.chatStore,
 							engine: kickEngine,
 							canStart: () => !isTurnRunning(chatId) && connectionBackgroundAllowed(spec.provider),
 							modelId: kickModelId,
 							kind: compactionKindForRecord(freshRecord),
+							...(targetSectionId ? { sectionId: targetSectionId } : {}),
 							includeReasoning: fresh.compaction.includeReasoning,
 							thresholdTokens: effectiveThresholdTokens(
 								fresh.compaction?.thresholdTokens,
 								catalogContextLimits().get(kickModelId),
 							),
-							systemPromptTokens: Math.ceil(composeInstructions(instructionRoleForKind(freshRecord.kind)).length / 4),
+							systemPromptTokens: Math.ceil(
+								(composeInstructions(instructionRoleForKind(freshRecord.kind)).length + (kickContextPack ? kickContextPack.length + 5 : 0)) / 4,
+							),
 						};
 					}, chatId);
 			},

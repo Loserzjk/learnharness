@@ -274,6 +274,7 @@ const paperSetOutlineInput = Type.Object({
 const paperAdvanceSectionInput = Type.Object({
 	sectionId: Type.String({ minLength: 1, description: "Target section id from the persisted PaperOutline." }),
 	action: Type.Optional(Type.Union([Type.Literal("enter"), Type.Literal("complete")], { description: "'enter' (default) sets this section as current; 'complete' marks it visited." })),
+	summary: Type.Optional(Type.String({ description: "Optional 3-5 sentence concise learning digest (core claims, key symbols/equations, learner understanding/gaps) to persist inline when completing a section or finishing the overview." })),
 });
 
 const paperShowImageInput = Type.Object({
@@ -911,23 +912,54 @@ export function createPaperTools(
 		label: "paper_advance_section",
 		description:
 			"Explicitly record reading progress by entering or completing a section in the persisted PaperOutline. " +
-			"Call when starting a section (action='enter'), jumping/re-reading a section, or finishing a section (action='complete').",
+			"Call when starting a section (action='enter'), jumping/re-reading a section, or finishing a section (action='complete', optionally passing a 3-5 sentence `summary` digest).",
 		parameters: paperAdvanceSectionInput,
 		executionMode: "sequential",
-		execute: serverExecute("paper_advance_section", paperAdvanceSectionInput, async ({ sectionId, action }) => {
+		execute: serverExecute("paper_advance_section", paperAdvanceSectionInput, async ({ sectionId, action, summary }) => {
 			const record = ctx.chatStore.getChat(ctx.chatId);
 			if (!record || record.kind !== "paper" || !record.paper) {
 				return { text: "This session has no bound main paper.", isError: true, details: null };
 			}
 			const normalizedAction = action ?? "enter";
+			const trimmedSummary = typeof summary === "string" ? summary.trim() : "";
+			const persistDigestIfNeeded = (title: string, meta?: { pageStart?: number; pageEnd?: number; source?: "body" | "appendix" }) => {
+				if (!trimmedSummary || !isPaperSectionThreadsEnabled(record.paper)) return false;
+				const now = new Date().toISOString();
+				const existingSections = record.paper!.sections ?? {};
+				const existing = existingSections[sectionId];
+				ctx.chatStore.savePaperState(ctx.chatId, {
+					...record.paper!,
+					sections: {
+						...existingSections,
+						[sectionId]: {
+							sectionId,
+							messages: existing?.messages ?? [],
+							updatedAt: now,
+							...(existing?.title ?? title ? { title: existing?.title ?? title } : {}),
+							...(existing?.pageStart !== undefined ? { pageStart: existing.pageStart } : meta?.pageStart !== undefined ? { pageStart: meta.pageStart } : {}),
+							...(existing?.pageEnd !== undefined ? { pageEnd: existing.pageEnd } : meta?.pageEnd !== undefined ? { pageEnd: meta.pageEnd } : {}),
+							...(existing?.source ? { source: existing.source } : meta?.source ? { source: meta.source } : {}),
+							...(existing?.archived ? { archived: true } : {}),
+							digest: {
+								text: trimmedSummary,
+								source: "complete",
+								updatedAt: now,
+							},
+						},
+					},
+				});
+				return true;
+			};
+
 			if (
 				isPaperSectionThreadsEnabled(record.paper) &&
 				(sectionId === PAPER_OVERVIEW_SECTION_ID || sectionId === PAPER_SYNTHESIS_SECTION_ID)
 			) {
 				const title = sectionId === PAPER_OVERVIEW_SECTION_ID ? "全篇鸟瞰" : "收尾复盘";
+				const summarySaved = persistDigestIfNeeded(title);
 				return {
-					text: JSON.stringify({ ok: true, sectionId, action: normalizedAction, title }),
-					details: { ok: true, sectionId, action: normalizedAction, title },
+					text: JSON.stringify({ ok: true, sectionId, action: normalizedAction, title, ...(summarySaved ? { summarySaved: true } : {}) }),
+					details: { ok: true, sectionId, action: normalizedAction, title, ...(summarySaved ? { summarySaved: true } : {}) },
 				};
 			}
 			const outline = record.paper.outline;
@@ -942,9 +974,14 @@ export function createPaperTools(
 					details: null,
 				};
 			}
+			const summarySaved = persistDigestIfNeeded(section.title, {
+				pageStart: section.pageStart,
+				pageEnd: section.pageEnd,
+				source: section.source,
+			});
 			return {
-				text: JSON.stringify({ ok: true, sectionId: section.id, action: normalizedAction, title: section.title }),
-				details: { ok: true, sectionId: section.id, action: normalizedAction, title: section.title },
+				text: JSON.stringify({ ok: true, sectionId: section.id, action: normalizedAction, title: section.title, ...(summarySaved ? { summarySaved: true } : {}) }),
+				details: { ok: true, sectionId: section.id, action: normalizedAction, title: section.title, ...(summarySaved ? { summarySaved: true } : {}) },
 			};
 		}),
 	};
