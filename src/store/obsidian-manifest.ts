@@ -39,11 +39,21 @@ export interface ObsidianSyncManifestEntry {
 	atomicNodeIds?: string[];
 	practiceLinks?: ObsidianManifestPracticeLink[];
 	sectionCount?: number;
+	hasWeakPoint?: boolean;
+}
+
+export interface ObsidianSyncCanvasManifestEntry {
+	lhId: string;
+	relativePath: string;
+	contentHash: string;
+	folderId: string | null;
+	lhMirrorPath?: string;
 }
 
 export interface ObsidianSyncManifest {
 	version: 1;
 	entries: Record<string, ObsidianSyncManifestEntry>;
+	canvases?: Record<string, ObsidianSyncCanvasManifestEntry>;
 }
 
 const MANIFEST_FILE = path.join(/* turbopackIgnore: true */ PATHS.data, "obsidian-sync-manifest.json");
@@ -56,6 +66,7 @@ export function readObsidianManifest(): ObsidianSyncManifest {
 			return {
 				version: 1,
 				entries: parsed.entries,
+				...(parsed.canvases && typeof parsed.canvases === "object" ? { canvases: parsed.canvases } : {}),
 			};
 		}
 	} catch {

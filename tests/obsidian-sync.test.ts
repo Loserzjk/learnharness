@@ -26,6 +26,53 @@ after(() => {
 	fs.rmSync(TMP_ROOT, { recursive: true, force: true });
 });
 
+function assertZeroDanglingLinks(rootDir: string) {
+	const mdFiles: string[] = [];
+	const walk = (dir: string) => {
+		for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+			const full = path.join(dir, entry.name);
+			if (entry.isDirectory()) walk(full);
+			else if (entry.isFile() && entry.name.endsWith(".md")) mdFiles.push(full);
+		}
+	};
+	walk(rootDir);
+
+	const fileContents = new Map<string, string>();
+	for (const abs of mdFiles) {
+		const relNoExt = path.relative(rootDir, abs).split(path.sep).join("/").replace(/\.md$/i, "");
+		fileContents.set(relNoExt, fs.readFileSync(abs, "utf-8"));
+	}
+
+	for (const [relNoExt, content] of fileContents.entries()) {
+		// Match Obsidian wikilinks [[target]] or [[target|alias]] or [[target\|alias]]
+		const linkRe = /\[\[([^\]|\\]+)(?:\\?\|[^\]]*)?\]\]/g;
+		for (const match of content.matchAll(linkRe)) {
+			const rawTarget = match[1]!.trim();
+			const hashIdx = rawTarget.indexOf("#");
+			const targetNote = hashIdx === -1 ? rawTarget : rawTarget.slice(0, hashIdx);
+			const targetAnchor = hashIdx === -1 ? "" : rawTarget.slice(hashIdx + 1);
+
+			// Resource embeds / attachments (e.g. 资源/foo.png) and JSON Canvas boards (*.canvas)
+			if (targetNote.startsWith("资源/") || targetNote.toLowerCase().endsWith(".canvas")) {
+				const resAbs = path.join(rootDir, ...targetNote.split("/"));
+				assert.ok(fs.existsSync(resAbs), `Dangling resource/canvas link [[${rawTarget}]] in ${relNoExt}`);
+				continue;
+			}
+
+			const resolvedNote = targetNote === "" ? relNoExt : targetNote;
+			const targetContent = fileContents.get(resolvedNote);
+			assert.ok(targetContent !== undefined, `Dangling note link [[${rawTarget}]] in ${relNoExt}`);
+
+			if (targetAnchor.startsWith("^")) {
+				assert.ok(
+					targetContent.includes(targetAnchor),
+					`Dangling block anchor [[${rawTarget}]] in ${relNoExt}`,
+				);
+			}
+		}
+	}
+}
+
 describe("Obsidian settings schema & sanitizer (Ticket 02)", () => {
 	it("resolves old settings records without obsidian section to factory defaults", () => {
 		const sanitized = sanitizeUserSettings({ version: 1, general: { autoUpdate: false } });
@@ -1476,52 +1523,6 @@ describe("Obsidian Paper Deep-Reading split export, bilingual ^pN, PDF toggle & 
 });
 
 describe("Obsidian Baseline Atomic Notes, Theme Indexes, Scoped Sync & Native Graph (Ticket 06)", () => {
-	function assertZeroDanglingLinks(rootDir: string) {
-		const mdFiles: string[] = [];
-		const walk = (dir: string) => {
-			for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-				const full = path.join(dir, entry.name);
-				if (entry.isDirectory()) walk(full);
-				else if (entry.isFile() && entry.name.endsWith(".md")) mdFiles.push(full);
-			}
-		};
-		walk(rootDir);
-
-		const fileContents = new Map<string, string>();
-		for (const abs of mdFiles) {
-			const relNoExt = path.relative(rootDir, abs).split(path.sep).join("/").replace(/\.md$/i, "");
-			fileContents.set(relNoExt, fs.readFileSync(abs, "utf-8"));
-		}
-
-		for (const [relNoExt, content] of fileContents.entries()) {
-			// Match Obsidian wikilinks [[target]] or [[target|alias]] or [[target\|alias]]
-			const linkRe = /\[\[([^\]|\\]+)(?:\\?\|[^\]]*)?\]\]/g;
-			for (const match of content.matchAll(linkRe)) {
-				const rawTarget = match[1]!.trim();
-				const hashIdx = rawTarget.indexOf("#");
-				const targetNote = hashIdx === -1 ? rawTarget : rawTarget.slice(0, hashIdx);
-				const targetAnchor = hashIdx === -1 ? "" : rawTarget.slice(hashIdx + 1);
-
-				// Resource embeds / attachments (e.g. 资源/foo.png)
-				if (targetNote.startsWith("资源/")) {
-					const resAbs = path.join(rootDir, ...targetNote.split("/"));
-					assert.ok(fs.existsSync(resAbs), `Dangling resource link [[${rawTarget}]] in ${relNoExt}`);
-					continue;
-				}
-
-				const resolvedNote = targetNote === "" ? relNoExt : targetNote;
-				const targetContent = fileContents.get(resolvedNote);
-				assert.ok(targetContent !== undefined, `Dangling note link [[${rawTarget}]] in ${relNoExt}`);
-
-				if (targetAnchor.startsWith("^")) {
-					assert.ok(
-						targetContent.includes(targetAnchor),
-						`Dangling block anchor [[${rawTarget}]] in ${relNoExt}`,
-					);
-				}
-			}
-		}
-	}
 
 	it("exports zero-LLM baseline atomic notes (teach, sectioned paper, NotesSource), bidirectional multi-premise chains, practice examples, weak-point index table, conflict protection & archival", async () => {
 		const { stores } = await import("../src/server/stores.ts");
@@ -2203,5 +2204,579 @@ describe("Obsidian Baseline Atomic Notes, Theme Indexes, Scoped Sync & Native Gr
 		assert.ok(fs.readFileSync(movedBasisAbs, "utf-8").includes("Hilbert space vector expands uniquely"));
 		assert.ok(fs.readFileSync(path.join(targetRoot, "原子笔记", "叠加原理.md"), "utf-8").includes("[[我的精选概念/正交基手记|正交基完备性]]"));
 		assertZeroDanglingLinks(targetRoot);
+	});
+});
+
+
+describe("Obsidian Three-Tier .canvas Graph Boards, Layout Projection & Migration (Ticket 07)", () => {
+	function verifyCanvasFileOnDisk(
+		canvasAbsPath: string,
+		vaultRootDir: string,
+		expectedPrefix: string,
+	): {
+		nodes: Array<{ id: string; type: string; x: number; y: number; width: number; height: number; file?: string; text?: string; label?: string; color?: string }>;
+		edges: Array<{ id: string; fromNode: string; toNode: string; fromSide?: string; toSide?: string }>;
+	} {
+		assert.ok(fs.existsSync(canvasAbsPath), `missing canvas file: ${canvasAbsPath}`);
+		const parsed = JSON.parse(fs.readFileSync(canvasAbsPath, "utf-8")) as {
+			nodes: Array<{ id: string; type: string; x: number; y: number; width: number; height: number; file?: string; text?: string; label?: string; color?: string }>;
+			edges: Array<{ id: string; fromNode: string; toNode: string; fromSide?: string; toSide?: string }>;
+		};
+		assert.ok(Array.isArray(parsed.nodes));
+		assert.ok(Array.isArray(parsed.edges));
+
+		const idSet = new Set<string>();
+		let sawNonGroup = false;
+		const groups: typeof parsed.nodes = [];
+		const leafNodes: typeof parsed.nodes = [];
+
+		for (const node of parsed.nodes) {
+			assert.ok(typeof node.id === "string" && node.id.length > 0);
+			assert.ok(!idSet.has(node.id), `duplicate node id ${node.id} in ${canvasAbsPath}`);
+			idSet.add(node.id);
+			assert.ok(Number.isInteger(node.x) && Number.isInteger(node.y));
+			assert.ok(Number.isInteger(node.width) && node.width > 0);
+			assert.ok(Number.isInteger(node.height) && node.height > 0);
+
+			if (node.type === "group") {
+				assert.equal(sawNonGroup, false, `group ${node.id} must precede non-group nodes in ${canvasAbsPath}`);
+				groups.push(node);
+			} else {
+				sawNonGroup = true;
+				leafNodes.push(node);
+				if (node.type === "file") {
+					assert.ok(typeof node.file === "string" && node.file.endsWith(".md"));
+					if (expectedPrefix) {
+						assert.ok(node.file.startsWith(`${expectedPrefix}/`), `file node must be Vault-relative (${expectedPrefix}/...): ${node.file}`);
+					}
+					const diskFile = path.join(vaultRootDir, ...node.file.split("/"));
+					assert.ok(fs.existsSync(diskFile), `canvas file node points to missing disk note: ${diskFile}`);
+				}
+			}
+		}
+
+		const overlap = (a: (typeof parsed.nodes)[number], b: (typeof parsed.nodes)[number]) =>
+			!(a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y);
+
+		for (let i = 0; i < leafNodes.length; i++) {
+			for (let j = i + 1; j < leafNodes.length; j++) {
+				assert.equal(overlap(leafNodes[i]!, leafNodes[j]!), false, `overlapping nodes in ${canvasAbsPath}`);
+			}
+		}
+		for (let i = 0; i < groups.length; i++) {
+			for (let j = i + 1; j < groups.length; j++) {
+				assert.equal(overlap(groups[i]!, groups[j]!), false, `overlapping groups in ${canvasAbsPath}`);
+			}
+		}
+
+		for (const edge of parsed.edges) {
+			assert.ok(idSet.has(edge.fromNode), `missing fromNode ${edge.fromNode} in ${canvasAbsPath}`);
+			assert.ok(idSet.has(edge.toNode), `missing toNode ${edge.toNode} in ${canvasAbsPath}`);
+		}
+		return parsed;
+	}
+
+	it("generates three-tier .canvas boards, preserves positions & depth layout, handles single/multi-premise topology, scoped sync, folder migration, and Obsidian-side atomic note moves", async () => {
+		const { stores } = await import("../src/server/stores.ts");
+		const { PUT: putSettings } = await import("../app/api/settings/[section]/route.ts");
+		const { POST: syncPost } = await import("../app/api/obsidian/sync/route.ts");
+
+		// Reset state cleanly
+		for (const c of stores.chatStore.listChats()) {
+			stores.chatStore.deleteChat(c.id);
+		}
+		stores.graphStore.rewriteLedgers({ nodes: [], chains: [], coverage: [], checkpoints: [] });
+		stores.graphStore.deleteSources(new Set(stores.graphStore.readSources().map((s) => s.id)));
+		stores.sourceOrganizationStore.write({ version: 1, folders: [], placements: {} });
+		stores.graphStore.writePositions({});
+
+		const vaultDir = path.join(TMP_ROOT, "vault-ticket07-e2e");
+		fs.mkdirSync(vaultDir, { recursive: true });
+		await putSettings(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: vaultDir, rootFolder: "LearnHarness", autoSync: false }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+
+		const now = "2026-12-06T00:00:00.000Z";
+		const msgBase = {
+			role: "assistant" as const,
+			api: "openai-responses" as const,
+			provider: "openai",
+			model: "gpt-4o",
+			usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop" as const,
+			timestamp: 1000,
+		};
+
+		// 1. Teach session with PlanTree + quiz
+		const teachChat = stores.chatStore.createChat("注意力缩放推导");
+		stores.chatStore.saveTree(teachChat.id, {
+			version: 1,
+			nodes: [
+				{ id: "stage-var", title: "点积方差直觉", summary: "随机向量内积的尺度规律" },
+				{ id: "stage-scale", title: "缩放稳定梯度", summary: "除以根号 d_k 防止饱和" },
+			],
+			edges: [{ from: "stage-var", to: "stage-scale" }],
+		});
+		stores.chatStore.saveMessages(teachChat.id, [
+			{
+				...msgBase,
+				id: "m_t1",
+				content: [
+					{ type: "text", text: "点积方差随维度 $d_k$ 线性增长。" },
+					{
+						type: "toolCall",
+						id: "q_t1",
+						name: "quiz",
+						arguments: {
+							type: "check",
+							nodeId: "stage-var",
+							question: "独立单位方差向量的点积方差是多少？",
+							correctAnswer: "d_k",
+						},
+					},
+				],
+			},
+			{
+				id: "r_t1",
+				role: "toolResult",
+				toolCallId: "q_t1",
+				toolName: "quiz",
+				isError: false,
+				timestamp: 1001,
+				content: [{ type: "text", text: "Correct" }],
+				details: { questionText: "独立单位方差向量的点积方差是多少？", correct: true, answers: ["d_k"] },
+			},
+			{
+				...msgBase,
+				id: "m_t2",
+				content: [
+					{ type: "text", text: "因此除以 $\\sqrt{d_k}$ 保持方差为 1。" },
+					{
+						type: "toolCall",
+						id: "q_t2",
+						name: "quiz",
+						arguments: {
+							type: "check",
+							nodeId: "stage-scale",
+							question: "为什么要除以 $\\sqrt{d_k}$？",
+							correctAnswer: "维持方差为 1",
+						},
+					},
+				],
+			},
+			{
+				id: "r_t2",
+				role: "toolResult",
+				toolCallId: "q_t2",
+				toolName: "quiz",
+				isError: false,
+				timestamp: 1002,
+				content: [{ type: "text", text: "Dont know" }],
+				details: { questionText: "为什么要除以 $\\sqrt{d_k}$？", dontKnow: true },
+			},
+		]);
+
+		// 2. Sectioned paper session with reading route + section propositions
+		const paperChat = stores.chatStore.createChat("Attention Is All You Need", "paper", {
+			source: { kind: "mineru-cache", cacheKey: "k_t07", label: "attention.pdf" },
+			status: "ready",
+			sectionMode: "threads",
+			activeSectionId: "sec-attn",
+			outline: {
+				version: 1,
+				sections: [
+					{ id: "sec-intro", title: "1 Introduction", depth: 1, pageStart: 1, pageEnd: 2, source: "body" },
+					{ id: "sec-attn", title: "3.2 Attention", depth: 1, pageStart: 3, pageEnd: 4, source: "body" },
+				],
+			},
+			sections: {
+				overview: {
+					sectionId: "overview",
+					updatedAt: now,
+					messages: [{ ...msgBase, id: "m_pov", content: [{ type: "text", text: "全篇核心提出 Transformer 架构。" }] }],
+				},
+				"sec-intro": {
+					sectionId: "sec-intro",
+					updatedAt: now,
+					messages: [],
+				},
+				"sec-attn": {
+					sectionId: "sec-attn",
+					updatedAt: now,
+					messages: [{ ...msgBase, id: "m_pattn", content: [{ type: "text", text: "缩放点积注意力抑制 Softmax 饱和。" }] }],
+				},
+			},
+		});
+
+		// 3. Practice-only folder (must NOT get _知识图谱.canvas because it has 0 knowledge nodes)
+		const practiceOnlyChat = stores.chatStore.createChat("纯刷题热身", "practice");
+		stores.chatStore.saveMessages(practiceOnlyChat.id, [
+			{ ...msgBase, id: "m_po", content: [{ type: "text", text: "练习一下。" }] },
+		]);
+
+		stores.sourceOrganizationStore.write({
+			version: 1,
+			folders: [
+				{ id: "f-math", name: "数学", parentId: null, createdAt: now },
+				{ id: "f-linalg", name: "线性代数", parentId: "f-math", createdAt: now },
+				{ id: "f-ai", name: "人工智能", parentId: null, createdAt: now },
+				{ id: "f-papers", name: "论文精读", parentId: "f-ai", createdAt: now },
+				{ id: "f-prac", name: "纯练习区", parentId: null, createdAt: now },
+			],
+			placements: {
+				[teachChat.id]: { folderId: "f-linalg" },
+				[paperChat.id]: { folderId: "f-papers" },
+				[practiceOnlyChat.id]: { folderId: "f-prac" },
+			},
+		});
+
+		stores.graphStore.appendNode({
+			id: "n_var",
+			name: "点积方差随维度增长",
+			statement: "Variance of dot product grows linearly with $d_k$.",
+			aliases: [],
+			createdAt: now,
+			provenance: [{ chatId: teachChat.id, messageId: "m_t1" }],
+		});
+		stores.graphStore.appendNode({
+			id: "n_sat",
+			name: "大输入导致 Softmax 饱和",
+			statement: "Large logits cause vanishing gradients in softmax.",
+			aliases: [],
+			createdAt: now,
+			provenance: [{ chatId: teachChat.id, messageId: "m_t1" }],
+		});
+		stores.graphStore.appendNode({
+			id: "n_scale",
+			name: "缩放点积注意力",
+			statement: "Dividing dot products by $\\sqrt{d_k}$ keeps variance at $1$.",
+			aliases: [],
+			createdAt: now,
+			provenance: [
+				{ chatId: teachChat.id, messageId: "m_t2" },
+				{ chatId: paperChat.id, messageId: "m_pattn", sectionId: "sec-attn" },
+			],
+		});
+		stores.graphStore.appendNode({
+			id: "n_trans",
+			name: "纯注意力序列建模",
+			statement: "Transformer models global dependencies in $O(1)$ path length.",
+			aliases: [],
+			createdAt: now,
+			provenance: [{ chatId: paperChat.id, messageId: "m_pov", sectionId: "overview" }],
+		});
+
+		stores.graphStore.appendChain({
+			id: "arg_multi",
+			premises: ["n_var", "n_sat"],
+			conclusion: "n_scale",
+			createdAt: now,
+			provenance: [{ chatId: teachChat.id, messageId: "" }],
+		});
+		stores.graphStore.appendChain({
+			id: "arg_single",
+			premises: ["n_scale"],
+			conclusion: "n_trans",
+			createdAt: now,
+			provenance: [{ chatId: paperChat.id, messageId: "" }],
+		});
+
+		// Persist LearnHarness resting positions so root & folder boards project them
+		stores.graphStore.writePositions({
+			n_var: { x: -120, y: -40 },
+			n_sat: { x: -116, y: 40 },
+			arg_multi: { x: -50, y: 0 },
+			n_scale: { x: 20, y: 0 },
+			n_trans: { x: 140, y: 0 },
+		});
+
+		// 1. Scoped sync for teachChat first -> creates only teachChat folder/session/root canvases, no unrelated AI/papers folder
+		const resScoped = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "chat", targetId: teachChat.id }),
+			}),
+		);
+		assert.equal(resScoped.status, 200);
+
+		const targetRoot = path.join(vaultDir, "LearnHarness");
+		assert.ok(fs.existsSync(path.join(targetRoot, "00-全库知识图谱.canvas")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "数学", "_知识图谱.canvas")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "数学", "线性代数", "_知识图谱.canvas")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "数学", "线性代数", "注意力缩放推导-知识图谱.canvas")));
+		assert.ok(!fs.existsSync(path.join(targetRoot, "人工智能")), "scoped chat sync must not create unrelated AI folder");
+
+		// Root canvas during partial sync must NOT emit unsynced n_trans
+		const partialRootCanvas = verifyCanvasFileOnDisk(
+			path.join(targetRoot, "00-全库知识图谱.canvas"),
+			vaultDir,
+			"LearnHarness",
+		);
+		assert.equal(partialRootCanvas.nodes.filter((n) => n.type === "file").length, 3);
+
+		// 2. Full sync -> creates all three tiers across teach, paper, folders, and root
+		const resFull = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all" }),
+			}),
+		);
+		assert.equal(resFull.status, 200);
+
+		const rootCanvasPath = path.join(targetRoot, "00-全库知识图谱.canvas");
+		const mathCanvasPath = path.join(targetRoot, "数学", "_知识图谱.canvas");
+		const linalgCanvasPath = path.join(targetRoot, "数学", "线性代数", "_知识图谱.canvas");
+		const aiCanvasPath = path.join(targetRoot, "人工智能", "_知识图谱.canvas");
+		const papersCanvasPath = path.join(targetRoot, "人工智能", "论文精读", "_知识图谱.canvas");
+		const teachCanvasPath = path.join(targetRoot, "数学", "线性代数", "注意力缩放推导-知识图谱.canvas");
+		const paperCanvasPath = path.join(targetRoot, "人工智能", "论文精读", "Attention Is All You Need", "00-论文知识图谱.canvas");
+
+		const rootCanvas = verifyCanvasFileOnDisk(rootCanvasPath, vaultDir, "LearnHarness");
+		verifyCanvasFileOnDisk(mathCanvasPath, vaultDir, "LearnHarness");
+		verifyCanvasFileOnDisk(linalgCanvasPath, vaultDir, "LearnHarness");
+		verifyCanvasFileOnDisk(aiCanvasPath, vaultDir, "LearnHarness");
+		verifyCanvasFileOnDisk(papersCanvasPath, vaultDir, "LearnHarness");
+		const teachCanvas = verifyCanvasFileOnDisk(teachCanvasPath, vaultDir, "LearnHarness");
+		const paperCanvas = verifyCanvasFileOnDisk(paperCanvasPath, vaultDir, "LearnHarness");
+
+		// Node-less practice-only folder must NOT have _知识图谱.canvas or canvas link in _索引.md
+		assert.ok(!fs.existsSync(path.join(targetRoot, "纯练习区", "_知识图谱.canvas")));
+		assert.ok(!fs.readFileSync(path.join(targetRoot, "纯练习区", "_索引.md"), "utf-8").includes("_知识图谱.canvas"));
+
+		// Verify Root canvas topology, groups & projected positions (n_var left of n_trans)
+		assert.equal(rootCanvas.nodes.filter((n) => n.type === "file").length, 4);
+		assert.equal(rootCanvas.nodes.filter((n) => n.type === "text" && n.text === "⟹").length, 1);
+		assert.ok(rootCanvas.nodes.filter((n) => n.type === "group").length >= 2);
+		const rootVar = rootCanvas.nodes.find((n) => n.file?.endsWith("点积方差随维度增长.md"))!;
+		const rootTrans = rootCanvas.nodes.find((n) => n.file?.endsWith("纯注意力序列建模.md"))!;
+		assert.ok(rootVar.x < rootTrans.x, "projected LearnHarness positions keep n_var left of n_trans");
+
+		// Verify Teach & Paper Tier-3 canvases
+		assert.ok(teachCanvas.nodes.some((n) => n.type === "text" && n.text?.includes("点积方差直觉")));
+		assert.ok(teachCanvas.nodes.some((n) => n.type === "file" && n.file?.endsWith("缩放点积注意力.md")));
+		assert.ok(paperCanvas.nodes.some((n) => n.type === "text" && n.text?.includes("3.2 Attention")));
+		assert.ok(paperCanvas.nodes.some((n) => n.type === "group" && n.label?.includes("3.2 Attention")));
+		assert.ok(paperCanvas.nodes.some((n) => n.type === "file" && n.file?.endsWith("纯注意力序列建模.md")));
+
+		// Verify Markdown wikilinks point to .canvas boards with zero dangling links
+		assert.ok(fs.readFileSync(path.join(targetRoot, "00-总览索引.md"), "utf-8").includes("[[00-全库知识图谱.canvas|"));
+		assert.ok(fs.readFileSync(path.join(targetRoot, "数学", "线性代数", "_索引.md"), "utf-8").includes("[[数学/线性代数/_知识图谱.canvas|"));
+		assert.ok(fs.readFileSync(path.join(targetRoot, "数学", "线性代数", "注意力缩放推导.md"), "utf-8").includes("[[数学/线性代数/注意力缩放推导-知识图谱.canvas|"));
+		assert.ok(fs.readFileSync(path.join(targetRoot, "人工智能", "论文精读", "Attention Is All You Need", "00-论文总览.md"), "utf-8").includes("[[人工智能/论文精读/Attention Is All You Need/00-论文知识图谱.canvas|"));
+
+		// 3. Re-sync unchanged -> canvases are skipped cleanly
+		const resRepeat = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all" }),
+			}),
+		);
+		const reportRepeat = (await resRepeat.json()) as {
+			created: Array<{ lhId: string }>;
+			updated: Array<{ lhId: string }>;
+			conflicts: Array<{ lhId: string }>;
+		};
+		assert.equal(reportRepeat.created.length, 0);
+		assert.equal(reportRepeat.updated.length, 0);
+		assert.equal(reportRepeat.conflicts.length, 0);
+
+		// 4. Clean recompute if someone tampers with managed .canvas (ADR 0010 #5: no conflict block)
+		fs.writeFileSync(rootCanvasPath, '{"nodes":[],"edges":[]}', "utf-8");
+		const resRecompute = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all" }),
+			}),
+		);
+		const reportRecompute = (await resRecompute.json()) as {
+			updated: Array<{ lhId: string }>;
+			conflicts: Array<{ lhId: string }>;
+		};
+		assert.equal(reportRecompute.conflicts.length, 0);
+		assert.ok(reportRecompute.updated.some((u) => u.lhId === "canvas:root"));
+		assert.equal(verifyCanvasFileOnDisk(rootCanvasPath, vaultDir, "LearnHarness").nodes.filter((n) => n.type === "file").length, 4);
+
+		// 5. LearnHarness folder rename/reparent + Obsidian-side atomic note move -> migrates canvases & updates all file node paths
+		const movedAtomicSrc = path.join(targetRoot, "原子笔记", "缩放点积注意力.md");
+		const movedAtomicDst = path.join(targetRoot, "核心概念", "缩放点积注意力手记.md");
+		fs.mkdirSync(path.dirname(movedAtomicDst), { recursive: true });
+		fs.renameSync(movedAtomicSrc, movedAtomicDst);
+
+		const curOrg = stores.sourceOrganizationStore.read();
+		stores.sourceOrganizationStore.write({
+			...curOrg,
+			folders: [
+				{ id: "f-sci", name: "理学", parentId: null, createdAt: now },
+				{ id: "f-math", name: "数学", parentId: "f-sci", createdAt: now },
+				{ id: "f-linalg", name: "应用数学", parentId: "f-math", createdAt: now },
+				{ id: "f-ai", name: "人工智能", parentId: null, createdAt: now },
+				{ id: "f-papers", name: "经典论文", parentId: "f-ai", createdAt: now },
+				{ id: "f-prac", name: "纯练习区", parentId: null, createdAt: now },
+			],
+		});
+
+		const resMoved = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all" }),
+			}),
+		);
+		assert.equal(resMoved.status, 200);
+
+		// Old migrated canvas files & empty dirs removed
+		assert.ok(!fs.existsSync(mathCanvasPath));
+		assert.ok(!fs.existsSync(linalgCanvasPath));
+		assert.ok(!fs.existsSync(teachCanvasPath));
+		assert.ok(!fs.existsSync(papersCanvasPath));
+		assert.ok(!fs.existsSync(paperCanvasPath));
+		assert.ok(!fs.existsSync(path.join(targetRoot, "数学")), "old empty 数学 tree cleaned up");
+
+		// New migrated canvases exist and point to Obsidian-moved atomic note path!
+		const newLinalgCanvas = verifyCanvasFileOnDisk(
+			path.join(targetRoot, "理学", "数学", "应用数学", "_知识图谱.canvas"),
+			vaultDir,
+			"LearnHarness",
+		);
+		const newTeachCanvas = verifyCanvasFileOnDisk(
+			path.join(targetRoot, "理学", "数学", "应用数学", "注意力缩放推导-知识图谱.canvas"),
+			vaultDir,
+			"LearnHarness",
+		);
+		const newPaperCanvas = verifyCanvasFileOnDisk(
+			path.join(targetRoot, "人工智能", "经典论文", "Attention Is All You Need", "00-论文知识图谱.canvas"),
+			vaultDir,
+			"LearnHarness",
+		);
+		const updatedRoot = verifyCanvasFileOnDisk(rootCanvasPath, vaultDir, "LearnHarness");
+
+		const expectedMovedVaultFile = "LearnHarness/核心概念/缩放点积注意力手记.md";
+		assert.ok(updatedRoot.nodes.some((n) => n.type === "file" && n.file === expectedMovedVaultFile));
+		assert.ok(newLinalgCanvas.nodes.some((n) => n.type === "file" && n.file === expectedMovedVaultFile));
+		assert.ok(newTeachCanvas.nodes.some((n) => n.type === "file" && n.file === expectedMovedVaultFile));
+		assert.ok(newPaperCanvas.nodes.some((n) => n.type === "file" && n.file === expectedMovedVaultFile));
+
+		// Also verify every wikilink in the whole Vault (including .canvas entries) resolves cleanly
+		assertZeroDanglingLinks(targetRoot);
+	});
+
+	it("cleans stale folder _知识图谱.canvas when last knowledge chat moves out, supports rootFolder='' and legacy single-stream paper canvas", async () => {
+		const { stores } = await import("../src/server/stores.ts");
+		const { PUT: putSettings } = await import("../app/api/settings/[section]/route.ts");
+		const { POST: syncPost } = await import("../app/api/obsidian/sync/route.ts");
+
+		for (const c of stores.chatStore.listChats()) {
+			stores.chatStore.deleteChat(c.id);
+		}
+		stores.graphStore.rewriteLedgers({ nodes: [], chains: [], coverage: [], checkpoints: [] });
+		stores.graphStore.deleteSources(new Set(stores.graphStore.readSources().map((s) => s.id)));
+		stores.sourceOrganizationStore.write({ version: 1, folders: [], placements: {} });
+		stores.graphStore.writePositions({});
+
+		const vaultDir = path.join(TMP_ROOT, "vault-ticket07-root-empty");
+		fs.mkdirSync(vaultDir, { recursive: true });
+		await putSettings(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: vaultDir, rootFolder: "", autoSync: false }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+
+		const now = "2026-12-06T00:00:00.000Z";
+		const msgBase = {
+			role: "assistant" as const,
+			api: "openai-responses" as const,
+			provider: "openai",
+			model: "gpt-4o",
+			usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop" as const,
+			timestamp: 1000,
+		};
+
+		const legacyPaper = stores.chatStore.createChat("经典卷积网络", "paper", {
+			source: { kind: "mineru-cache", cacheKey: "k_leg_07", label: "lenet.pdf" },
+			status: "ready",
+		});
+		stores.chatStore.saveMessages(legacyPaper.id, [
+			{ ...msgBase, id: "m_leg", content: [{ type: "text", text: "局部感受野与权重共享减少参数。" }] },
+		]);
+
+		const prac = stores.chatStore.createChat("卷积练习", "practice");
+		stores.chatStore.saveMessages(prac.id, [{ ...msgBase, id: "m_pr", content: [{ type: "text", text: "计算输出尺寸。" }] }]);
+
+		stores.sourceOrganizationStore.write({
+			version: 1,
+			folders: [
+				{ id: "f-cv", name: "计算机视觉", parentId: null, createdAt: now },
+				{ id: "f-dest", name: "已归档专题", parentId: null, createdAt: now },
+			],
+			placements: {
+				[legacyPaper.id]: { folderId: "f-cv" },
+				[prac.id]: { folderId: "f-cv" },
+			},
+		});
+
+		stores.graphStore.appendNode({
+			id: "n_conv",
+			name: "卷积权重共享",
+			statement: "Convolutional kernels share weights across spatial positions.",
+			aliases: [],
+			createdAt: now,
+			provenance: [{ chatId: legacyPaper.id, messageId: "m_leg" }],
+		});
+
+		const res1 = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all" }),
+			}),
+		);
+		assert.equal(res1.status, 200);
+
+		const cvCanvas = path.join(vaultDir, "计算机视觉", "_知识图谱.canvas");
+		const legCanvas = path.join(vaultDir, "计算机视觉", "经典卷积网络-知识图谱.canvas");
+		const parsedLeg = verifyCanvasFileOnDisk(legCanvas, vaultDir, "");
+		assert.ok(parsedLeg.nodes.some((n) => n.type === "file" && n.file === "原子笔记/卷积权重共享.md"));
+		verifyCanvasFileOnDisk(cvCanvas, vaultDir, "");
+		assert.ok(fs.readFileSync(path.join(vaultDir, "计算机视觉", "经典卷积网络.md"), "utf-8").includes("[[计算机视觉/经典卷积网络-知识图谱.canvas|"));
+		assertZeroDanglingLinks(vaultDir);
+
+		// Move legacyPaper from f-cv to f-dest while prac remains in f-cv -> f-cv loses all knowledge nodes
+		const curOrg = stores.sourceOrganizationStore.read();
+		stores.sourceOrganizationStore.write({
+			...curOrg,
+			placements: {
+				...curOrg.placements,
+				[legacyPaper.id]: { folderId: "f-dest" },
+			},
+		});
+
+		const res2 = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "chat", targetId: legacyPaper.id }),
+			}),
+		);
+		assert.equal(res2.status, 200);
+
+		assert.ok(!fs.existsSync(cvCanvas), "stale folder _知识图谱.canvas must be removed when folder no longer has knowledge nodes");
+		assert.ok(!fs.existsSync(legCanvas), "old session canvas must migrate");
+		assert.ok(!fs.readFileSync(path.join(vaultDir, "计算机视觉", "_索引.md"), "utf-8").includes("_知识图谱.canvas"));
+		verifyCanvasFileOnDisk(path.join(vaultDir, "已归档专题", "_知识图谱.canvas"), vaultDir, "");
+		verifyCanvasFileOnDisk(path.join(vaultDir, "已归档专题", "经典卷积网络-知识图谱.canvas"), vaultDir, "");
+		assertZeroDanglingLinks(vaultDir);
 	});
 });
