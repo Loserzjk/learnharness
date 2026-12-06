@@ -224,6 +224,8 @@ export interface RenderSectionedPaperBundleInput {
 	resolveDemoKits?: (kits: readonly DemoKitId[]) => Partial<Record<DemoKitId, DemoKitPayload>>;
 	associatedAtomicNotes?: readonly ObsidianAssociatedAtomicNote[];
 	associatedAtomicNotesBySection?: ReadonlyMap<string, readonly ObsidianAssociatedAtomicNote[]>;
+	/** Paper local `.canvas` board path (relative to sync root). */
+	canvasPath?: string | null;
 }
 
 export interface RenderedSectionedPaperNote {
@@ -343,6 +345,9 @@ export function renderSectionedPaperBundle(
 		const metaLines: string[] = [`- **所属论文：** [[${overviewNotePath}|${input.title}]]`];
 		if (bilingualNotePath) {
 			metaLines.push(`- **原文对照：** [[${bilingualNotePath}|原文与双语对照]]`);
+		}
+		if (input.canvasPath) {
+			metaLines.push(`- **论文图谱白板：** [[${input.canvasPath}|本论文知识图谱白板]]`);
 		}
 		if (sec.parentTitle) {
 			metaLines.push(`- **所属章节：** ${sec.parentTitle}`);
@@ -519,6 +524,9 @@ export function renderSectionedPaperBundle(
 	}
 	if (bilingualNotePath) {
 		metaLines.push(`- **原文对照：** [[${bilingualNotePath}|原文与双语对照]]`);
+	}
+	if (input.canvasPath) {
+		metaLines.push(`- **论文图谱白板：** [[${input.canvasPath}|本论文知识图谱白板]]`);
 	}
 	if (input.pdfAssetFilename) {
 		const displayName = input.pdfDisplayName || paper.source.label || "归档原件.pdf";

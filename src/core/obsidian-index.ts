@@ -66,6 +66,8 @@ export interface RenderObsidianRootIndexInput {
 	weakPoints: readonly RootIndexWeakPointEntry[];
 	coreAtomicNotes: readonly RootIndexAtomicEntry[];
 	recentSessions: readonly RootIndexSessionEntry[];
+	/** Vault-relative path to root canvas (`"00-全库知识图谱.canvas"`). */
+	canvasPath?: string | null;
 }
 
 export interface RenderedObsidianIndexNote {
@@ -94,10 +96,11 @@ function singleLineSummary(text: string, maxLen = 100): string {
 }
 
 export function renderObsidianRootIndex(input: RenderObsidianRootIndexInput): RenderedObsidianIndexNote {
-	const { stats, topFolders, weakPoints, coreAtomicNotes, recentSessions } = input;
+	const { stats, topFolders, weakPoints, coreAtomicNotes, recentSessions, canvasPath } = input;
 	const tags = ["lh/主题索引"];
 
 	const overviewLines = [
+		...(canvasPath ? [`- **全库图谱白板：** [[${canvasPath}|全库知识图谱白板]]`] : []),
 		`- **学习会话：** 共 ${stats.totalSessions} 次（教学 ${stats.teachCount} · 练习 ${stats.practiceCount} · 论文精读 ${stats.paperCount}）`,
 		`- **原子笔记：** 共 ${stats.atomicNoteCount} 篇（基础版 ${Math.max(0, stats.atomicNoteCount - stats.deepenedAtomicCount)} · 已深化 ${stats.deepenedAtomicCount}${stats.notesSourceCount > 0 ? ` · 含外部导入来源 ${stats.notesSourceCount} 份` : ""}）`,
 		`- **薄弱点：** 共 ${stats.weakPointCount} 处`,
@@ -219,6 +222,8 @@ export interface RenderObsidianFolderIndexInput {
 	notesSources?: readonly { fileName: string }[];
 	atomicNotes: readonly FolderIndexAtomicEntry[];
 	weakPoints: readonly FolderIndexWeakPointEntry[];
+	/** Relative path to folder `_知识图谱.canvas` when subtree contains knowledge nodes. */
+	canvasPath?: string | null;
 }
 
 export function renderObsidianFolderIndex(input: RenderObsidianFolderIndexInput): RenderedObsidianIndexNote {
@@ -232,6 +237,7 @@ export function renderObsidianFolderIndex(input: RenderObsidianFolderIndexInput)
 		notesSources = [],
 		atomicNotes,
 		weakPoints,
+		canvasPath,
 	} = input;
 
 	const lhId = folderId ? `index:folder:${folderId}` : "index:uncategorized";
@@ -242,6 +248,9 @@ export function renderObsidianFolderIndex(input: RenderObsidianFolderIndexInput)
 		navParts.push(`上级主题：[[${parentFolder.indexPath}|${escapeObsidianLinkDisplay(parentFolder.name)}]]`);
 	}
 	navParts.push(`返回总览：[[00-总览索引|全库总览索引]]`);
+	if (canvasPath) {
+		navParts.push(`图谱白板：[[${canvasPath}|本专题知识图谱白板]]`);
+	}
 
 	const subfolderLines =
 		subfolders.length > 0

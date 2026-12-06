@@ -9,7 +9,8 @@ import { setFileAccessPolicy } from "../agent/tools/file-access.ts";
 import { resolveSourcePath } from "../agent/tools/fs-shared.ts";
 import { loadPaperDocument, relocatePaperArtifactsIfStale, type PaperDocumentIndex } from "../agent/tools/paper-document.ts";
 import type { ChatKind, ChatRecord, ChatSummary, PaperArtifacts } from "../core/contracts/chat.ts";
-import type { GraphNode, NotesSource } from "../core/contracts/graph.ts";
+import type { GraphNode, NotesSource, Position } from "../core/contracts/graph.ts";
+import { derivePlanStatusesLh } from "../core/contracts/plan.ts";
 import { getGraph } from "../core/graph.ts";
 import { isMineruPdfPath, isValidMineruCacheKey } from "../core/mineru.ts";
 import { userFacingTextOf } from "../core/native-messages.ts";
@@ -21,6 +22,14 @@ import {
 	type AtomicNoteWeakPoint,
 	type ObsidianAssociatedAtomicNote,
 } from "../core/obsidian-atomic.ts";
+import {
+	renderObsidianPaperCanvas,
+	renderObsidianTeachCanvas,
+	renderObsidianTopicGraphCanvas,
+	type CanvasPaperSectionStage,
+	type CanvasPropositionInput,
+	type JsonCanvasDocument,
+} from "../core/obsidian-canvas.ts";
 import {
 	renderObsidianFolderIndex,
 	renderObsidianRootIndex,
@@ -65,7 +74,11 @@ import {
 	normalizeFigureRelativePath,
 	type PaperFigureIndex,
 } from "../core/paper-figures.ts";
-import { isPaperSectionThreadsEnabled } from "../core/paper-outline.ts";
+import {
+	isPaperSectionThreadsEnabled,
+} from "../core/paper-outline.ts";
+import { readPluginQuestionMessageAnnotation } from "../core/plugin-questions.ts";
+import { birthSessionOf } from "../core/session-clusters.ts";
 import { collectPaperWorkbenchArtifacts } from "../core/paper-workbench-projection.ts";
 import type { SourceFolder, SourceOrganization } from "../core/source-organization.ts";
 import { writeFileAtomicSync } from "../store/atomic-write.ts";
@@ -770,6 +783,205 @@ interface SyncManagedNoteExtraMeta {
 	atomicNodeIds?: string[];
 	practiceLinks?: ObsidianManifestPracticeLink[];
 	sectionCount?: number;
+	hasWeakPoint?: boolean;
+}
+
+function resolveCanvasRelPath(
+	lhId: string,
+	desiredRelPath: string,
+	uniqueHint: string,
+	manifest: ObsidianSyncManifest,
+	usedCanvasPaths: Set<string>,
+	targetDir: string,
+): string {
+	const isAvailable = (rel: string): boolean => {
+		if (usedCanvasPaths.has(rel)) return false;
+		const abs = fromPosixRel(targetDir, rel);
+		if (!fs.existsSync(abs)) return true;
+		return manifest.canvases?.[lhId]?.relativePath === rel;
+	};
+
+	if (isAvailable(desiredRelPath)) {
+		usedCanvasPaths.add(desiredRelPath);
+		return desiredRelPath;
+	}
+	const stem = desiredRelPath.replace(/\.canvas$/i, "");
+	const shortCandidate = `${stem}-${uniqueHint.slice(0, 6)}.canvas`;
+	if (isAvailable(shortCandidate)) {
+		usedCanvasPaths.add(shortCandidate);
+		return shortCandidate;
+	}
+	let counter = 2;
+	while (true) {
+		const candidate = `${stem}-${uniqueHint.slice(0, 6)}-${counter}.canvas`;
+		if (isAvailable(candidate)) {
+			usedCanvasPaths.add(candidate);
+			return candidate;
+		}
+		counter++;
+	}
+}
+
+function syncManagedCanvasFile(params: {
+	lhId: string;
+	title: string;
+	folderId: string | null;
+	desiredRelPath: string;
+	lhMirrorPath: string;
+	document: JsonCanvasDocument;
+	manifest: ObsidianSyncManifest;
+	targetDir: string;
+	vacatedDirs: Set<string>;
+	created: ObsidianSyncItem[];
+	updated: ObsidianSyncItem[];
+	skipped: ObsidianSyncItem[];
+}): boolean {
+	const {
+		lhId,
+		title,
+		folderId,
+		desiredRelPath,
+		lhMirrorPath,
+		document,
+		manifest,
+		targetDir,
+		vacatedDirs,
+		created,
+		updated,
+		skipped,
+	} = params;
+	manifest.canvases ??= {};
+	const prev = manifest.canvases[lhId];
+	const serialized = `${JSON.stringify(document, null, "\t")}\n`;
+	const newHash = sha256(serialized);
+	const targetAbs = fromPosixRel(targetDir, desiredRelPath);
+
+	if (fs.existsSync(targetAbs)) {
+		let diskHash: string | null = null;
+		try {
+			diskHash = sha256(fs.readFileSync(targetAbs, "utf-8"));
+		} catch {
+			diskHash = null;
+		}
+		if (
+			prev &&
+			prev.relativePath === desiredRelPath &&
+			prev.contentHash === newHash &&
+			diskHash === newHash &&
+			prev.lhMirrorPath === lhMirrorPath &&
+			prev.folderId === folderId
+		) {
+			skipped.push({ lhId, title, relativePath: desiredRelPath });
+			return false;
+		}
+	}
+
+	fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
+	writeFileAtomicSync(targetAbs, serialized);
+
+	if (prev && prev.relativePath !== desiredRelPath) {
+		const oldAbs = fromPosixRel(targetDir, prev.relativePath);
+		if (fs.existsSync(oldAbs)) {
+			fs.unlinkSync(oldAbs);
+			vacatedDirs.add(path.dirname(oldAbs));
+		}
+	}
+
+	manifest.canvases[lhId] = {
+		lhId,
+		relativePath: desiredRelPath,
+		contentHash: newHash,
+		folderId,
+		lhMirrorPath,
+	};
+	if (prev) {
+		updated.push({ lhId, title, relativePath: desiredRelPath });
+	} else {
+		created.push({ lhId, title, relativePath: desiredRelPath });
+	}
+	return true;
+}
+
+function removeManagedCanvasFile(params: {
+	lhId: string;
+	manifest: ObsidianSyncManifest;
+	targetDir: string;
+	vacatedDirs: Set<string>;
+}): boolean {
+	const { lhId, manifest, targetDir, vacatedDirs } = params;
+	const entry = manifest.canvases?.[lhId];
+	if (!entry) return false;
+	const abs = fromPosixRel(targetDir, entry.relativePath);
+	if (fs.existsSync(abs)) {
+		try {
+			fs.unlinkSync(abs);
+			vacatedDirs.add(path.dirname(abs));
+		} catch {
+			// ignore
+		}
+	}
+	delete manifest.canvases![lhId];
+	return true;
+}
+
+function deriveTeachPlanPropLinks(
+	chat: ChatRecord,
+	associatedNodes: readonly GraphNode[],
+): Map<string, string> {
+	const out = new Map<string, string>();
+	if (!chat.tree || chat.tree.nodes.length === 0) return out;
+	const validPlanIds = new Set(chat.tree.nodes.map((n) => n.id));
+	const taggedPlanAtMsg = new Map<string, string>();
+
+	for (const m of chat.messages) {
+		if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
+		for (const [ci, block] of m.content.entries()) {
+			if (block.type !== "toolCall") continue;
+			const annotation = readPluginQuestionMessageAnnotation(m, ci);
+			const isTeachCheck =
+				annotation.status !== "absent"
+					? annotation.status === "posed" && annotation.snapshot.variant === "teach"
+					: block.name === "quiz" || block.name === "explain";
+			if (!isTeachCheck) continue;
+			const input = annotation.status === "posed" ? annotation.snapshot.input : block.arguments;
+			const nodeId = (input as { nodeId?: unknown } | undefined)?.nodeId;
+			if (typeof nodeId === "string" && validPlanIds.has(nodeId)) {
+				taggedPlanAtMsg.set(m.id, nodeId);
+			}
+		}
+	}
+
+	// Propagate backwards across assistant prose leading into each check, and forward for trailing prose
+	const msgPlanMap = new Map<string, string>();
+	let nextStage: string | undefined;
+	for (let i = chat.messages.length - 1; i >= 0; i--) {
+		const m = chat.messages[i]!;
+		if (m.role !== "assistant") continue;
+		const explicit = taggedPlanAtMsg.get(m.id);
+		if (explicit) nextStage = explicit;
+		if (nextStage) msgPlanMap.set(m.id, nextStage);
+	}
+	let prevStage: string | undefined;
+	for (const m of chat.messages) {
+		if (m.role !== "assistant") continue;
+		const explicit = taggedPlanAtMsg.get(m.id);
+		if (explicit) prevStage = explicit;
+		if (!msgPlanMap.has(m.id) && prevStage) {
+			msgPlanMap.set(m.id, prevStage);
+		}
+	}
+
+	for (const node of associatedNodes) {
+		for (const pt of node.provenance) {
+			if (pt.chatId !== chat.id || !pt.messageId) continue;
+			const stageId = msgPlanMap.get(pt.messageId);
+			if (stageId) {
+				out.set(node.id, stageId);
+				break;
+			}
+		}
+	}
+	return out;
 }
 
 function syncManagedNoteFile(params: {
@@ -1176,11 +1388,14 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 	fs.mkdirSync(validated.targetDir, { recursive: true });
 	const vaultIndex = scanVaultMarkdownFiles(validated.targetDir);
 	const usedPaths = new Set<string>(["00-总览索引.md"]);
+	const usedCanvasPaths = new Set<string>(["00-全库知识图谱.canvas"]);
 	const usedAtomicMirrorPaths = new Set<string>();
 	const usedPaperDirs = new Set<string>();
 	const vacatedDirs = new Set<string>();
 	let manifestChanged = false;
 	const syncedAt = new Date().toISOString();
+	const toVaultFilePath = (relWithExt: string): string =>
+		validated.rootFolder ? `${validated.rootFolder}/${relWithExt}` : relWithExt;
 
 	// ── Active non-empty LearnHarness folder hierarchy ──────────────────────
 	const activeFoldersByPath = new Map<string, FolderMeta>();
@@ -1233,6 +1448,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		sectionResolutions: Map<string, SyncNoteTargetResolution>;
 		sectionRelPaths: Map<string, string>;
 		bilingualRes: SyncNoteTargetResolution | null;
+		canvasRelPath?: string | null;
 	}
 	interface PlannedStandardChat {
 		kind: "standard";
@@ -1241,6 +1457,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		folderId: string | null;
 		folderLabel: string;
 		resolution: SyncNoteTargetResolution;
+		canvasRelPath?: string | null;
 	}
 	const plannedChats: Array<PlannedSectionedPaper | PlannedStandardChat> = [];
 
@@ -1419,6 +1636,49 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		resolvedPathByLhId.set(lhId, res.targetRelPath);
 	}
 
+	// Pre-resolve Tier-3 local canvas paths for planned teach & paper chats so Phase 1 can mount wikilinks
+	const hasAnyAssociatedMaterializedNode = (chatId: string): boolean =>
+		graph.nodes.some((n) => atomicNotePathById.has(n.id) && n.provenance.some((pt) => pt.chatId === chatId));
+
+	for (const planned of plannedChats) {
+		if (planned.kind === "sectioned-paper") {
+			const hasContent =
+				Boolean(planned.chat.paper?.outline?.sections.length) ||
+				planned.plan.exportableSections.length > 0 ||
+				Boolean(planned.plan.overviewThread?.messages.length) ||
+				Boolean(planned.plan.synthesisThread?.messages.length) ||
+				hasAnyAssociatedMaterializedNode(planned.chat.id);
+			planned.canvasRelPath = hasContent
+				? resolveCanvasRelPath(
+						`canvas:chat:${planned.chat.id}`,
+						`${planned.actualPaperDirRel}/00-论文知识图谱.canvas`,
+						planned.chat.id,
+						manifest,
+						usedCanvasPaths,
+						validated.targetDir,
+					)
+				: null;
+		} else if (planned.chat.kind !== "practice") {
+			const isLegacyPaper = planned.chat.kind === "paper";
+			const hasContent = isLegacyPaper
+				? Boolean(planned.chat.paper?.outline?.sections.length) || hasAnyAssociatedMaterializedNode(planned.chat.id)
+				: Boolean(planned.chat.tree && planned.chat.tree.nodes.length > 0) || hasAnyAssociatedMaterializedNode(planned.chat.id);
+			if (hasContent) {
+				const base = stripMdExt(planned.resolution.targetRelPath);
+				planned.canvasRelPath = resolveCanvasRelPath(
+					`canvas:chat:${planned.chat.id}`,
+					`${base}-知识图谱.canvas`,
+					planned.chat.id,
+					manifest,
+					usedCanvasPaths,
+					validated.targetDir,
+				);
+			} else {
+				planned.canvasRelPath = null;
+			}
+		}
+	}
+
 	// Helper to compute associated atomic notes for a chat (for top section of learning records)
 	const buildAssociatedAtomicNotesForChat = (chat: ChatRecord): ObsidianAssociatedAtomicNote[] => {
 		const result: ObsidianAssociatedAtomicNote[] = [];
@@ -1484,6 +1744,11 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 	}
 	const targetWeakPoints: SyncedWeakPointInfo[] = [];
 	const targetPracticeFullInsights = new Map<string, { chat: ChatRecord; notePath: string; folderId: string | null; insights: ReturnType<typeof extractPracticeInsights> }>();
+	const prevChatFolderById = new Map<string, string | null>();
+	for (const chat of targetChats.values()) {
+		const prev = manifest.entries[`chat:${chat.id}`];
+		if (prev) prevChatFolderById.set(chat.id, prev.folderId);
+	}
 
 	// ── Phase 1: Render & Sync Target Learning Records ──────────────────────
 	for (const planned of plannedChats) {
@@ -1538,6 +1803,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 				resolveDemoKits: resolveOfflineKitBundles,
 				associatedAtomicNotes: associatedAll,
 				associatedAtomicNotesBySection: associatedBySection,
+				canvasPath: planned.canvasRelPath ?? null,
 			});
 
 			const overviewOwnWeakPoints: ObsidianWeakPoint[] = [];
@@ -1740,6 +2006,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			folderPath: folderLabel,
 			resolveDemoKits: resolveOfflineKitBundles,
 			associatedAtomicNotes: associatedAll,
+			canvasPath: planned.canvasRelPath ?? null,
 			...(legacyPaperCtx ? { paperContext: legacyPaperCtx } : {}),
 		});
 
@@ -1862,10 +2129,10 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		}
 	} else {
 		for (const chat of targetChats.values()) {
-			const prevEntry = manifest.entries[`chat:${chat.id}`];
-			if (prevEntry && prevEntry.folderId !== (org.placements[chat.id]?.folderId ?? null)) {
-				affectedOldFolderIds.add(prevEntry.folderId);
-				const prevChain = resolveFolderChain(org, prevEntry.folderId);
+			const prevFolderId = prevChatFolderById.get(chat.id);
+			if (prevFolderId !== undefined && prevFolderId !== (org.placements[chat.id]?.folderId ?? null)) {
+				affectedOldFolderIds.add(prevFolderId);
+				const prevChain = resolveFolderChain(org, prevFolderId);
 				for (const m of prevChain.chain) affectedFolderPaths.add(m.folderPath);
 			}
 			const curChain = sourceFolderLabel(org, chat.id).chain;
@@ -1988,6 +2255,10 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 	};
 
 	const atomicNoteHasWeak = new Map<string, boolean>();
+	for (const node of graph.nodes) {
+		const cachedWeak = manifest.entries[`node:${node.id}`]?.hasWeakPoint;
+		if (cachedWeak) atomicNoteHasWeak.set(node.id, true);
+	}
 	for (const node of inScopeNodes) {
 		const res = atomicNoteResolutions.get(node.id)!;
 		const foldersSet = new Set<string>();
@@ -2244,6 +2515,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			manifestMeta: {
 				lhType: "atomic",
 				title: renderedAtomic.title,
+				hasWeakPoint: renderedAtomic.tags.includes("lh/薄弱点"),
 			},
 			forceSet,
 			manifest,
@@ -2256,6 +2528,124 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			conflicts,
 		});
 		if (atomicChanged) {
+			manifestChanged = true;
+		}
+	}
+
+	// ── Phase 2b: Sync Tier-3 Local Session/Paper `.canvas` Boards ────────
+	const graphPositions: Readonly<Record<string, Position>> = stores.graphStore.readPositions();
+	const atomicNodesPresentOnDisk = graph.nodes.filter((n) => atomicNotePathById.has(n.id));
+	const canvasPropInputForNode = (
+		node: GraphNode,
+		group?: { groupKey: string; groupLabel: string },
+	): CanvasPropositionInput | null => {
+		const notePath = atomicNotePathById.get(node.id);
+		if (!notePath) return null;
+		return {
+			node,
+			vaultFilePath: toVaultFilePath(`${notePath}.md`),
+			...(group ? { groupKey: group.groupKey, groupLabel: group.groupLabel } : {}),
+			hasWeakPoint: atomicNoteHasWeak.get(node.id) ?? false,
+		};
+	};
+
+	for (const planned of plannedChats) {
+		const chatCanvasLhId = `canvas:chat:${planned.chat.id}`;
+		if (!planned.canvasRelPath) {
+			if (removeManagedCanvasFile({ lhId: chatCanvasLhId, manifest, targetDir: validated.targetDir, vacatedDirs })) {
+				manifestChanged = true;
+			}
+			continue;
+		}
+		const associatedNodes = graph.nodes.filter(
+			(n) => atomicNotePathById.has(n.id) && n.provenance.some((pt) => pt.chatId === planned.chat.id),
+		);
+		const propInputs = associatedNodes
+			.map((n) => canvasPropInputForNode(n))
+			.filter((x): x is CanvasPropositionInput => x !== null);
+
+		let doc: JsonCanvasDocument;
+		if (planned.kind === "sectioned-paper") {
+			const chat = planned.chat;
+			const stages: CanvasPaperSectionStage[] = planned.plan.directoryEntries
+				.filter((e) => e.kind !== "archived" || (chat.paper?.sections?.[e.id]?.messages.length ?? 0) > 0)
+				.map((e) => ({
+					id: e.id,
+					title: e.title,
+					depth: e.depth,
+					kind: e.kind,
+					status: e.status,
+					pageStart: e.pageStart,
+					pageEnd: e.pageEnd,
+					source: e.source,
+					hasMessages: (chat.paper?.sections?.[e.id]?.messages.length ?? 0) > 0,
+				}));
+			const sectionIdByPropId = new Map<string, string>();
+			for (const node of associatedNodes) {
+				for (const pt of node.provenance) {
+					if (pt.chatId !== chat.id) continue;
+					const secId = pt.sectionId || (pt.messageId ? findMessageSectionInPaper(chat, pt.messageId) : undefined);
+					if (secId) {
+						sectionIdByPropId.set(node.id, secId);
+						break;
+					}
+				}
+				if (!sectionIdByPropId.has(node.id)) {
+					sectionIdByPropId.set(node.id, "overview");
+				}
+			}
+			doc = renderObsidianPaperCanvas({
+				chatId: chat.id,
+				paperTitle: planned.title,
+				stages,
+				sectionIdByPropId,
+				propositions: propInputs,
+				chains: graph.chains,
+				positions: graphPositions,
+			});
+		} else if (planned.chat.kind === "paper") {
+			doc = renderObsidianPaperCanvas({
+				chatId: planned.chat.id,
+				paperTitle: planned.title,
+				stages: [],
+				sectionIdByPropId: new Map(),
+				propositions: propInputs,
+				chains: graph.chains,
+				positions: graphPositions,
+			});
+		} else {
+			const planStatuses = planned.chat.tree
+				? derivePlanStatusesLh(planned.chat.tree, planned.chat.messages)
+				: undefined;
+			const planNodeByPropId = deriveTeachPlanPropLinks(planned.chat, associatedNodes);
+			doc = renderObsidianTeachCanvas({
+				chatId: planned.chat.id,
+				title: planned.title,
+				tree: planned.chat.tree,
+				planStatuses,
+				planNodeByPropId,
+				propositions: propInputs,
+				chains: graph.chains,
+				positions: graphPositions,
+			});
+		}
+
+		if (
+			syncManagedCanvasFile({
+				lhId: chatCanvasLhId,
+				title: `${planned.title} · 图谱白板`,
+				folderId: planned.folderId,
+				desiredRelPath: planned.canvasRelPath,
+				lhMirrorPath: planned.canvasRelPath,
+				document: doc,
+				manifest,
+				targetDir: validated.targetDir,
+				vacatedDirs,
+				created,
+				updated,
+				skipped,
+			})
+		) {
 			manifestChanged = true;
 		}
 	}
@@ -2383,7 +2773,6 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 	}
 
 	// Precompute atomic notes associated with each folder path (subtree)
-	const atomicNodesPresentOnDisk = graph.nodes.filter((n) => atomicNotePathById.has(n.id));
 	const atomicFolderPathsOf = (node: GraphNode): string[] => {
 		const paths = new Set<string>();
 		for (const pt of node.provenance) {
@@ -2397,8 +2786,129 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 	const isWithinFolderPath = (candidatePath: string, folderPath: string): boolean =>
 		candidatePath === folderPath || candidatePath.startsWith(`${folderPath}/`);
 
-	// Sync each affected folder's `_索引.md` (sorted deepest-first or parent-first deterministically)
 	const sortedSyncedFolders = Array.from(syncedFoldersInVault).sort((a, b) => a.localeCompare(b));
+	const inScopeNodeIdSet = new Set(inScopeNodes.map((n) => n.id));
+	const folderCanvasLhIdOf = (folderId: string | null): string =>
+		folderId ? `canvas:folder:${folderId}` : "canvas:uncategorized";
+
+	// Clean up stale folder `_知识图谱.canvas` for folders that became empty or lost all knowledge nodes
+	if (manifest.canvases) {
+		const activeFolderCanvasLhIds = new Set<string>();
+		for (const fp of sortedSyncedFolders) {
+			const meta = activeFoldersByPath.get(fp)!;
+			const hasSubtreeAtomic = atomicNodesPresentOnDisk.some((n) =>
+				atomicFolderPathsOf(n).some((afp) => isWithinFolderPath(afp, fp)),
+			);
+			if (hasSubtreeAtomic) activeFolderCanvasLhIds.add(folderCanvasLhIdOf(meta.folderId));
+		}
+		for (const entry of Object.values(manifest.canvases)) {
+			if (!entry.lhId.startsWith("canvas:folder:") && entry.lhId !== "canvas:uncategorized") continue;
+			if (activeFolderCanvasLhIds.has(entry.lhId)) continue;
+			const entryFp = path.posix.dirname(entry.relativePath);
+			if (scope !== "all" && !affectedOldFolderIds.has(entry.folderId) && !affectedFolderPaths.has(entryFp)) continue;
+			if (removeManagedCanvasFile({ lhId: entry.lhId, manifest, targetDir: validated.targetDir, vacatedDirs })) {
+				manifestChanged = true;
+			}
+		}
+	}
+
+	// Sync Tier-2 folder `_知识图谱.canvas` for all folders in subtree containing knowledge nodes
+	const folderCanvasRelPathByFolder = new Map<string, string>();
+	const labelForSourceId = (sourceId: string): string => {
+		const sum = summaryById.get(sourceId);
+		if (sum) return org.placements[sum.id]?.name || sum.title || sum.id;
+		const src = sourcesById.get(sourceId);
+		if (src) {
+			const fname = src.filePath.split(/[\\/]/).pop() || src.filePath;
+			return org.placements[src.id]?.name || fname;
+		}
+		return manifest.entries[`chat:${sourceId}`]?.title || "历史会话";
+	};
+
+	for (const fp of sortedSyncedFolders) {
+		const meta = activeFoldersByPath.get(fp)!;
+		const subtreeNodes = atomicNodesPresentOnDisk
+			.filter((n) => atomicFolderPathsOf(n).some((afp) => isWithinFolderPath(afp, fp)))
+			.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+		if (subtreeNodes.length === 0) continue;
+
+		const canvasLhId = folderCanvasLhIdOf(meta.folderId);
+		const desiredCanvasRel = `${fp}/_知识图谱.canvas`;
+		folderCanvasRelPathByFolder.set(fp, desiredCanvasRel);
+
+		const existingCanvasEntry = manifest.canvases?.[canvasLhId];
+		const touchesInScope = subtreeNodes.some((n) => inScopeNodeIdSet.has(n.id));
+		const shouldSyncFolderCanvas =
+			scope === "all" ||
+			affectedFolderPaths.has(fp) ||
+			(Boolean(existingCanvasEntry) && (existingCanvasEntry!.relativePath !== desiredCanvasRel || touchesInScope));
+		if (!shouldSyncFolderCanvas) continue;
+
+		// Determine child-subfolder vs session grouping inside this folder's canvas
+		const childSubfolderSet = new Set<string>();
+		for (const n of subtreeNodes) {
+			for (const pt of n.provenance) {
+				const pf = sourceFolderLabel(org, pt.chatId).folderPath;
+				if (pf !== fp && isWithinFolderPath(pf, fp)) {
+					const relChild = pf.slice(fp.length + 1).split("/")[0]!;
+					childSubfolderSet.add(`${fp}/${relChild}`);
+				}
+			}
+		}
+
+		const canvasProps: CanvasPropositionInput[] = [];
+		for (const n of subtreeNodes) {
+			let groupKey: string;
+			let groupLabel: string;
+			if (childSubfolderSet.size > 0) {
+				const matchingSub = n.provenance
+					.map((pt) => sourceFolderLabel(org, pt.chatId).folderPath)
+					.find((pf) => pf !== fp && isWithinFolderPath(pf, fp));
+				if (matchingSub) {
+					const relChild = matchingSub.slice(fp.length + 1).split("/")[0]!;
+					const directChildPath = `${fp}/${relChild}`;
+					groupKey = `sub:${directChildPath}`;
+					groupLabel = activeFoldersByPath.get(directChildPath)?.folderName || relChild;
+				} else {
+					groupKey = `direct:${fp}`;
+					groupLabel = meta.folderName;
+				}
+			} else {
+				const inFolderPt = n.provenance.find((pt) => isWithinFolderPath(sourceFolderLabel(org, pt.chatId).folderPath, fp));
+				const sid = inFolderPt?.chatId ?? birthSessionOf(n) ?? "unknown";
+				groupKey = `session:${sid}`;
+				groupLabel = labelForSourceId(sid);
+			}
+			const item = canvasPropInputForNode(n, { groupKey, groupLabel });
+			if (item) canvasProps.push(item);
+		}
+
+		const folderCanvasDoc = renderObsidianTopicGraphCanvas({
+			propositions: canvasProps,
+			chains: graph.chains,
+			positions: graphPositions,
+		});
+		if (
+			syncManagedCanvasFile({
+				lhId: canvasLhId,
+				title: `${meta.folderName} · 知识图谱白板`,
+				folderId: meta.folderId,
+				desiredRelPath: desiredCanvasRel,
+				lhMirrorPath: desiredCanvasRel,
+				document: folderCanvasDoc,
+				manifest,
+				targetDir: validated.targetDir,
+				vacatedDirs,
+				created,
+				updated,
+				skipped,
+			})
+		) {
+			manifestChanged = true;
+		}
+	}
+
+	// Sync each affected folder's `_索引.md` (sorted deepest-first or parent-first deterministically)
 	for (const fp of sortedSyncedFolders) {
 		const res = folderIndexResolutions.get(fp);
 		if (!res) continue; // not in affected refresh scope
@@ -2474,6 +2984,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			notesSources: directNotesSources,
 			atomicNotes: subtreeAtomic,
 			weakPoints: subtreeWeak,
+			canvasPath: folderCanvasRelPathByFolder.get(fp) ?? null,
 		});
 
 		const idxChanged = syncManagedNoteFile({
@@ -2500,9 +3011,53 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		if (idxChanged) manifestChanged = true;
 	}
 
-	// Clean up any vacated directories from index migrations
+	// Clean up any vacated directories from index and canvas migrations
 	for (const vacated of vacatedDirs) {
 		cleanupEmptyDirs(vacated, validated.targetDir);
+	}
+
+	// ── Tier-1 Root `00-全库知识图谱.canvas` ──────────────────────────────────
+	const distinctRootFolders = new Set<string>();
+	for (const n of atomicNodesPresentOnDisk) {
+		const birthId = birthSessionOf(n);
+		const fp = birthId ? sourceFolderLabel(org, birthId).folderPath : OBSIDIAN_UNCATEGORIZED_FOLDER;
+		distinctRootFolders.add(fp);
+	}
+	const groupRootByFolder = distinctRootFolders.size >= 2;
+	const rootCanvasProps: CanvasPropositionInput[] = [];
+	for (const n of atomicNodesPresentOnDisk) {
+		const birthId = birthSessionOf(n);
+		const fp = birthId ? sourceFolderLabel(org, birthId).folderPath : OBSIDIAN_UNCATEGORIZED_FOLDER;
+		const group = groupRootByFolder
+			? { groupKey: `folder:${fp}`, groupLabel: fp }
+			: birthId
+				? { groupKey: `session:${birthId}`, groupLabel: labelForSourceId(birthId) }
+				: { groupKey: `folder:${fp}`, groupLabel: fp };
+		const item = canvasPropInputForNode(n, group);
+		if (item) rootCanvasProps.push(item);
+	}
+	const rootCanvasDoc = renderObsidianTopicGraphCanvas({
+		propositions: rootCanvasProps,
+		chains: graph.chains,
+		positions: graphPositions,
+	});
+	if (
+		syncManagedCanvasFile({
+			lhId: "canvas:root",
+			title: "全库知识图谱白板",
+			folderId: null,
+			desiredRelPath: "00-全库知识图谱.canvas",
+			lhMirrorPath: "00-全库知识图谱.canvas",
+			document: rootCanvasDoc,
+			manifest,
+			targetDir: validated.targetDir,
+			vacatedDirs,
+			created,
+			updated,
+			skipped,
+		})
+	) {
+		manifestChanged = true;
 	}
 
 	// ── Root `00-总览索引.md` ─────────────────────────────────────────────
@@ -2609,6 +3164,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		weakPoints: rootWeakEntries,
 		coreAtomicNotes,
 		recentSessions,
+		canvasPath: "00-全库知识图谱.canvas",
 	});
 
 	if (
