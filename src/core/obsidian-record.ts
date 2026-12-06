@@ -26,7 +26,21 @@ import {
 	SEND_TO_USER_TOOL,
 	userFacingTextOf,
 } from "./native-messages.ts";
+import {
+	attachBlockId,
+	convertPaperInlineAnchors,
+	formatCollapsedCallout,
+	formatSideChatCallout,
+	normalizeObsidianLatex,
+	renderPaperBilingualMarkdown,
+	resolvePaperAssetFilename,
+	sanitizeObsidianBlockId,
+	toCalloutLines,
+	type PaperFigureAssetTarget,
+	type PaperParagraphInput,
+} from "./obsidian-format.ts";
 import { formatBilingualExcerptMarkdown, parseBilingualExcerptDetails } from "./paper-excerpt.ts";
+import { extractFigureReferences } from "./paper-figures.ts";
 import { pluginProblemById, readPluginProblemSnapshot, readPluginProblemSubmission } from "./plugin-problems.ts";
 import {
 	readPluginQuestionAnswer,
@@ -35,6 +49,15 @@ import {
 } from "./plugin-questions.ts";
 import { assembleDemoDocument, type DemoKitPayload } from "./visual-demo-assembler.ts";
 
+export {
+	attachBlockId,
+	formatCollapsedCallout,
+	formatSideChatCallout,
+	normalizeObsidianLatex,
+	sanitizeObsidianBlockId,
+	toCalloutLines,
+};
+
 export interface ObsidianWeakPoint {
 	anchorId: string;
 	label: string;
@@ -42,12 +65,25 @@ export interface ObsidianWeakPoint {
 }
 
 export interface ObsidianAssetFile {
-	kind: "image" | "visual-svg" | "demo-html";
+	kind: "image" | "visual-svg" | "demo-html" | "paper-figure" | "paper-pdf";
 	hash: string;
 	filename: string;
-	/** UTF-8 string for SVG/HTML, or base64 data for binary images. */
+	/** UTF-8 string for SVG/HTML, or base64 data for binary images/PDF. */
 	encoding: "utf8" | "base64";
 	content: string;
+}
+
+export interface LegacyPaperContext {
+	paragraphs: readonly PaperParagraphInput[];
+	translations: Readonly<Record<string, string>>;
+	bilingual: boolean;
+	figures?: readonly PaperFigureAssetTarget[];
+	figureFilenameByPath?: ReadonlyMap<string, string>;
+	decorativePaths?: ReadonlySet<string>;
+	pdfAssetFilename?: string | null;
+	pdfDisplayName?: string;
+	shownFigureKeys?: readonly string[];
+	pageCount?: number;
 }
 
 export interface RenderObsidianRecordOptions {
@@ -60,6 +96,18 @@ export interface RenderObsidianRecordOptions {
 	sideChats?: ReadonlyArray<SideChatThread>;
 	/** Whether to include the top navigation zone (tags, weak points, plan). Defaults to true. */
 	includeHeader?: boolean;
+	/** Optional heading above body blocks (`null` omits the heading). Defaults to `"## 学习记录"`. */
+	bodyHeading?: string | null;
+	/** Starting 1-based index for `^weak-N` anchors (useful when embedding multiple sub-streams in one note). */
+	weakPointStartIndex?: number;
+	/** Append section-scoped transcript sideChats whose messageId didn't match a prose block. */
+	appendUnmatchedSideChats?: boolean;
+	/** Optional map of paper relative figure paths -> filenames inside `资源/` for `show_image` fallback. */
+	figureFilenameByPath?: ReadonlyMap<string, string>;
+	/** Decorative figure relative paths to omit. */
+	decorativePaths?: ReadonlySet<string>;
+	/** Legacy single-stream paper context (bilingual source, inline anchor targets, optional PDF). */
+	paperContext?: LegacyPaperContext;
 }
 
 export interface RenderObsidianRecordResult {
@@ -69,52 +117,8 @@ export interface RenderObsidianRecordResult {
 	assets: ObsidianAssetFile[];
 }
 
-/** Normalize \(...\) and \[...\] to Obsidian native $...$ and $$...$$ while protecting fenced and inline code. */
-export function normalizeObsidianLatex(markdown: string): string {
-	const tokenPattern = /(^|\n)(`{3,}|~{3,})[^\n]*\n[\s\S]*?\n\2[ \t]*(?=\n|$)|(`+)([\s\S]*?)\3/g;
-	let result = "";
-	let lastIndex = 0;
-
-	const transformText = (segment: string): string =>
-		segment
-			.replace(/\\\[([\s\S]*?)\\\]/g, (_m, inner: string) => `$$${inner}$$`)
-			.replace(/\\\(([\s\S]*?)\\\)/g, (_m, inner: string) => `$${inner.trim()}$`);
-
-	for (const match of markdown.matchAll(tokenPattern)) {
-		const idx = match.index ?? 0;
-		if (idx > lastIndex) {
-			result += transformText(markdown.slice(lastIndex, idx));
-		}
-		result += match[0];
-		lastIndex = idx + match[0].length;
-	}
-	if (lastIndex < markdown.length) {
-		result += transformText(markdown.slice(lastIndex));
-	}
-	return result;
-}
-
-/** Produce a deterministic, Obsidian-safe block ID (alphanumeric and hyphens). */
-export function sanitizeObsidianBlockId(raw: string): string {
-	const cleaned = raw.replace(/[^A-Za-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
-	return cleaned || "block";
-}
-
 function sha256Hex(input: string | Buffer): string {
 	return createHash("sha256").update(input).digest("hex");
-}
-
-function toCalloutLines(body: string): string {
-	return body
-		.split("\n")
-		.map((line) => (line.trim() === "" ? ">" : `> ${line}`))
-		.join("\n");
-}
-
-function formatCollapsedCallout(type: string, title: string, sections: string[]): string {
-	const content = sections.filter((s) => s.trim().length > 0).join("\n\n");
-	if (!content) return "";
-	return `> [!${type}]- ${title}\n${toCalloutLines(content)}`;
 }
 
 function escapeMermaidLabel(label: string): string {
@@ -147,9 +151,13 @@ interface RecordContext {
 	deliveredSteerCalls: ReadonlySet<string>;
 	imageSnapshots: Record<string, ImageSnapshot>;
 	sideChatsByMessage: Map<string, SideChatThread[]>;
+	transcriptSideChats: SideChatThread[];
 	usedSideChatIds: Set<string>;
 	weakPoints: ObsidianWeakPoint[];
+	weakPointNextIndex: number;
 	assetsByFilename: Map<string, ObsidianAssetFile>;
+	figureFilenameByPath?: ReadonlyMap<string, string>;
+	decorativePaths?: ReadonlySet<string>;
 	resolveDemoKits?: (kits: readonly DemoKitId[]) => Partial<Record<DemoKitId, DemoKitPayload>>;
 }
 
@@ -157,7 +165,10 @@ function buildRecordContext(
 	chat: Pick<ChatRecord, "imageSnapshots">,
 	messages: ReadonlyArray<LhMessage>,
 	sideChats: ReadonlyArray<SideChatThread>,
-	resolveDemoKits?: RenderObsidianRecordOptions["resolveDemoKits"],
+	options: Pick<
+		RenderObsidianRecordOptions,
+		"resolveDemoKits" | "weakPointStartIndex" | "figureFilenameByPath" | "decorativePaths"
+	>,
 ): RecordContext {
 	const calls = new Map<string, CallLookupEntry>();
 	const deliveredSteerCalls = new Set<string>();
@@ -182,8 +193,11 @@ function buildRecordContext(
 	}
 
 	const sideChatsByMessage = new Map<string, SideChatThread[]>();
+	const transcriptSideChats: SideChatThread[] = [];
 	for (const thread of sideChats) {
 		if (!thread.messages || thread.messages.length === 0) continue;
+		if (thread.anchor.sourceType === "paper") continue;
+		transcriptSideChats.push(thread);
 		const key = thread.anchor.messageId;
 		const list = sideChatsByMessage.get(key) ?? [];
 		list.push(thread);
@@ -197,15 +211,19 @@ function buildRecordContext(
 		deliveredSteerCalls,
 		imageSnapshots: chat.imageSnapshots ?? {},
 		sideChatsByMessage,
+		transcriptSideChats,
 		usedSideChatIds: new Set(),
 		weakPoints: [],
+		weakPointNextIndex: Math.max(1, options.weakPointStartIndex ?? 1),
 		assetsByFilename: new Map(),
-		resolveDemoKits,
+		figureFilenameByPath: options.figureFilenameByPath,
+		decorativePaths: options.decorativePaths,
+		resolveDemoKits: options.resolveDemoKits,
 	};
 }
 
 function registerWeakPoint(ctx: RecordContext, label: string, reason: string): string {
-	const idx = ctx.weakPoints.length + 1;
+	const idx = ctx.weakPointNextIndex++;
 	const anchorId = `weak-${idx}`;
 	const cleanLabel = label.replace(/\s+/g, " ").trim().slice(0, 60);
 	ctx.weakPoints.push({
@@ -218,40 +236,6 @@ function registerWeakPoint(ctx: RecordContext, label: string, reason: string): s
 
 function formatWeakPointMarker(anchorId: string, reason: string): string {
 	return `**薄弱点（${reason}）** #lh/薄弱点 ^${anchorId}`;
-}
-
-function formatSideChatCallout(thread: SideChatThread): string {
-	const firstUser = thread.messages.find((m) => m.role === "user");
-	const rawSummary = firstUser?.text?.replace(/\s+/g, " ").trim() || "侧边追问";
-	const summary = rawSummary.length > 50 ? `${rawSummary.slice(0, 47).trimEnd()}...` : rawSummary;
-
-	const lines: string[] = [];
-	if (thread.anchor.blockText?.trim()) {
-		lines.push(`> **锚定段落：** ${normalizeObsidianLatex(thread.anchor.blockText.trim()).replace(/\n/g, "\n> ")}`);
-	}
-	for (const msg of thread.messages) {
-		if (msg.role === "user") {
-			if (Array.isArray(msg.quotes) && msg.quotes.length > 0) {
-				for (const q of msg.quotes) {
-					lines.push(`> **引用：** ${normalizeObsidianLatex(q.trim()).replace(/\n/g, "\n> ")}`);
-				}
-			}
-			lines.push(`**追问：** ${normalizeObsidianLatex(citationsToReadableText(msg.text).trim())}`);
-		} else {
-			lines.push(`**解答：** ${normalizeObsidianLatex(citationsToReadableText(msg.text).trim())}`);
-		}
-	}
-	return formatCollapsedCallout("note", `侧边追问：${summary}`, lines);
-}
-
-function attachBlockId(block: string, blockId: string): string {
-	const trimmed = block.trimEnd();
-	if (!trimmed) return `^${blockId}`;
-	const lastLine = trimmed.split("\n").at(-1) ?? "";
-	if (lastLine.startsWith("```") || lastLine.startsWith("~~~") || lastLine.startsWith(">")) {
-		return `${trimmed}\n\n^${blockId}`;
-	}
-	return `${trimmed} ^${blockId}`;
 }
 
 function resolveQuizCorrectLabel(callArgs: Record<string, unknown> | undefined): string | undefined {
@@ -672,6 +656,19 @@ function renderToolResultBlock(ctx: RecordContext, result: ToolResultMessage): s
 					? callArgs.path.trim()
 					: "";
 		if (imgPath) {
+			const mapped = resolvePaperAssetFilename(
+				imgPath,
+				ctx.figureFilenameByPath,
+				ctx.decorativePaths,
+			);
+			if (mapped.kind === "decorative") {
+				return null;
+			}
+			if (mapped.kind === "asset") {
+				const lines = [`### 论文图表`, `![[资源/${mapped.filename}]]`];
+				if (caption) lines.push(`*${normalizeObsidianLatex(caption)}*`);
+				return lines.join("\n\n");
+			}
 			return `### 学习者图片\n\n![${caption ?? "图片"}](${imgPath})`;
 		}
 	}
@@ -806,18 +803,48 @@ function renderMessageBlock(ctx: RecordContext, message: LhMessage): string | nu
 	return null;
 }
 
+export function extractShownFigureKeysFromMessages(messages: ReadonlyArray<LhMessage>): string[] {
+	const keys = new Set<string>();
+	for (const message of messages) {
+		if (message.role !== "toolResult") continue;
+		const result = message as ToolResultMessage;
+		if (result.isError || result.toolName !== "show_image") continue;
+		const details = result.details as { path?: unknown; caption?: unknown } | undefined;
+		for (const source of [details?.caption, details?.path]) {
+			if (typeof source !== "string" || !source.trim()) continue;
+			for (const ref of extractFigureReferences(source)) {
+				for (const key of ref.keys) keys.add(key);
+			}
+		}
+	}
+	return Array.from(keys);
+}
+
 export function renderObsidianLearningRecord(
 	chat: ChatRecord,
 	options: RenderObsidianRecordOptions = {},
 ): RenderObsidianRecordResult {
 	const messages = options.messages ?? chat.messages;
 	const sideChats = options.sideChats ?? chat.sideChats ?? [];
-	const ctx = buildRecordContext(chat, messages, sideChats, options.resolveDemoKits);
+	const paperCtx = options.paperContext;
+	const ctx = buildRecordContext(chat, messages, sideChats, {
+		resolveDemoKits: options.resolveDemoKits,
+		weakPointStartIndex: options.weakPointStartIndex,
+		figureFilenameByPath: options.figureFilenameByPath ?? paperCtx?.figureFilenameByPath,
+		decorativePaths: options.decorativePaths ?? paperCtx?.decorativePaths,
+	});
 
 	const bodyBlocks: string[] = [];
 	for (const message of messages) {
 		const block = renderMessageBlock(ctx, message);
 		if (block) bodyBlocks.push(block);
+	}
+
+	if (options.appendUnmatchedSideChats) {
+		const leftover = ctx.transcriptSideChats.filter((sc) => !ctx.usedSideChatIds.has(sc.id));
+		for (const sc of leftover) {
+			bodyBlocks.push(formatSideChatCallout(sc));
+		}
 	}
 
 	const kind: ChatKind = chat.kind ?? "teach";
@@ -836,6 +863,26 @@ export function renderObsidianLearningRecord(
 		sections.push(`# ${title}`);
 		sections.push(tags.map((t) => `#${t}`).join(" "));
 
+		if (kind === "paper" && chat.paper && paperCtx) {
+			const metaLines: string[] = [];
+			if (chat.paper.source.label) metaLines.push(`- **主论文来源：** ${chat.paper.source.label}`);
+			const pageCount = paperCtx.pageCount ?? chat.paper.artifacts?.pageCount;
+			if (pageCount || paperCtx.paragraphs.length > 0) {
+				const parts: string[] = [];
+				if (pageCount) parts.push(`${pageCount} 页`);
+				if (paperCtx.paragraphs.length > 0) parts.push(`${paperCtx.paragraphs.length} 段`);
+				metaLines.push(`- **文档规模：** ${parts.join(" · ")}`);
+			}
+			if (paperCtx.pdfAssetFilename) {
+				const displayName = paperCtx.pdfDisplayName || chat.paper.source.label || "论文原件.pdf";
+				metaLines.push(`- **归档原件 PDF：** [[资源/${paperCtx.pdfAssetFilename}|${displayName}]]`);
+				metaLines.push("", `> [!note]- 预览归档原件 PDF\n> ![[资源/${paperCtx.pdfAssetFilename}]]`);
+			}
+			if (metaLines.length > 0) {
+				sections.push(`## 论文元信息\n\n${metaLines.join("\n")}`);
+			}
+		}
+
 		if (ctx.weakPoints.length > 0) {
 			const weakLines = ctx.weakPoints.map(
 				(w) => `- [[#^${w.anchorId}|${w.reason}：${w.label}]]`,
@@ -848,10 +895,41 @@ export function renderObsidianLearningRecord(
 		}
 	}
 
-	if (bodyBlocks.length > 0) {
-		sections.push(`## 学习记录\n\n${bodyBlocks.join("\n\n")}`);
-	} else {
-		sections.push(`## 学习记录\n\n（暂无学习记录）`);
+	const hasEmbeddedBilingual =
+		kind === "paper" &&
+		Boolean(paperCtx) &&
+		(paperCtx!.paragraphs.length > 0 || sideChats.some((sc) => sc.anchor.sourceType === "paper" && sc.messages.length > 0));
+
+	let rawBodyContent = bodyBlocks.length > 0 ? bodyBlocks.join("\n\n") : "（暂无学习记录）";
+	if (kind === "paper" && paperCtx) {
+		const shownKeys = paperCtx.shownFigureKeys ?? extractShownFigureKeysFromMessages(messages);
+		rawBodyContent = convertPaperInlineAnchors(rawBodyContent, {
+			bilingualNotePath: paperCtx.paragraphs.length > 0 ? "" : null,
+			paragraphCount: paperCtx.paragraphs.length,
+			figures: paperCtx.figures,
+			shownFigureKeys: shownKeys,
+		});
+	}
+
+	const bodyHeading = options.bodyHeading === undefined ? "## 学习记录" : options.bodyHeading;
+	if (bodyHeading) {
+		sections.push(`${bodyHeading}\n\n${rawBodyContent}`);
+	} else if (bodyBlocks.length > 0) {
+		sections.push(rawBodyContent);
+	}
+
+	if (hasEmbeddedBilingual && paperCtx) {
+		const bilingualRes = renderPaperBilingualMarkdown({
+			title,
+			paragraphs: paperCtx.paragraphs,
+			translations: paperCtx.translations,
+			bilingual: paperCtx.bilingual,
+			sideChats,
+			figureFilenameByPath: paperCtx.figureFilenameByPath,
+			decorativePaths: paperCtx.decorativePaths,
+			embedInSingleNote: true,
+		});
+		sections.push(`## 原文与双语对照\n\n${bilingualRes.markdown}`);
 	}
 
 	return {

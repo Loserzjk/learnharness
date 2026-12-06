@@ -600,6 +600,61 @@ describe("Obsidian autoSync settings (Ticket 03)", () => {
 	});
 });
 
+describe("Obsidian includePaperPdf settings (Ticket 05)", () => {
+	it("defaults includePaperPdf to false, sanitizes invalid values, and persists via PUT /api/settings/obsidian", async () => {
+		const resolved = resolveSettings(sanitizeUserSettings({ version: 1 }));
+		assert.equal(resolved.obsidian.includePaperPdf, false);
+
+		const sanitized = sanitizeUserSettings({
+			version: CURRENT_SETTINGS_VERSION,
+			obsidian: { vaultPath: TMP_VAULT, rootFolder: "LearnHarness", includePaperPdf: true },
+		});
+		assert.equal(sanitized?.obsidian?.includePaperPdf, true);
+
+		const bad = sanitizeUserSettings({
+			version: CURRENT_SETTINGS_VERSION,
+			obsidian: { vaultPath: TMP_VAULT, includePaperPdf: "yes" as unknown as boolean },
+		});
+		assert.equal(bad?.obsidian?.includePaperPdf, undefined);
+
+		const { PUT } = await import("../app/api/settings/[section]/route.ts");
+		const { GET } = await import("../app/api/settings/route.ts");
+		const badRes = await PUT(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: TMP_VAULT, includePaperPdf: "true" }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+		assert.equal(badRes.status, 400);
+
+		const okRes = await PUT(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: TMP_VAULT, rootFolder: "LearnHarness", includePaperPdf: true }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+		assert.equal(okRes.status, 200);
+
+		const getRes = await GET();
+		const json = (await getRes.json()) as { settings: { obsidian?: { includePaperPdf?: boolean } } };
+		assert.equal(json.settings.obsidian?.includePaperPdf, true);
+
+		// Reset back to false
+		await PUT(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: TMP_VAULT, rootFolder: "LearnHarness", includePaperPdf: false }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+	});
+});
+
 describe("Obsidian dual-side move tracking, unmanaged preservation & collision avoidance (Ticket 03)", () => {
 	it("migrates folders/chats on LearnHarness changes, preserves unmanaged files, cleans empty dirs, respects Obsidian-side moves, and avoids collisions", async () => {
 		const { stores } = await import("../src/server/stores.ts");
@@ -959,5 +1014,462 @@ describe("Obsidian non-destructive archival, scoped sync & autoSync trigger (Tic
 
 		assert.ok(fs.existsSync(notePath), "autoSync=true writes single-chat note");
 		assert.ok(fs.readFileSync(notePath, "utf-8").includes("第一轮内容。"));
+	});
+});
+
+describe("Obsidian Paper Deep-Reading split export, bilingual ^pN, PDF toggle & folder migration (Ticket 05)", () => {
+	it("exports sectioned paper subfolder, skips empty sections, keeps archived/appendix, embeds ^pN & sideChats, deduplicates figures, honors includePaperPdf off/on, and migrates whole subfolder", async () => {
+		const { stores } = await import("../src/server/stores.ts");
+		const { PUT: putSettings } = await import("../app/api/settings/[section]/route.ts");
+		const { POST: syncPost } = await import("../app/api/obsidian/sync/route.ts");
+
+		const vaultDir = path.join(TMP_ROOT, "vault-paper-e2e");
+		fs.mkdirSync(vaultDir, { recursive: true });
+		await putSettings(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: vaultDir, rootFolder: "LearnHarness", autoSync: false, includePaperPdf: false }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+
+		// Create a realistic MinerU parse archive in TMP_ROOT
+		const paperArchiveDir = path.join(TMP_ROOT, "mineru-paper-1");
+		const imagesDir = path.join(paperArchiveDir, "images");
+		fs.mkdirSync(imagesDir, { recursive: true });
+
+		const fig1Bytes = Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+			"base64",
+		);
+		const logoBytes = Buffer.from("fake-decorative-logo-png");
+		fs.writeFileSync(path.join(imagesDir, "fig1.png"), fig1Bytes);
+		// Duplicate byte content under another filename to verify hash deduplication
+		fs.writeFileSync(path.join(imagesDir, "fig1_dup.png"), fig1Bytes);
+		fs.writeFileSync(path.join(imagesDir, "logo.png"), logoBytes);
+
+		const pdfPath = path.join(paperArchiveDir, "original.pdf");
+		const pdfBytes = Buffer.from("%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n", "utf-8");
+		fs.writeFileSync(pdfPath, pdfBytes);
+
+		const mdPath = path.join(paperArchiveDir, "markdown.md");
+		fs.writeFileSync(
+			mdPath,
+			[
+				"# Attention Paper",
+				"",
+				"Self-attention replaces recurrence with constant path length.",
+				"",
+				"![Fig. 1](images/fig1.png)",
+				"",
+				"Fig. 1: Transformer architecture overview.",
+				"",
+				"![](images/fig1_dup.png)",
+				"",
+				"![](images/logo.png)",
+			].join("\n"),
+			"utf-8",
+		);
+		const pagesJsonPath = path.join(paperArchiveDir, "pages.json");
+		fs.writeFileSync(
+			pagesJsonPath,
+			JSON.stringify({
+				pages: [
+					{
+						page: 1,
+						markdown: "# Attention Paper\n\nSelf-attention replaces recurrence with constant path length.\n\n![Fig. 1](images/fig1.png)\n\nFig. 1: Transformer architecture overview.",
+						textLength: 100,
+						imageCount: 1,
+						mathDensity: 0,
+						images: ["images/fig1.png"],
+					},
+					{
+						page: 2,
+						markdown: "![](images/fig1_dup.png)\n\n![](images/logo.png)",
+						textLength: 10,
+						imageCount: 2,
+						mathDensity: 0,
+						images: ["images/fig1_dup.png", "images/logo.png"],
+					},
+				],
+			}),
+			"utf-8",
+		);
+
+		const now = "2026-12-06T00:00:00.000Z";
+		const assistantBase = {
+			role: "assistant" as const,
+			api: "openai-responses" as const,
+			provider: "openai",
+			model: "gpt-4o",
+			usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop" as const,
+			timestamp: 1000,
+		};
+
+		const paperChat = stores.chatStore.createChat("Transformer 精读", "paper", {
+			source: { kind: "mineru-dir", sourcePath: paperArchiveDir, label: "attention.pdf" },
+			status: "ready",
+			sectionMode: "threads",
+			activeSectionId: "sec-intro",
+			artifacts: {
+				markdownPath: mdPath,
+				pagesJsonPath,
+				imagesDir,
+				pdfPath,
+				pageCount: 2,
+				title: "Attention Paper",
+			},
+			figureIndex: {
+				version: 1,
+				updatedAt: now,
+				pages: {},
+				entries: {
+					"images/fig1.png": {
+						id: "fig_1",
+						page: 1,
+						path: "images/fig1.png",
+						category: "figure",
+						label: "Fig. 1",
+						primaryKey: "fig:1",
+						keys: ["fig:1"],
+						summary: "Transformer architecture",
+						status: "verified",
+						source: "manual",
+					},
+					"images/logo.png": {
+						id: "fig_logo",
+						page: 2,
+						path: "images/logo.png",
+						category: "decorative",
+						keys: [],
+						summary: "journal badge",
+						status: "verified",
+						source: "manual",
+					},
+				},
+			},
+			outline: {
+				version: 1,
+				sections: [
+					{ id: "sec-intro", title: "1 Introduction", depth: 1, pageStart: 1, pageEnd: 1, source: "body" },
+					{ id: "sec-empty", title: "2 Background", depth: 1, pageStart: 1, pageEnd: 2, source: "body" },
+					{ id: "app-proof", title: "A Appendix Proof", depth: 1, pageStart: 2, pageEnd: 2, source: "appendix" },
+				],
+			},
+			translations: {
+				p2: "自注意力机制用常数路径长度取代了循环结构。",
+			},
+			sections: {
+				overview: {
+					sectionId: "overview",
+					updatedAt: now,
+					messages: [
+						{ ...assistantBase, id: "m-ov", content: [{ type: "text", text: "全篇导览参见 [¶2] 与 [Fig. 1]。" }] },
+					],
+				},
+				"sec-intro": {
+					sectionId: "sec-intro",
+					updatedAt: now,
+					messages: [
+						{
+							...assistantBase,
+							id: "m-intro",
+							content: [
+								{ type: "text", text: "引言强调并行性 [¶2]，架构如图所示 [Fig. 1]。" },
+								{
+									type: "toolCall",
+									id: "q_paper_1",
+									name: "quiz",
+									arguments: {
+										type: "check",
+										sectionId: "sec-intro",
+										question: "为什么放弃 RNN？",
+										correctAnswer: "序列依赖阻碍并行化。",
+									},
+								},
+							],
+						},
+						{
+							id: "r_paper_1",
+							role: "toolResult",
+							toolCallId: "q_paper_1",
+							toolName: "quiz",
+							isError: false,
+							timestamp: 1001,
+							content: [{ type: "text", text: "Dont know" }],
+							details: { questionText: "为什么放弃 RNN？", dontKnow: true },
+						},
+					],
+				},
+				"sec-empty": {
+					sectionId: "sec-empty",
+					updatedAt: now,
+					messages: [],
+				},
+				"app-proof": {
+					sectionId: "app-proof",
+					updatedAt: now,
+					messages: [
+						{ ...assistantBase, id: "m-app", content: [{ type: "text", text: "附录补充推导。" }] },
+					],
+				},
+				"sec-archived": {
+					sectionId: "sec-archived",
+					title: "Old Section",
+					archived: true,
+					updatedAt: now,
+					messages: [
+						{ ...assistantBase, id: "m-arch", content: [{ type: "text", text: "已归档分节讲解内容。" }] },
+					],
+				},
+				synthesis: {
+					sectionId: "synthesis",
+					updatedAt: now,
+					messages: [
+						{ ...assistantBase, id: "m-syn", content: [{ type: "text", text: "全篇核心在于全局注意力交互。" }] },
+					],
+				},
+			},
+		});
+
+		stores.chatStore.updateSideChats(paperChat.id, () => [
+			{
+				id: "sc-paper-p2",
+				open: false,
+				createdAt: now,
+				anchor: {
+					messageId: "paper_p2",
+					partId: "paper_p2-t0",
+					blockIndex: 0,
+					blockText: "Self-attention replaces recurrence with constant path length.",
+					sourceType: "paper",
+					paragraphId: "p2",
+					paragraphIndex: 2,
+					page: 1,
+				},
+				messages: [
+					{ id: "pu1", role: "user", text: "什么是 constant path length？", at: now },
+					{ id: "pa1", role: "assistant", text: "任意两 token 之间交互步数为 $O(1)$。", at: now },
+				],
+			},
+			{
+				id: "sc-sec-intro",
+				sectionId: "sec-intro",
+				open: false,
+				createdAt: now,
+				anchor: {
+					messageId: "m-intro",
+					partId: "m-intro-t0",
+					blockIndex: 0,
+					blockText: "引言强调并行性 [¶2]",
+				},
+				messages: [
+					{ id: "su1", role: "user", text: "这里并行指训练还是推理？", at: now },
+					{ id: "sa1", role: "assistant", text: "训练阶段可对整个序列并行计算注意力。", at: now },
+				],
+			},
+		]);
+
+		stores.sourceOrganizationStore.write({
+			version: 1,
+			folders: [
+				{ id: "f-ai", name: "人工智能", parentId: null, createdAt: now },
+				{ id: "f-nlp", name: "NLP", parentId: "f-ai", createdAt: now },
+				{ id: "f-done", name: "已精读", parentId: null, createdAt: now },
+			],
+			placements: {
+				[paperChat.id]: { folderId: "f-nlp" },
+			},
+		});
+
+		// 1. First sync (includePaperPdf = false)
+		const res1 = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "chat", targetId: paperChat.id }),
+			}),
+		);
+		assert.equal(res1.status, 200);
+
+		const targetRoot = path.join(vaultDir, "LearnHarness");
+		const paperDir = path.join(targetRoot, "人工智能", "NLP", "Transformer 精读");
+		const overviewPath = path.join(paperDir, "00-论文总览.md");
+		const introPath = path.join(paperDir, "01-1 Introduction.md");
+		const appendixPath = path.join(paperDir, "02-A Appendix Proof.md");
+		const archivedSecPath = path.join(paperDir, "03-已归档-Old Section.md");
+		const bilingualPath = path.join(paperDir, "原文与双语对照.md");
+
+		assert.ok(fs.existsSync(overviewPath));
+		assert.ok(fs.existsSync(introPath));
+		assert.ok(fs.existsSync(appendixPath));
+		assert.ok(fs.existsSync(archivedSecPath));
+		assert.ok(fs.existsSync(bilingualPath));
+		// Empty section must be skipped
+		const paperDirFiles = fs.readdirSync(paperDir);
+		assert.ok(!paperDirFiles.some((f) => f.includes("Background")), "empty section must not generate file");
+
+		const overviewText = fs.readFileSync(overviewPath, "utf-8");
+		assert.ok(overviewText.includes("lh/论文精读"));
+		assert.ok(overviewText.includes("lh/薄弱点"));
+		assert.ok(overviewText.includes("[[人工智能/NLP/Transformer 精读/01-1 Introduction|1 Introduction]]"));
+		assert.ok(overviewText.includes("2 Background（未展开）"));
+		assert.ok(overviewText.includes("[[人工智能/NLP/Transformer 精读/02-A Appendix Proof|A Appendix Proof]]"));
+		assert.ok(overviewText.includes("[[人工智能/NLP/Transformer 精读/03-已归档-Old Section|Old Section]]"));
+		assert.ok(overviewText.includes("## 全篇鸟瞰"));
+		assert.ok(overviewText.includes("## 收尾复盘"));
+		assert.ok(overviewText.includes("[[人工智能/NLP/Transformer 精读/01-1 Introduction#^weak-1|"));
+		assert.ok(!overviewText.includes("归档原件 PDF"), "PDF link must NOT appear when includePaperPdf is false");
+		assert.ok(!/\[\[资源\/[^|\]]+\.pdf/i.test(overviewText), "PDF resource link must NOT appear when includePaperPdf is false");
+
+		const introText = fs.readFileSync(introPath, "utf-8");
+		assert.ok(introText.includes("[[人工智能/NLP/Transformer 精读/原文与双语对照#^p2|¶2]]"));
+		assert.ok(introText.includes("[[资源/paper-fig-"));
+		assert.ok(introText.includes("> [!note]- 侧边追问：这里并行指训练还是推理？"));
+		assert.ok(!introText.includes("什么是 constant path length"));
+
+		const bilingualText = fs.readFileSync(bilingualPath, "utf-8");
+		assert.ok(bilingualText.includes("^p2"));
+		assert.ok(bilingualText.includes("自注意力机制用常数路径长度取代了循环结构。"));
+		assert.ok(bilingualText.includes("> [!note]- 侧边追问：什么是 constant path length？"));
+		assert.ok(!bilingualText.includes("logo.png"));
+
+		const assetsDir = path.join(targetRoot, "资源");
+		const assetFiles1 = fs.readdirSync(assetsDir);
+		const figFiles = assetFiles1.filter((f) => f.startsWith("paper-fig-"));
+		assert.equal(figFiles.length, 1, "duplicate fig1.png & fig1_dup.png must deduplicate to 1 file and decorative logo must be excluded");
+		assert.equal(assetFiles1.filter((f) => f.endsWith(".pdf")).length, 0, "PDF must NOT be copied when includePaperPdf=false");
+
+		// 2. Enable includePaperPdf and re-sync -> PDF copied and linked in 00-论文总览.md
+		await putSettings(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: vaultDir, rootFolder: "LearnHarness", autoSync: false, includePaperPdf: true }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+
+		// Also add personal note in introPath & an unmanaged user file in paperDir
+		fs.writeFileSync(
+			introPath,
+			fs.readFileSync(introPath, "utf-8").replace("## 我的笔记", "## 我的笔记\n\n我对引言部分的个人批注"),
+			"utf-8",
+		);
+		const userDraft = path.join(paperDir, "我的阅读想法.txt");
+		fs.writeFileSync(userDraft, "custom user file inside paper subfolder", "utf-8");
+
+		const res2 = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "chat", targetId: paperChat.id }),
+			}),
+		);
+		assert.equal(res2.status, 200);
+
+		const pdfAssets = fs.readdirSync(assetsDir).filter((f) => f.endsWith(".pdf"));
+		assert.equal(pdfAssets.length, 1, "PDF should be copied when includePaperPdf=true");
+		assert.ok(fs.readFileSync(overviewPath, "utf-8").includes(`[[资源/${pdfAssets[0]}|`));
+
+		// 3. Move paper to another LearnHarness folder ("已精读") -> whole paper subfolder migrates, preserving personal notes & unmanaged file
+		const curOrg = stores.sourceOrganizationStore.read();
+		stores.sourceOrganizationStore.write({
+			...curOrg,
+			placements: { [paperChat.id]: { folderId: "f-done" } },
+		});
+
+		const res3 = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all" }),
+			}),
+		);
+		assert.equal(res3.status, 200);
+		const report3 = (await res3.json()) as { archived: Array<{ lhId: string }> };
+		assert.equal(report3.archived.length, 0, "active sectioned paper sub-notes must NOT be falsely marked archived");
+
+		const movedPaperDir = path.join(targetRoot, "已精读", "Transformer 精读");
+		assert.ok(fs.existsSync(path.join(movedPaperDir, "00-论文总览.md")));
+		assert.ok(fs.existsSync(path.join(movedPaperDir, "01-1 Introduction.md")));
+		assert.ok(fs.existsSync(path.join(movedPaperDir, "02-A Appendix Proof.md")));
+		assert.ok(fs.existsSync(path.join(movedPaperDir, "03-已归档-Old Section.md")));
+		assert.ok(fs.existsSync(path.join(movedPaperDir, "原文与双语对照.md")));
+
+		assert.ok(!fs.existsSync(overviewPath), "old managed overview file removed after migration");
+		assert.ok(!fs.existsSync(introPath), "old managed section file removed after migration");
+		assert.equal(fs.readFileSync(userDraft, "utf-8"), "custom user file inside paper subfolder", "unmanaged user file must stay untouched");
+
+		const movedIntro = fs.readFileSync(path.join(movedPaperDir, "01-1 Introduction.md"), "utf-8");
+		assert.ok(movedIntro.includes("我对引言部分的个人批注"), "user personal notes preserved across migration");
+		assert.ok(movedIntro.includes("[[已精读/Transformer 精读/原文与双语对照#^p2|¶2]]"), "wikilinks updated to migrated folder");
+
+		// 4. Legacy single-stream paper compatibility in same archive
+		await putSettings(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: vaultDir, rootFolder: "LearnHarness", autoSync: false, includePaperPdf: false }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+
+		const legacyPaper = stores.chatStore.createChat("旧版单流论文精读", "paper", {
+			source: { kind: "mineru-dir", sourcePath: paperArchiveDir, label: "attention.pdf" },
+			status: "ready",
+			artifacts: {
+				markdownPath: mdPath,
+				pagesJsonPath,
+				imagesDir,
+				pdfPath,
+				pageCount: 2,
+				title: "Attention Paper",
+			},
+			translations: { p2: "旧版单流翻译。" },
+		});
+		stores.chatStore.saveMessages(legacyPaper.id, [
+			{
+				...assistantBase,
+				id: "m-legacy-paper",
+				content: [{ type: "text", text: "单流精读讨论了 [¶2] 与 [Fig. 1]。" }],
+			},
+		]);
+
+		const res4 = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "chat", targetId: legacyPaper.id }),
+			}),
+		);
+		assert.equal(res4.status, 200);
+
+		const legacyNotePath = path.join(targetRoot, "未分类", "旧版单流论文精读.md");
+		assert.ok(fs.existsSync(legacyNotePath), "legacy single-stream paper exports as single note");
+		const legacyText = fs.readFileSync(legacyNotePath, "utf-8");
+		assert.ok(legacyText.includes("[[#^p2|¶2]]"));
+		assert.ok(legacyText.includes("[[资源/paper-fig-"));
+		assert.ok(legacyText.includes("## 原文与双语对照"));
+		assert.ok(legacyText.includes("旧版单流翻译。"));
+
+		// 5. Deleting sectioned paper chat triggers non-destructive archival across all paper sub-notes
+		stores.chatStore.deleteChat(paperChat.id);
+		const res5 = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all" }),
+			}),
+		);
+		assert.equal(res5.status, 200);
+		const report5 = (await res5.json()) as { archived: Array<{ lhId: string; relativePath: string }> };
+		assert.ok(report5.archived.some((a) => a.lhId === `chat:${paperChat.id}`));
+		assert.ok(report5.archived.some((a) => a.lhId === `chat:${paperChat.id}:sec:sec-intro`));
+		assert.ok(report5.archived.some((a) => a.lhId === `chat:${paperChat.id}:bilingual`));
+		assert.ok(fs.existsSync(path.join(movedPaperDir, "00-论文总览.md")));
+		assert.ok(fs.readFileSync(path.join(movedPaperDir, "01-1 Introduction.md"), "utf-8").includes("lh_archived: true"));
 	});
 });

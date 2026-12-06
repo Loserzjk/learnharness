@@ -530,7 +530,7 @@ export interface CompactionSettings {
 	includeReasoning?: boolean;
 }
 
-/** Obsidian 同步库设置（delta 段）：本地 Vault 根目录、托管子目录名与自动增量同步开关。 */
+/** Obsidian 同步库设置（delta 段）：本地 Vault 根目录、托管子目录名、自动增量同步开关与归档原件 PDF 开关。 */
 export interface ObsidianSettings {
 	/** 本地 Obsidian Vault 根目录路径；空或缺失表示尚未配置。 */
 	vaultPath?: string;
@@ -538,6 +538,8 @@ export interface ObsidianSettings {
 	rootFolder?: string;
 	/** 是否在会话回合或知识提取沉淀后自动执行单会话增量同步；默认关闭。 */
 	autoSync?: boolean;
+	/** 同步论文精读时是否一并将解析档案中的归档原件 PDF 复制到「资源」目录；默认关闭。 */
+	includePaperPdf?: boolean;
 }
 
 /** THE record. Every section optional (delta); unknown top-level keys are
@@ -616,7 +618,7 @@ export const FACTORY_SETTINGS: FactorySettings = {
 	},
 	graph: { enabled: true, rendering: true, extractionChunkTokens: 4096 },
 	compaction: { thresholdTokens: 150_000, includeReasoning: false },
-	obsidian: { vaultPath: "", rootFolder: "LearnHarness", autoSync: false },
+	obsidian: { vaultPath: "", rootFolder: "LearnHarness", autoSync: false, includePaperPdf: false },
 };
 
 /** The chunk budget's validated floor (GraphSettings.extractionChunkTokens
@@ -956,6 +958,9 @@ function sanitizeObsidian(raw: Record<string, unknown>): ObsidianSettings {
 	}
 	if (typeof raw.autoSync === "boolean") {
 		out.autoSync = raw.autoSync;
+	}
+	if (typeof raw.includePaperPdf === "boolean") {
+		out.includePaperPdf = raw.includePaperPdf;
 	}
 	return out;
 }

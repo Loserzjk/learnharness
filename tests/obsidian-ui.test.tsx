@@ -219,6 +219,39 @@ describe("Obsidian UI: ObsidianSection & ObsidianSyncControl (Ticket 02)", () =>
 		host.remove();
 	});
 
+	it("ObsidianSection: renders default-off includePaperPdf toggle and persists changes (Ticket 05)", async () => {
+		const { ObsidianSection } = await import("../components/settings/obsidian-section.tsx");
+		const saved: unknown[] = [];
+		const host = document.createElement("div");
+		document.body.append(host);
+		const root = createRoot(host);
+
+		await act(async () => {
+			root.render(
+				<ObsidianSection
+					obsidian={{ vaultPath: "/tmp/vault", rootFolder: "LearnHarness", autoSync: false }}
+					onSectionChange={async (_section, value) => {
+						saved.push(value);
+						return true;
+					}}
+				/>,
+			);
+		});
+
+		const pdfToggle = host.querySelector('[data-testid="toggle-obsidian-include-paper-pdf"]') as HTMLButtonElement;
+		assert.ok(pdfToggle, "includePaperPdf toggle should render");
+		assert.equal(pdfToggle.getAttribute("aria-checked"), "false", "includePaperPdf defaults to false");
+
+		await act(async () => {
+			pdfToggle.click();
+		});
+		assert.equal(pdfToggle.getAttribute("aria-checked"), "true");
+		assert.ok(saved.some((s) => (s as { includePaperPdf?: boolean }).includePaperPdf === true));
+
+		await act(async () => root.unmount());
+		host.remove();
+	});
+
 	it("SessionExportMenu: provides both single-session Obsidian sync and pure Markdown download (Ticket 03)", async () => {
 		const { SessionExportMenu } = await import("../components/obsidian-sync-control.tsx");
 		const calls: Array<{ url: string; body: unknown }> = [];
