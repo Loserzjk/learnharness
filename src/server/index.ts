@@ -84,3 +84,5 @@ export { customProviderGet, customProviderMutation } from "./custom-provider-htt
 
 export { codexCliInstallationResponse, codexCliStatusResponse, codexCliSettingsChanged, readCodexCliStatus } from "./codex-cli.ts";
 export { listOfflineKits, resolveOfflineKitBundles } from "../visual-engine/kits.ts";
+export * from "./obsidian-vault.ts";
+export * from "./obsidian-sync.ts";
