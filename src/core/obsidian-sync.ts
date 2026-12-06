@@ -29,6 +29,7 @@ export interface ObsidianSyncReport {
 	updated: ObsidianSyncItem[];
 	skipped: ObsidianSyncItem[];
 	conflicts: ObsidianSyncConflict[];
+	archived: ObsidianSyncItem[];
 	syncedAt: string;
 }
 
@@ -237,4 +238,39 @@ export function composeObsidianNote(input: ComposeObsidianNoteInput): string {
 		`${OBSIDIAN_MANAGED_END}` +
 		`${afterManaged}`
 	);
+}
+
+/** 非破坏性归档标记：仅更新 YAML Frontmatter 归档字段与标签，完整保留托管区与个人批注区。 */
+export function markObsidianNoteArchived(rawContent: string, archivedAt: string): string {
+	const parsed = parseObsidianMarkdown(rawContent);
+	const merged: Record<string, unknown> = { ...parsed.frontmatter };
+	merged.lh_archived = true;
+	merged.lh_archived_at = archivedAt;
+	const mergedTags = Array.from(new Set([...toStringArray(merged.tags), "lh/已归档"]));
+	merged.tags = mergedTags;
+
+	const yamlLines: string[] = ["---"];
+	for (const [key, value] of Object.entries(merged)) {
+		if (Array.isArray(value)) {
+			yamlLines.push(`${key}:`);
+			for (const item of value) {
+				yamlLines.push(`  - ${formatYamlScalar(item)}`);
+			}
+		} else {
+			yamlLines.push(`${key}: ${formatYamlScalar(value)}`);
+		}
+	}
+	yamlLines.push("---");
+
+	if (parsed.managedBody !== null) {
+		return (
+			`${yamlLines.join("\n")}\n` +
+			`${parsed.beforeManaged}` +
+			`${OBSIDIAN_MANAGED_START}\n` +
+			`${parsed.managedBody}\n` +
+			`${OBSIDIAN_MANAGED_END}` +
+			`${parsed.afterManaged}`
+		);
+	}
+	return `${yamlLines.join("\n")}\n${parsed.afterManaged}`;
 }

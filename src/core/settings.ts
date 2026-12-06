@@ -530,12 +530,14 @@ export interface CompactionSettings {
 	includeReasoning?: boolean;
 }
 
-/** Obsidian 同步库设置（delta 段）：本地 Vault 根目录与托管子目录名。 */
+/** Obsidian 同步库设置（delta 段）：本地 Vault 根目录、托管子目录名与自动增量同步开关。 */
 export interface ObsidianSettings {
 	/** 本地 Obsidian Vault 根目录路径；空或缺失表示尚未配置。 */
 	vaultPath?: string;
 	/** 同步库内的托管子目录名，默认 "LearnHarness"；空字符串 "" 表示直接同步到 Vault 根目录。 */
 	rootFolder?: string;
+	/** 是否在会话回合或知识提取沉淀后自动执行单会话增量同步；默认关闭。 */
+	autoSync?: boolean;
 }
 
 /** THE record. Every section optional (delta); unknown top-level keys are
@@ -614,7 +616,7 @@ export const FACTORY_SETTINGS: FactorySettings = {
 	},
 	graph: { enabled: true, rendering: true, extractionChunkTokens: 4096 },
 	compaction: { thresholdTokens: 150_000, includeReasoning: false },
-	obsidian: { vaultPath: "", rootFolder: "LearnHarness" },
+	obsidian: { vaultPath: "", rootFolder: "LearnHarness", autoSync: false },
 };
 
 /** The chunk budget's validated floor (GraphSettings.extractionChunkTokens
@@ -951,6 +953,9 @@ function sanitizeObsidian(raw: Record<string, unknown>): ObsidianSettings {
 		if (normalized !== null) {
 			out.rootFolder = normalized;
 		}
+	}
+	if (typeof raw.autoSync === "boolean") {
+		out.autoSync = raw.autoSync;
 	}
 	return out;
 }

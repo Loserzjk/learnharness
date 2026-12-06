@@ -395,3 +395,410 @@ describe("Obsidian baseline incremental sync, YAML merge, annotations & conflict
 		assert.ok(afterForce.includes("这是我在 Obsidian 写的个人批注！"));
 	});
 });
+
+describe("Obsidian autoSync settings (Ticket 03)", () => {
+	it("defaults autoSync to false, sanitizes invalid values, and persists via PUT /api/settings/obsidian", async () => {
+		const resolved = resolveSettings(sanitizeUserSettings({ version: 1 }));
+		assert.equal((resolved.obsidian as { autoSync?: boolean }).autoSync, false);
+
+		const sanitized = sanitizeUserSettings({
+			version: CURRENT_SETTINGS_VERSION,
+			obsidian: { vaultPath: TMP_VAULT, rootFolder: "LearnHarness", autoSync: true },
+		});
+		assert.equal((sanitized?.obsidian as { autoSync?: boolean })?.autoSync, true);
+
+		const bad = sanitizeUserSettings({
+			version: CURRENT_SETTINGS_VERSION,
+			obsidian: { vaultPath: TMP_VAULT, autoSync: "yes" as unknown as boolean },
+		});
+		assert.equal((bad?.obsidian as { autoSync?: boolean })?.autoSync, undefined);
+
+		const { PUT } = await import("../app/api/settings/[section]/route.ts");
+		const { GET } = await import("../app/api/settings/route.ts");
+		const badRes = await PUT(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: TMP_VAULT, autoSync: "yes" }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+		assert.equal(badRes.status, 400);
+
+		const okRes = await PUT(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: TMP_VAULT, rootFolder: "LearnHarness", autoSync: true }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+		assert.equal(okRes.status, 200);
+
+		const getRes = await GET();
+		const json = (await getRes.json()) as { settings: { obsidian?: { autoSync?: boolean } } };
+		assert.equal(json.settings.obsidian?.autoSync, true);
+	});
+});
+
+describe("Obsidian dual-side move tracking, unmanaged preservation & collision avoidance (Ticket 03)", () => {
+	it("migrates folders/chats on LearnHarness changes, preserves unmanaged files, cleans empty dirs, respects Obsidian-side moves, and avoids collisions", async () => {
+		const { stores } = await import("../src/server/stores.ts");
+		const { PUT: putSettings } = await import("../app/api/settings/[section]/route.ts");
+		const { POST: syncPost } = await import("../app/api/obsidian/sync/route.ts");
+
+		// Reset vault target dir for clean test
+		const vaultDir = path.join(TMP_ROOT, "vault-moves");
+		fs.mkdirSync(vaultDir, { recursive: true });
+		await putSettings(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: vaultDir, rootFolder: "LearnHarness", autoSync: false }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+
+		const c1 = stores.chatStore.createChat("定积分");
+		const c2 = stores.chatStore.createChat("矩阵论");
+		const c3 = stores.chatStore.createChat("临时笔记");
+		const msg = {
+			id: "m1",
+			role: "assistant" as const,
+			content: [{ type: "text" as const, text: "初始内容。" }],
+			api: "openai-responses" as const,
+			provider: "openai" as const,
+			model: "gpt-test",
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop" as const,
+			timestamp: Date.now(),
+		};
+		stores.chatStore.saveMessages(c1.id, [msg]);
+		stores.chatStore.saveMessages(c2.id, [msg]);
+		stores.chatStore.saveMessages(c3.id, [msg]);
+
+		stores.sourceOrganizationStore.write({
+			version: 1,
+			folders: [
+				{ id: "f-math", name: "数学", parentId: null, createdAt: "2026-12-06T00:00:00Z" },
+				{ id: "f-calc", name: "微积分", parentId: "f-math", createdAt: "2026-12-06T00:00:00Z" },
+				{ id: "f-temp", name: "临时目录", parentId: null, createdAt: "2026-12-06T00:00:00Z" },
+				{ id: "f-alg", name: "代数", parentId: null, createdAt: "2026-12-06T00:00:00Z" },
+			],
+			placements: {
+				[c1.id]: { folderId: "f-calc" },
+				[c2.id]: { folderId: "f-math" },
+				[c3.id]: { folderId: "f-temp" },
+			},
+		});
+
+		// 1. Initial sync
+		const res1 = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all" }),
+			}),
+		);
+		assert.equal(res1.status, 200);
+
+		const targetRoot = path.join(vaultDir, "LearnHarness");
+		assert.ok(fs.existsSync(path.join(targetRoot, "数学", "微积分", "定积分.md")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "数学", "矩阵论.md")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "临时目录", "临时笔记.md")));
+
+		// Put unmanaged file in 数学/微积分
+		const unmanagedFile = path.join(targetRoot, "数学", "微积分", "我的草稿.txt");
+		fs.writeFileSync(unmanagedFile, "keep me", "utf-8");
+
+		// 2. LearnHarness side changes: nest 数学 under 理科, rename 微积分 -> 高等微积分, move c2 & c3 to 代数
+		stores.sourceOrganizationStore.write({
+			version: 1,
+			folders: [
+				{ id: "f-sci", name: "理科", parentId: null, createdAt: "2026-12-06T00:00:00Z" },
+				{ id: "f-math", name: "数学", parentId: "f-sci", createdAt: "2026-12-06T00:00:00Z" },
+				{ id: "f-calc", name: "高等微积分", parentId: "f-math", createdAt: "2026-12-06T00:00:00Z" },
+				{ id: "f-temp", name: "临时目录", parentId: null, createdAt: "2026-12-06T00:00:00Z" },
+				{ id: "f-alg", name: "代数", parentId: null, createdAt: "2026-12-06T00:00:00Z" },
+			],
+			placements: {
+				[c1.id]: { folderId: "f-calc" },
+				[c2.id]: { folderId: "f-alg" },
+				[c3.id]: { folderId: "f-alg" },
+			},
+		});
+
+		const res2 = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all" }),
+			}),
+		);
+		assert.equal(res2.status, 200);
+
+		// Migrated to new paths
+		assert.ok(fs.existsSync(path.join(targetRoot, "理科", "数学", "高等微积分", "定积分.md")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "代数", "矩阵论.md")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "代数", "临时笔记.md")));
+
+		// Old managed files removed from old paths
+		assert.ok(!fs.existsSync(path.join(targetRoot, "数学", "微积分", "定积分.md")));
+		assert.ok(!fs.existsSync(path.join(targetRoot, "数学", "矩阵论.md")));
+		assert.ok(!fs.existsSync(path.join(targetRoot, "临时目录", "临时笔记.md")));
+
+		// Unmanaged file preserved, and non-empty dir kept; truly empty 临时目录 cleaned up
+		assert.equal(fs.readFileSync(unmanagedFile, "utf-8"), "keep me");
+		assert.ok(!fs.existsSync(path.join(targetRoot, "临时目录")), "truly empty old dir should be removed");
+
+		// 3. Obsidian-side manual move/rename when LearnHarness side is unchanged
+		const customDir = path.join(targetRoot, "我的整理");
+		fs.mkdirSync(customDir, { recursive: true });
+		const obsidianMovedPath = path.join(customDir, "线性代数-矩阵论.md");
+		fs.renameSync(path.join(targetRoot, "代数", "矩阵论.md"), obsidianMovedPath);
+
+		// Update c2 in LearnHarness
+		stores.chatStore.saveMessages(c2.id, [
+			msg,
+			{ ...msg, id: "m2", content: [{ type: "text" as const, text: "原地更新的新讲解。" }] },
+		]);
+
+		const res3 = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all" }),
+			}),
+		);
+		assert.equal(res3.status, 200);
+
+		assert.ok(fs.existsSync(obsidianMovedPath), "Obsidian-moved file must stay at user path");
+		assert.ok(!fs.existsSync(path.join(targetRoot, "代数", "矩阵论.md")), "must not move back or duplicate");
+		assert.ok(fs.readFileSync(obsidianMovedPath, "utf-8").includes("原地更新的新讲解。"));
+
+		// 4. Same-directory filename collision on scoped sync
+		const occupier = path.join(targetRoot, "代数", "碰撞测试.md");
+		fs.writeFileSync(occupier, "# Other user note\n", "utf-8");
+		const c4 = stores.chatStore.createChat("碰撞测试");
+		stores.chatStore.saveMessages(c4.id, [msg]);
+		const orgNow = stores.sourceOrganizationStore.read();
+		stores.sourceOrganizationStore.write({
+			...orgNow,
+			placements: { ...orgNow.placements, [c4.id]: { folderId: "f-alg" } },
+		});
+
+		const res4 = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "chat", targetId: c4.id }),
+			}),
+		);
+		assert.equal(res4.status, 200);
+		assert.equal(fs.readFileSync(occupier, "utf-8"), "# Other user note\n", "must not overwrite existing note");
+		const expectedSafeName = `碰撞测试-${c4.id.slice(0, 6)}.md`;
+		assert.ok(fs.existsSync(path.join(targetRoot, "代数", expectedSafeName)), "should use deterministic suffix");
+	});
+});
+
+describe("Obsidian non-destructive archival, scoped sync & autoSync trigger (Ticket 03)", () => {
+	it("never deletes Vault files when a chat is deleted, marks archival metadata & reports it", async () => {
+		const { stores } = await import("../src/server/stores.ts");
+		const { PUT: putSettings } = await import("../app/api/settings/[section]/route.ts");
+		const { POST: syncPost } = await import("../app/api/obsidian/sync/route.ts");
+
+		const vaultDir = path.join(TMP_ROOT, "vault-archive");
+		fs.mkdirSync(vaultDir, { recursive: true });
+		await putSettings(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: vaultDir, rootFolder: "LearnHarness", autoSync: false }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+
+		const chat = stores.chatStore.createChat("待归档会话");
+		stores.chatStore.saveMessages(chat.id, [
+			{
+				id: "m1",
+				role: "assistant",
+				content: [{ type: "text", text: "重要学习记录。" }],
+				api: "openai-responses",
+				provider: "openai",
+				model: "gpt-test",
+				usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				stopReason: "stop",
+				timestamp: Date.now(),
+			},
+		]);
+
+		await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "chat", targetId: chat.id }),
+			}),
+		);
+
+		const notePath = path.join(vaultDir, "LearnHarness", "未分类", "待归档会话.md");
+		assert.ok(fs.existsSync(notePath));
+		fs.writeFileSync(notePath, fs.readFileSync(notePath, "utf-8").replace("## 我的笔记", "## 我的笔记\n\n永久保留的复习心得"), "utf-8");
+
+		// Delete chat in LearnHarness
+		stores.chatStore.deleteChat(chat.id);
+
+		const res = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all" }),
+			}),
+		);
+		assert.equal(res.status, 200);
+		const report = (await res.json()) as { archived: Array<{ lhId: string; relativePath: string }> };
+		assert.ok(report.archived.some((a) => a.lhId === `chat:${chat.id}`), "deleted chat should be reported in archived");
+		assert.ok(fs.existsSync(notePath), "Vault file must NEVER be physically deleted");
+		const after = fs.readFileSync(notePath, "utf-8");
+		assert.ok(after.includes("lh_archived: true"));
+		assert.ok(after.includes("lh/已归档"));
+		assert.ok(after.includes("永久保留的复习心得"));
+	});
+
+	it("supports recursive folder-scoped sync and single-chat sync without touching unrelated folders", async () => {
+		const { stores } = await import("../src/server/stores.ts");
+		const { PUT: putSettings } = await import("../app/api/settings/[section]/route.ts");
+		const { POST: syncPost } = await import("../app/api/obsidian/sync/route.ts");
+
+		const vaultDir = path.join(TMP_ROOT, "vault-scoped");
+		fs.mkdirSync(vaultDir, { recursive: true });
+		await putSettings(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: vaultDir, rootFolder: "LearnHarness", autoSync: false }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+
+		const cParent = stores.chatStore.createChat("父目录会话");
+		const cChild = stores.chatStore.createChat("子目录会话");
+		const cOther = stores.chatStore.createChat("无关目录会话");
+		const msg = {
+			id: "m1",
+			role: "assistant" as const,
+			content: [{ type: "text" as const, text: "内容。" }],
+			api: "openai-responses" as const,
+			provider: "openai" as const,
+			model: "gpt-test",
+			usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop" as const,
+			timestamp: Date.now(),
+		};
+		stores.chatStore.saveMessages(cParent.id, [msg]);
+		stores.chatStore.saveMessages(cChild.id, [msg]);
+		stores.chatStore.saveMessages(cOther.id, [msg]);
+
+		stores.sourceOrganizationStore.write({
+			version: 1,
+			folders: [
+				{ id: "f-root", name: "物理", parentId: null, createdAt: "2026-12-06T00:00:00Z" },
+				{ id: "f-sub", name: "量子力学", parentId: "f-root", createdAt: "2026-12-06T00:00:00Z" },
+				{ id: "f-other", name: "化学", parentId: null, createdAt: "2026-12-06T00:00:00Z" },
+			],
+			placements: {
+				[cParent.id]: { folderId: "f-root" },
+				[cChild.id]: { folderId: "f-sub" },
+				[cOther.id]: { folderId: "f-other" },
+			},
+		});
+
+		const folderRes = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "folder", targetId: "f-root" }),
+			}),
+		);
+		assert.equal(folderRes.status, 200);
+		const folderReport = (await folderRes.json()) as { created: Array<{ lhId: string }> };
+		assert.equal(folderReport.created.length, 2);
+		assert.ok(fs.existsSync(path.join(vaultDir, "LearnHarness", "物理", "父目录会话.md")));
+		assert.ok(fs.existsSync(path.join(vaultDir, "LearnHarness", "物理", "量子力学", "子目录会话.md")));
+		assert.ok(!fs.existsSync(path.join(vaultDir, "LearnHarness", "化学", "无关目录会话.md")));
+
+		// Single-chat sync for cOther
+		const chatRes = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "chat", targetId: cOther.id }),
+			}),
+		);
+		assert.equal(chatRes.status, 200);
+		assert.ok(fs.existsSync(path.join(vaultDir, "LearnHarness", "化学", "无关目录会话.md")));
+	});
+
+	it("autoSync off never writes on triggerAutoObsidianSync; autoSync on performs non-blocking single-flight sync", async () => {
+		const { stores } = await import("../src/server/stores.ts");
+		const { PUT: putSettings } = await import("../app/api/settings/[section]/route.ts");
+		const { triggerAutoObsidianSync } = await import("../src/server/obsidian-sync.ts");
+
+		const vaultDir = path.join(TMP_ROOT, "vault-autosync");
+		fs.mkdirSync(vaultDir, { recursive: true });
+		await putSettings(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: vaultDir, rootFolder: "LearnHarness", autoSync: false }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+
+		const chat = stores.chatStore.createChat("自动同步测试");
+		stores.chatStore.saveMessages(chat.id, [
+			{
+				id: "m1",
+				role: "assistant",
+				content: [{ type: "text", text: "第一轮内容。" }],
+				api: "openai-responses",
+				provider: "openai",
+				model: "gpt-test",
+				usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				stopReason: "stop",
+				timestamp: Date.now(),
+			},
+		]);
+
+		const offRun = triggerAutoObsidianSync(chat.id);
+		assert.equal(offRun, null, "autoSync=false must not schedule any sync");
+		const notePath = path.join(vaultDir, "LearnHarness", "未分类", "自动同步测试.md");
+		assert.ok(!fs.existsSync(notePath), "autoSync=false must never write to disk");
+
+		// Enable autoSync and trigger concurrent calls (single-flight coalescing)
+		await putSettings(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: vaultDir, rootFolder: "LearnHarness", autoSync: true }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+
+		const p1 = triggerAutoObsidianSync(chat.id);
+		const p2 = triggerAutoObsidianSync(chat.id);
+		assert.ok(p1 !== null, "first trigger starts async sync");
+		assert.equal(p2, null, "concurrent trigger coalesces into in-flight single-flight");
+		await p1;
+
+		assert.ok(fs.existsSync(notePath), "autoSync=true writes single-chat note");
+		assert.ok(fs.readFileSync(notePath, "utf-8").includes("第一轮内容。"));
+	});
+});

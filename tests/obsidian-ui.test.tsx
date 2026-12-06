@@ -185,4 +185,102 @@ describe("Obsidian UI: ObsidianSection & ObsidianSyncControl (Ticket 02)", () =>
 			globalThis.fetch = prevFetch;
 		}
 	});
+
+	it("ObsidianSection: renders default-off autoSync toggle and persists changes (Ticket 03)", async () => {
+		const { ObsidianSection } = await import("../components/settings/obsidian-section.tsx");
+		const saved: unknown[] = [];
+		const host = document.createElement("div");
+		document.body.append(host);
+		const root = createRoot(host);
+
+		await act(async () => {
+			root.render(
+				<ObsidianSection
+					obsidian={{ vaultPath: "/tmp/vault", rootFolder: "LearnHarness" }}
+					onSectionChange={async (_section, value) => {
+						saved.push(value);
+						return true;
+					}}
+				/>,
+			);
+		});
+
+		const toggle = host.querySelector('[data-testid="toggle-obsidian-auto-sync"]') as HTMLButtonElement;
+		assert.ok(toggle, "autoSync toggle should render");
+		assert.equal(toggle.getAttribute("aria-checked"), "false", "autoSync defaults to false");
+
+		await act(async () => {
+			toggle.click();
+		});
+		assert.equal(toggle.getAttribute("aria-checked"), "true");
+		assert.ok(saved.some((s) => (s as { autoSync?: boolean }).autoSync === true));
+
+		await act(async () => root.unmount());
+		host.remove();
+	});
+
+	it("SessionExportMenu: provides both single-session Obsidian sync and pure Markdown download (Ticket 03)", async () => {
+		const { SessionExportMenu } = await import("../components/obsidian-sync-control.tsx");
+		const calls: Array<{ url: string; body: unknown }> = [];
+		const prevFetch = globalThis.fetch;
+		globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input.toString();
+			const body = init?.body ? JSON.parse(String(init.body)) : null;
+			calls.push({ url, body });
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					targetDir: "/tmp/vault/LearnHarness",
+					vaultName: "vault",
+					created: [],
+					updated: [{ lhId: "chat:chat-123", title: "测试会话", relativePath: "未分类/测试会话.md" }],
+					skipped: [],
+					conflicts: [],
+					archived: [],
+					syncedAt: "2026-12-06T00:00:00Z",
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		}) as typeof fetch;
+
+		try {
+			const host = document.createElement("div");
+			document.body.append(host);
+			const root = createRoot(host);
+
+			await act(async () => {
+				root.render(<SessionExportMenu chatId="chat-123" />);
+			});
+
+			const trigger = host.querySelector('[data-testid="session-export-menu-trigger"]') as HTMLButtonElement;
+			assert.ok(trigger);
+			await act(async () => {
+				trigger.click();
+			});
+
+			const syncBtn = host.querySelector('[data-testid="session-sync-obsidian"]') as HTMLButtonElement;
+			const mdLink = host.querySelector('[data-testid="session-export-markdown"]') as HTMLAnchorElement;
+			assert.ok(syncBtn, "Obsidian sync entry should exist");
+			assert.ok(mdLink, "Markdown quick download entry should be preserved");
+			assert.equal(mdLink.getAttribute("href"), "/api/chats/chat-123/markdown");
+
+			await act(async () => {
+				syncBtn.click();
+			});
+			assert.ok(
+				calls.some(
+					(c) =>
+						c.url === "/api/obsidian/sync" &&
+						(c.body as { scope?: string; targetId?: string })?.scope === "chat" &&
+						(c.body as { scope?: string; targetId?: string })?.targetId === "chat-123",
+				),
+			);
+			assert.ok(host.querySelector('[data-testid="obsidian-sync-report"]'));
+
+			await act(async () => root.unmount());
+			host.remove();
+		} finally {
+			globalThis.fetch = prevFetch;
+		}
+	});
 });

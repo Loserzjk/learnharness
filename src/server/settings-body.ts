@@ -569,7 +569,7 @@ export function parseCustomModelOverridesBody(
 	return { ok: true, settings: out };
 }
 
-/** obsidian: { vaultPath?: string, rootFolder?: string } */
+/** obsidian: { vaultPath?: string, rootFolder?: string, autoSync?: boolean } */
 export function parseObsidianSettingsBody(body: unknown): SettingsBodyResult<ObsidianSettings> {
 	const raw = asRecord(body);
 	if (!raw) return { ok: false, error: "Invalid JSON body" };
@@ -589,6 +589,12 @@ export function parseObsidianSettingsBody(body: unknown): SettingsBodyResult<Obs
 			return { ok: false, error: "rootFolder must be a safe relative folder name without traversal" };
 		}
 		settings.rootFolder = normalized;
+	}
+	if (raw.autoSync !== undefined) {
+		if (typeof raw.autoSync !== "boolean") {
+			return { ok: false, error: "autoSync must be a boolean" };
+		}
+		settings.autoSync = raw.autoSync;
 	}
 	return { ok: true, settings };
 }
