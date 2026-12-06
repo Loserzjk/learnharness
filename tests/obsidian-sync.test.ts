@@ -394,4 +394,163 @@ describe("Obsidian baseline incremental sync, YAML merge, annotations & conflict
 		assert.ok(afterForce.includes("review_status: mastered"));
 		assert.ok(afterForce.includes("这是我在 Obsidian 写的个人批注！"));
 	});
+
+	it("materializes rich learning records, weak-point tags, sideChats, base-inlined SVGs, and offline HTML demos into 资源/ (Ticket 04)", async () => {
+		const { PUT: putSettings } = await import("../app/api/settings/[section]/route.ts");
+		const { POST: syncPost } = await import("../app/api/obsidian/sync/route.ts");
+		const { stores } = await import("../src/server/stores.ts");
+
+		await putSettings(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: TMP_VAULT, rootFolder: "LearnHarness" }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+
+		const { createHash } = await import("node:crypto");
+		const fakePngBytes = Buffer.from("e2e-png-payload");
+		const fakePngB64 = fakePngBytes.toString("base64");
+		const snapId = createHash("sha256").update(fakePngBytes).digest("hex");
+		const richChat = stores.chatStore.createChat("富媒体离线复习");
+		stores.chatStore.saveTree(richChat.id, {
+			version: 1,
+			nodes: [{ id: "optics-1", title: "双缝干涉" }],
+			edges: [],
+		});
+		stores.chatStore.saveImageSnapshot(richChat.id, snapId, {
+			mimeType: "image/png",
+			data: fakePngB64,
+			width: 120,
+			height: 90,
+		});
+		stores.chatStore.updateSideChats(richChat.id, () => [
+			{
+				id: "sc-e2e",
+				open: false,
+				createdAt: "2026-12-06T00:01:00.000Z",
+				anchor: {
+					messageId: "m-teach-1",
+					partId: "m-teach-1-t0",
+					blockIndex: 0,
+					blockText: "光程差公式为 \\(\\Delta = d \\sin\\theta\\)。",
+				},
+				messages: [
+					{ id: "u-e2e", role: "user", text: "小角近似什么时候成立？", at: "2026-12-06T00:01:00.000Z" },
+					{ id: "a-e2e", role: "assistant", text: "当 \\(\\theta \\ll 1\\) 弧度时成立。", at: "2026-12-06T00:01:05.000Z" },
+				],
+			},
+		]);
+		stores.chatStore.saveMessages(richChat.id, [
+				{
+					id: "m-teach-1",
+					role: "assistant",
+					api: "openai-responses",
+					provider: "openai",
+					model: "gpt-4o",
+					usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+					stopReason: "stop",
+					timestamp: 1000,
+					content: [
+						{ type: "text", text: "光程差公式为 \\(\\Delta = d \\sin\\theta\\)。" },
+						{
+							type: "toolCall",
+							id: "call_q_e2e",
+							name: "quiz",
+							arguments: {
+								type: "check",
+								nodeId: "optics-1",
+								question: "明条纹条件是什么？",
+								options: [
+									{ value: "a", label: "\\(\\Delta = k\\lambda\\)" },
+									{ value: "b", label: "\\(\\Delta = (k+1/2)\\lambda\\)" },
+								],
+								correctAnswer: "a",
+								explanation: "整数倍波长相长干涉。",
+							},
+						},
+					],
+				},
+				{
+					id: "m-quiz-res",
+					role: "toolResult",
+					toolCallId: "call_q_e2e",
+					toolName: "quiz",
+					isError: false,
+					timestamp: 1001,
+					content: [{ type: "text", text: "Incorrect" }],
+					details: { questionText: "明条纹条件是什么？", correct: false, answers: ["b"] },
+				},
+				{
+					id: "m-vis-res",
+					role: "toolResult",
+					toolCallId: "call_v_e2e",
+					toolName: "visual",
+					isError: false,
+					timestamp: 1002,
+					content: [{ type: "text", text: "visual" }],
+					details: {
+						svg: '<svg xmlns="http://www.w3.org/2000/svg"><image href="learner-image" width="120" height="90"/></svg>',
+						image: { path: "/tmp/exp.png", snapshotId: snapId },
+					},
+				},
+				{
+					id: "m-demo-res",
+					role: "toolResult",
+					toolCallId: "call_d_e2e",
+					toolName: "demo",
+					isError: false,
+					timestamp: 1003,
+					content: [{ type: "text", text: "demo" }],
+					details: {
+						title: "双缝干涉模拟器",
+						html: "<!doctype html><html><head></head><body><div id='sim'></div></body></html>",
+						tested: true,
+						kits: ["katex", "lh-visual-kit"],
+						notes: "离线可交互",
+					},
+				},
+			]);
+
+		const res = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all" }),
+			}),
+		);
+		assert.equal(res.status, 200);
+
+		const targetDir = path.join(TMP_VAULT, "LearnHarness");
+		const notePath = path.join(targetDir, "未分类", "富媒体离线复习.md");
+		assert.ok(fs.existsSync(notePath));
+		const noteContent = fs.readFileSync(notePath, "utf-8");
+
+		assert.ok(noteContent.includes("lh/薄弱点"));
+		assert.ok(noteContent.includes("lh/主题/未分类"));
+		assert.ok(noteContent.includes("## 薄弱点汇总"));
+		assert.ok(noteContent.includes("[[#^weak-1|"));
+		assert.ok(noteContent.includes("> [!note]- 侧边追问：小角近似什么时候成立？"));
+		assert.ok(noteContent.includes("> [!tip]- 参考答案、解析与历史作答"));
+		assert.ok(noteContent.includes("^msg-m-teach-1"));
+		assert.ok(noteContent.includes("$\\Delta = d \\sin\\theta$"));
+
+		const assetsDir = path.join(targetDir, "资源");
+		assert.ok(fs.existsSync(assetsDir));
+		const assetFiles = fs.readdirSync(assetsDir);
+		const svgFile = assetFiles.find((f) => f.endsWith(".svg"));
+		const htmlFile = assetFiles.find((f) => f.endsWith(".html"));
+		assert.ok(svgFile, "SVG asset must be materialized in 资源/");
+		assert.ok(htmlFile, "HTML demo asset must be materialized in 资源/");
+
+		const svgText = fs.readFileSync(path.join(assetsDir, svgFile!), "utf-8");
+		assert.ok(svgText.includes(`data:image/png;base64,${fakePngB64}`), "SVG must inline base image");
+
+		const htmlText = fs.readFileSync(path.join(assetsDir, htmlFile!), "utf-8");
+		assert.ok(htmlText.includes('data-lh-kit="katex"'));
+		assert.ok(htmlText.includes('data-lh-kit="lh-visual-kit"'));
+		assert.ok(!/<script[^>]+src=["']https?:\/\//i.test(htmlText), "offline HTML must have zero external CDN scripts");
+		assert.ok(!/<link[^>]+href=["']https?:\/\//i.test(htmlText), "offline HTML must have zero external CDN links");
+	});
 });
