@@ -116,7 +116,7 @@ test("settings separates recognized configuration from connectivity and posts de
 
 test("the session picker displays a missing Codex pin as Unavailable and preserves it across refreshed catalogs", async () => {
 	const pin = { provider: "codex-cli", id: "old-provider-model" };
-	const catalog: ModelCatalogResponse = { models: [], providers: [], defaults: { model: pin }, slots: { strong: { model: pin }, cheap: null, vision: null }, rolePins: { researcher: null, demoBuilder: null, visualMaker: null, extractor: null, auditor: null, sideQuestion: null } };
+	const catalog: ModelCatalogResponse = { models: [], providers: [], defaults: { model: pin }, slots: { strong: { model: pin }, cheap: null, vision: null }, rolePins: { researcher: null, demoBuilder: null, visualMaker: null, extractor: null, auditor: null, sideQuestion: null, atomicDeepener: null } };
 	const writes: string[] = [];
 	globalThis.fetch = (async (input, init) => {
 		const url = String(input);

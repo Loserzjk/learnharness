@@ -1,8 +1,24 @@
 "use client";
 
-import { useState } from "react";
-import { BookMarkedIcon, ChevronDownIcon, DownloadIcon, ExternalLinkIcon, FolderOpenIcon, RefreshCwIcon, XIcon } from "lucide-react";
-import type { ObsidianSyncConflict, ObsidianSyncReport } from "@/src/core";
+import { useCallback, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
+import {
+	BookMarkedIcon,
+	ChevronDownIcon,
+	DownloadIcon,
+	ExternalLinkIcon,
+	FolderOpenIcon,
+	RefreshCwIcon,
+	SparklesIcon,
+	XIcon,
+} from "lucide-react";
+import type {
+	ObsidianDeepenPreflight,
+	ObsidianDeepenRunReport,
+	ObsidianDeepenScope,
+	ObsidianSyncConflict,
+	ObsidianSyncReport,
+} from "@/src/core";
 
 function ObsidianSyncReportPopover({
 	report,
@@ -248,8 +264,398 @@ function useObsidianSyncState(scope: "all" | "folder" | "chat", targetId?: strin
 	};
 }
 
+export interface ObsidianDeepenController {
+	dialogOpen: boolean;
+	scope: ObsidianDeepenScope;
+	targetId?: string;
+	targetLabel?: string;
+	redeepen: boolean;
+	loadingPreflight: boolean;
+	preflight: ObsidianDeepenPreflight | null;
+	running: boolean;
+	report: ObsidianDeepenRunReport | null;
+	error: { message: string; code?: string } | null;
+	openDeepen: (scope: ObsidianDeepenScope, targetId?: string, targetLabel?: string) => void;
+	toggleRedeep: (next: boolean) => void;
+	confirmDeepen: () => Promise<void>;
+	close: () => void;
+}
+
+export function useObsidianDeepenController(): ObsidianDeepenController {
+	const [dialogOpen, setDialogOpen] = useState(false);
+	const [scope, setScope] = useState<ObsidianDeepenScope>("all");
+	const [targetId, setTargetId] = useState<string | undefined>(undefined);
+	const [targetLabel, setTargetLabel] = useState<string | undefined>(undefined);
+	const [redeepen, setRedeep] = useState(false);
+	const [loadingPreflight, setLoadingPreflight] = useState(false);
+	const [preflight, setPreflight] = useState<ObsidianDeepenPreflight | null>(null);
+	const [running, setRunning] = useState(false);
+	const [report, setReport] = useState<ObsidianDeepenRunReport | null>(null);
+	const [error, setError] = useState<{ message: string; code?: string } | null>(null);
+
+	const loadPreflight = useCallback(
+		async (nextScope: ObsidianDeepenScope, nextTargetId: string | undefined, nextRedeep: boolean) => {
+			setLoadingPreflight(true);
+			setError(null);
+			try {
+				const params = new URLSearchParams({
+					scope: nextScope,
+					redeepen: String(nextRedeep),
+				});
+				if (nextTargetId) params.set("targetId", nextTargetId);
+				const res = await fetch(`/api/obsidian/deepen?${params.toString()}`);
+				const data = (await res.json().catch(() => ({}))) as
+					| ObsidianDeepenPreflight
+					| { ok?: false; code?: string; error?: string };
+				if (!res.ok || ("ok" in data && data.ok === false)) {
+					setPreflight(null);
+					setError({
+						message: ("error" in data && data.error) || "获取原子笔记深化预检信息失败。",
+						code: "code" in data ? data.code : undefined,
+					});
+					return;
+				}
+				setPreflight(data as ObsidianDeepenPreflight);
+			} catch {
+				setPreflight(null);
+				setError({ message: "无法连接服务端获取预检信息。" });
+			} finally {
+				setLoadingPreflight(false);
+			}
+		},
+		[],
+	);
+
+	const openDeepen = useCallback(
+		(nextScope: ObsidianDeepenScope, nextTargetId?: string, nextTargetLabel?: string) => {
+			setScope(nextScope);
+			setTargetId(nextTargetId);
+			setTargetLabel(nextTargetLabel);
+			setRedeep(false);
+			setPreflight(null);
+			setReport(null);
+			setError(null);
+			setDialogOpen(true);
+			void loadPreflight(nextScope, nextTargetId, false);
+		},
+		[loadPreflight],
+	);
+
+	const toggleRedeep = useCallback(
+		(next: boolean) => {
+			setRedeep(next);
+			void loadPreflight(scope, targetId, next);
+		},
+		[loadPreflight, scope, targetId],
+	);
+
+	const confirmDeepen = useCallback(async () => {
+		setRunning(true);
+		setError(null);
+		try {
+			const res = await fetch("/api/obsidian/deepen", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					scope,
+					...(targetId ? { targetId } : {}),
+					redeepen,
+				}),
+			});
+			const data = (await res.json().catch(() => ({}))) as
+				| ObsidianDeepenRunReport
+				| { ok?: false; code?: string; error?: string };
+			if (!res.ok || !("ok" in data) || !data.ok) {
+				setError({
+					message: ("error" in data && data.error) || "原子笔记 AI 深化失败。",
+					code: "code" in data ? data.code : undefined,
+				});
+				return;
+			}
+			setReport(data);
+		} catch {
+			setError({ message: "AI 深化请求失败，请检查网络连接或模型配置。" });
+		} finally {
+			setRunning(false);
+		}
+	}, [redeepen, scope, targetId]);
+
+	const close = useCallback(() => {
+		if (running) return;
+		setDialogOpen(false);
+		setReport(null);
+		setError(null);
+	}, [running]);
+
+	return {
+		dialogOpen,
+		scope,
+		targetId,
+		targetLabel,
+		redeepen,
+		loadingPreflight,
+		preflight,
+		running,
+		report,
+		error,
+		openDeepen,
+		toggleRedeep,
+		confirmDeepen,
+		close,
+	};
+}
+
+export function ObsidianDeepenDialog({ controller }: { controller: ObsidianDeepenController }) {
+	const {
+		dialogOpen,
+		scope,
+		targetLabel,
+		redeepen,
+		loadingPreflight,
+		preflight,
+		running,
+		report,
+		error,
+		toggleRedeep,
+		confirmDeepen,
+		close,
+	} = controller;
+
+	useEffect(() => {
+		if (!dialogOpen) return;
+		const onKeyDown = (e: KeyboardEvent) => {
+			if (e.key === "Escape") {
+				e.stopPropagation();
+				close();
+			}
+		};
+		window.addEventListener("keydown", onKeyDown, true);
+		return () => window.removeEventListener("keydown", onKeyDown, true);
+	}, [dialogOpen, close]);
+
+	if (!dialogOpen || typeof document === "undefined") return null;
+
+	const scopeLabel =
+		scope === "all"
+			? targetLabel || "全库知识图谱"
+			: scope === "folder"
+				? `文件夹：${targetLabel || "选定文件夹"}`
+				: `当前会话：${targetLabel || "当前学习记录"}`;
+
+	const isByokError = error?.code === "models_not_configured" || error?.code === "provider_key_missing";
+
+	const content = (
+		<div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
+			<div
+				role="dialog"
+				aria-modal="true"
+				aria-label="原子笔记 AI 深化确认"
+				data-testid="obsidian-deepen-dialog"
+				className="w-full max-w-md rounded-xl border border-border bg-card p-4 text-xs text-card-foreground shadow-2xl"
+			>
+				<div className="mb-3 flex items-center justify-between gap-2">
+					<div className="flex items-center gap-1.5 font-medium text-sm text-foreground">
+						<SparklesIcon className="size-4 text-primary" />
+						<span>原子笔记 AI 深化</span>
+					</div>
+					<button
+						type="button"
+						aria-label="关闭深化弹窗"
+						disabled={running}
+						onClick={close}
+						className="rounded-sm p-1 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
+					>
+						<XIcon className="size-4" />
+					</button>
+				</div>
+
+				<div className="mb-3 rounded-md border border-border/60 bg-background/60 px-3 py-2 text-muted-foreground">
+					<div>
+						<span className="font-medium text-foreground">范围：</span>
+						{scopeLabel}
+					</div>
+					<div className="mt-0.5 text-[11px]">
+						按需调用后台深化模型并本地持久化；普通 Obsidian 同步仍保持 100% 零模型离线执行。
+					</div>
+				</div>
+
+				{error && (
+					<div
+						role="alert"
+						data-testid="obsidian-deepen-error"
+						className="mb-3 rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-destructive"
+					>
+						<div className="font-medium">{error.message}</div>
+						{isByokError && (
+							<div className="mt-1 text-[11px] text-destructive/90">
+								请前往「设置 → Obsidian / Models / Keys」配置默认或原子笔记深化模型与对应 API Key（不进行静默回退）。
+							</div>
+						)}
+					</div>
+				)}
+
+				{!report && (
+					<div data-testid="obsidian-deepen-preflight" className="flex flex-col gap-3">
+						{loadingPreflight && !preflight ? (
+							<div className="py-4 text-center text-muted-foreground">正在统计范围命题预检信息…</div>
+						) : preflight ? (
+							<>
+								<div className="grid grid-cols-3 gap-2 rounded-md border border-border/60 bg-background/60 p-2.5 text-center">
+									<div>
+										<div className="text-muted-foreground">范围内命题</div>
+										<div className="mt-0.5 text-sm font-medium text-foreground">
+											{preflight.totalInScope}
+										</div>
+									</div>
+									<div>
+										<div className="text-muted-foreground">待深化</div>
+										<div
+											data-testid="obsidian-deepen-to-deepen-count"
+											className="mt-0.5 text-sm font-medium text-primary"
+										>
+											{preflight.toDeepenCount}
+										</div>
+									</div>
+									<div>
+										<div className="text-muted-foreground">已深化跳过</div>
+										<div
+											data-testid="obsidian-deepen-skipped-count"
+											className="mt-0.5 text-sm font-medium text-muted-foreground"
+										>
+											{preflight.skippedCount}
+										</div>
+									</div>
+								</div>
+
+								{preflight.newSourcesHintCount > 0 && (
+									<div
+										data-testid="obsidian-deepen-new-sources-hint"
+										className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-600 dark:text-amber-400"
+									>
+										检测到 <strong>{preflight.newSourcesHintCount}</strong> 条已深化命题自上次深化后新增了来源、练习或薄弱点（
+										{preflight.newSourcesNodeNames.slice(0, 4).join("、")}
+										{preflight.newSourcesNodeNames.length > 4 ? " 等" : ""}），建议勾选下方开关以重新深化刷新。
+									</div>
+								)}
+
+								<div className="flex items-center justify-between gap-2 rounded-md border border-border/60 px-3 py-2">
+									<span className="text-foreground">重新深化已深化命题</span>
+									<button
+										type="button"
+										role="switch"
+										aria-checked={redeepen}
+										aria-label="重新深化已深化命题"
+										data-testid="obsidian-deepen-redeepen-toggle"
+										disabled={loadingPreflight || running}
+										onClick={() => toggleRedeep(!redeepen)}
+										className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors disabled:opacity-40 ${
+											redeepen ? "border-primary bg-primary" : "border-border bg-muted"
+										}`}
+									>
+										<span
+											className={`inline-block size-3.5 rounded-full bg-background shadow-xs transition-transform ${
+												redeepen ? "translate-x-4" : "translate-x-0.5"
+											}`}
+										/>
+									</button>
+								</div>
+							</>
+						) : null}
+
+						<div className="mt-1 flex items-center justify-end gap-2">
+							<button
+								type="button"
+								data-testid="obsidian-deepen-cancel"
+								disabled={running}
+								onClick={close}
+								className="h-7 rounded-md border border-border px-3 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
+							>
+								取消
+							</button>
+							<button
+								type="button"
+								data-testid="obsidian-deepen-confirm"
+								disabled={loadingPreflight || running || !preflight || preflight.toDeepenCount === 0}
+								onClick={() => void confirmDeepen()}
+								className="flex h-7 items-center gap-1 rounded-md border border-primary/40 bg-primary px-3 font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-40"
+							>
+								{running ? (
+									<>
+										<RefreshCwIcon className="size-3 animate-spin" />
+										<span>正在 AI 深化…</span>
+									</>
+								) : (
+									<span>开始深化（{preflight?.toDeepenCount ?? 0}）</span>
+								)}
+							</button>
+						</div>
+					</div>
+				)}
+
+				{report && (
+					<div data-testid="obsidian-deepen-report" className="flex flex-col gap-3">
+						<div className="grid grid-cols-3 gap-2 rounded-md border border-border/60 bg-background/60 p-2.5 text-center">
+							<div>
+								<div className="text-muted-foreground">深化成功</div>
+								<div className="mt-0.5 text-sm font-medium text-emerald-500">{report.deepenedCount}</div>
+							</div>
+							<div>
+								<div className="text-muted-foreground">已跳过</div>
+								<div className="mt-0.5 text-sm font-medium text-muted-foreground">{report.skippedCount}</div>
+							</div>
+							<div>
+								<div className="text-muted-foreground">失败（已隔离）</div>
+								<div className="mt-0.5 text-sm font-medium text-destructive">{report.failedCount}</div>
+							</div>
+						</div>
+
+						{report.deepened.length > 0 && (
+							<div className="max-h-28 space-y-1 overflow-y-auto rounded-md border border-border/60 p-2">
+								{report.deepened.map((item) => (
+									<div key={item.nodeId} className="truncate text-emerald-600 dark:text-emerald-400">
+										✓ {item.name}（{item.status === "redeepened" ? "已重新深化" : "已深化"}）
+									</div>
+								))}
+							</div>
+						)}
+
+						{report.failed.length > 0 && (
+							<div className="max-h-28 space-y-1 overflow-y-auto rounded-md border border-destructive/40 bg-destructive/5 p-2 text-destructive">
+								<div className="font-medium">以下命题深化失败（已跳过，其余结果与基线图谱完好）：</div>
+								{report.failed.map((f) => (
+									<div key={f.nodeId} className="truncate">
+										✕ {f.name}：{f.error}
+									</div>
+								))}
+							</div>
+						)}
+
+						<div className="text-[11px] text-muted-foreground">
+							深化成果已持久化至本地数据目录；后续执行任意离线或在线 Obsidian 同步时将自动合入原子笔记托管区并保留「## 我的笔记」。
+						</div>
+
+						<div className="flex justify-end">
+							<button
+								type="button"
+								data-testid="obsidian-deepen-close"
+								onClick={close}
+								className="h-7 rounded-md border border-border bg-accent px-3 text-foreground hover:bg-accent/80"
+							>
+								完成
+							</button>
+						</div>
+					</div>
+				)}
+			</div>
+		</div>
+	);
+
+	return createPortal(content, document.body);
+}
+
 export function ObsidianSyncControl() {
 	const state = useObsidianSyncState("all");
+	const deepen = useObsidianDeepenController();
 
 	return (
 		<div className="relative flex items-center gap-1.5">
@@ -263,6 +669,19 @@ export function ObsidianSyncControl() {
 				<BookMarkedIcon className="size-3.5" />
 				<span>{state.syncing ? "同步中…" : "同步全部到 Obsidian"}</span>
 			</button>
+
+			<button
+				type="button"
+				data-testid="obsidian-deepen-all"
+				disabled={deepen.running}
+				onClick={() => deepen.openDeepen("all", undefined, "全库知识图谱")}
+				className="flex h-8 items-center gap-1.5 rounded-xl border bg-card/85 px-3 text-xs text-foreground shadow-lg backdrop-blur transition-colors hover:bg-accent disabled:opacity-50"
+			>
+				<SparklesIcon className="size-3.5 text-primary" />
+				<span>{deepen.running ? "深化中…" : "AI 深化原子笔记"}</span>
+			</button>
+
+			<ObsidianDeepenDialog controller={deepen} />
 
 			{(state.report || state.error) && (
 				<ObsidianSyncReportPopover
@@ -280,6 +699,8 @@ export function ObsidianSyncControl() {
 					onOpenTarget={(action, rel) => void state.openTarget(action, rel)}
 				/>
 			)}
+
+			<ObsidianDeepenDialog controller={deepen} />
 		</div>
 	);
 }
@@ -288,6 +709,7 @@ export function ObsidianSyncControl() {
 export function SessionExportMenu({ chatId }: { chatId: string }) {
 	const [menuOpen, setMenuOpen] = useState(false);
 	const state = useObsidianSyncState("chat", chatId);
+	const deepen = useObsidianDeepenController();
 
 	return (
 		<div className="lh-no-drag relative flex items-center">
@@ -320,6 +742,18 @@ export function SessionExportMenu({ chatId }: { chatId: string }) {
 						<BookMarkedIcon className="size-3.5 shrink-0" />
 						<span>同步当前会话到 Obsidian</span>
 					</button>
+					<button
+						type="button"
+						data-testid="session-deepen-obsidian"
+						onClick={() => {
+							setMenuOpen(false);
+							deepen.openDeepen("chat", chatId);
+						}}
+						className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+					>
+						<SparklesIcon className="size-3.5 shrink-0 text-primary" />
+						<span>AI 深化当前会话原子笔记</span>
+					</button>
 					<a
 						data-testid="session-export-markdown"
 						href={`/api/chats/${encodeURIComponent(chatId)}/markdown`}
@@ -349,6 +783,8 @@ export function SessionExportMenu({ chatId }: { chatId: string }) {
 					onOpenTarget={(action, rel) => void state.openTarget(action, rel)}
 				/>
 			)}
+
+			<ObsidianDeepenDialog controller={deepen} />
 		</div>
 	);
 }

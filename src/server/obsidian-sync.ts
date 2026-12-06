@@ -994,6 +994,136 @@ export type RunObsidianSyncResult =
 	| ObsidianSyncReport
 	| { ok: false; status: number; code: string; error: string };
 
+export interface ResolvedObsidianScopedTargets {
+	ok: true;
+	scope: "all" | "folder" | "chat";
+	targetId?: string;
+	scopedFolderIds: Set<string> | null;
+	targetSummaries: ChatSummary[];
+	targetChats: Map<string, ChatRecord>;
+	targetChatIdSet: Set<string>;
+	targetNotesSourceIdSet: Set<string>;
+	targetPracticeInitialInsights: Map<string, ReturnType<typeof extractPracticeInsights>>;
+	targetPracticeFolderIds: Set<string>;
+	inScopeNodes: GraphNode[];
+	nodeFolderIds: (node: GraphNode) => Set<string>;
+}
+
+export type ResolveObsidianScopedTargetsResult =
+	| ResolvedObsidianScopedTargets
+	| { ok: false; status: number; code: string; error: string };
+
+export function resolveObsidianScopedTargets(params: {
+	scope: "all" | "folder" | "chat";
+	targetId?: string;
+	allSummaries: readonly ChatSummary[];
+	org: SourceOrganization;
+	allSources: readonly NotesSource[];
+	graph: { nodes: readonly GraphNode[] };
+	getChat: (chatId: string) => ChatRecord | null | undefined;
+	loadAllChats?: boolean;
+}): ResolveObsidianScopedTargetsResult {
+	const scope = params.scope;
+	const summaryById = new Map<string, ChatSummary>(params.allSummaries.map((s) => [s.id, s]));
+	let targetSummaries = [...params.allSummaries];
+	let scopedFolderIds: Set<string> | null = null;
+
+	if (scope === "chat") {
+		if (!params.targetId) {
+			return { ok: false, status: 400, code: "missing_target_id", error: "缺少目标会话 ID。" };
+		}
+		const match = summaryById.get(params.targetId);
+		if (!match) {
+			return { ok: false, status: 404, code: "chat_not_found", error: "未找到指定的学习会话。" };
+		}
+		targetSummaries = [match];
+	} else if (scope === "folder") {
+		if (!params.targetId) {
+			return { ok: false, status: 400, code: "missing_target_id", error: "缺少目标文件夹 ID。" };
+		}
+		scopedFolderIds = collectFolderSubtreeIds(params.org, params.targetId);
+		if (!scopedFolderIds) {
+			return { ok: false, status: 404, code: "folder_not_found", error: "未找到指定的文件夹。" };
+		}
+		targetSummaries = params.allSummaries.filter((s) => {
+			const fid = params.org.placements[s.id]?.folderId;
+			return Boolean(fid && scopedFolderIds!.has(fid));
+		});
+	}
+
+	const targetChats = new Map<string, ChatRecord>();
+	const shouldLoadTargetChats = scope !== "all" || params.loadAllChats !== false;
+	if (shouldLoadTargetChats) {
+		for (const summary of targetSummaries) {
+			const chat = params.getChat(summary.id);
+			if (chat) targetChats.set(summary.id, chat);
+		}
+	}
+
+	const targetChatIdSet = new Set(targetChats.keys());
+	const targetNotesSourceIdSet = new Set<string>();
+	if (scopedFolderIds) {
+		for (const src of params.allSources) {
+			const fid = params.org.placements[src.id]?.folderId;
+			if (fid && scopedFolderIds.has(fid)) targetNotesSourceIdSet.add(src.id);
+		}
+	}
+
+	const targetPracticeInitialInsights = new Map<string, ReturnType<typeof extractPracticeInsights>>();
+	const targetPracticeFolderIds = new Set<string>();
+	for (const chat of targetChats.values()) {
+		if (chat.kind === "practice") {
+			targetPracticeInitialInsights.set(chat.id, extractPracticeInsights(chat, params.graph.nodes));
+			const fid = params.org.placements[chat.id]?.folderId;
+			if (fid) targetPracticeFolderIds.add(fid);
+		}
+	}
+
+	const nodeFolderIds = (node: GraphNode): Set<string> => {
+		const fids = new Set<string>();
+		for (const pt of node.provenance) {
+			const fid = params.org.placements[pt.chatId]?.folderId;
+			if (fid) fids.add(fid);
+		}
+		return fids;
+	};
+
+	const inScopeNodes: GraphNode[] =
+		scope === "all"
+			? [...params.graph.nodes]
+			: params.graph.nodes.filter((node) => {
+					if (node.provenance.some((pt) => targetChatIdSet.has(pt.chatId) || targetNotesSourceIdSet.has(pt.chatId))) {
+						return true;
+					}
+					for (const insight of targetPracticeInitialInsights.values()) {
+						if (insight.contextNodeIds.includes(node.id)) return true;
+						if (insight.problems.some((p) => p.targetNodeIds.includes(node.id))) return true;
+					}
+					const nfids = nodeFolderIds(node);
+					for (const pfid of targetPracticeFolderIds) {
+						if (nfids.has(pfid)) return true;
+					}
+					return false;
+				});
+
+	inScopeNodes.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+
+	return {
+		ok: true,
+		scope,
+		...(params.targetId ? { targetId: params.targetId } : {}),
+		scopedFolderIds,
+		targetSummaries,
+		targetChats,
+		targetChatIdSet,
+		targetNotesSourceIdSet,
+		targetPracticeInitialInsights,
+		targetPracticeFolderIds,
+		inScopeNodes,
+		nodeFolderIds,
+	};
+}
+
 export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Promise<RunObsidianSyncResult> {
 	const scope = options.scope ?? "all";
 	const { obsidian } = effectiveSettings();
@@ -1010,31 +1140,29 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 	const sourcesById = new Map<string, NotesSource>(allSources.map((s) => [s.id, s]));
 	const nodesById = new Map<string, GraphNode>(graph.nodes.map((n) => [n.id, n]));
 
-	let targetSummaries = allSummaries;
-	let scopedFolderIds: Set<string> | null = null;
-
-	if (scope === "chat") {
-		if (!options.targetId) {
-			return { ok: false, status: 400, code: "missing_target_id", error: "缺少目标会话 ID。" };
-		}
-		const match = summaryById.get(options.targetId);
-		if (!match) {
-			return { ok: false, status: 404, code: "chat_not_found", error: "未找到指定的学习会话。" };
-		}
-		targetSummaries = [match];
-	} else if (scope === "folder") {
-		if (!options.targetId) {
-			return { ok: false, status: 400, code: "missing_target_id", error: "缺少目标文件夹 ID。" };
-		}
-		scopedFolderIds = collectFolderSubtreeIds(org, options.targetId);
-		if (!scopedFolderIds) {
-			return { ok: false, status: 404, code: "folder_not_found", error: "未找到指定的文件夹。" };
-		}
-		targetSummaries = allSummaries.filter((s) => {
-			const fid = org.placements[s.id]?.folderId;
-			return Boolean(fid && scopedFolderIds!.has(fid));
-		});
+	const scopedResolution = resolveObsidianScopedTargets({
+		scope,
+		targetId: options.targetId,
+		allSummaries,
+		org,
+		allSources,
+		graph,
+		getChat: (id) => stores.chatStore.getChat(id),
+	});
+	if (!scopedResolution.ok) {
+		return scopedResolution;
 	}
+	const {
+		scopedFolderIds,
+		targetSummaries,
+		targetChats,
+		targetChatIdSet,
+		targetNotesSourceIdSet,
+		targetPracticeInitialInsights,
+		targetPracticeFolderIds,
+		inScopeNodes,
+		nodeFolderIds,
+	} = scopedResolution;
 
 	const forceSet = new Set(options.forceRefreshIds ?? []);
 	const manifest = readObsidianManifest();
@@ -1089,12 +1217,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		directSourcesByFolderPath.set(resolved.folderPath, list);
 	}
 
-	// ── Load target chats (ONLY targetSummaries — never read unrelated chats!) ──
-	const targetChats = new Map<string, ChatRecord>();
-	for (const summary of targetSummaries) {
-		const chat = stores.chatStore.getChat(summary.id);
-		if (chat) targetChats.set(summary.id, chat);
-	}
+	// ── Target chats already loaded in resolveObsidianScopedTargets ──
 
 	// ── Phase 0a: Pre-resolve learning record target paths ──────────────────
 	interface PlannedSectionedPaper {
@@ -1257,55 +1380,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		});
 	}
 
-	// ── Phase 0b: Identify in-scope atomic notes & pre-resolve their Vault paths ──
-	const targetChatIdSet = new Set(targetChats.keys());
-	const targetNotesSourceIdSet = new Set<string>();
-	if (scopedFolderIds) {
-		for (const src of allSources) {
-			const fid = org.placements[src.id]?.folderId;
-			if (fid && scopedFolderIds.has(fid)) targetNotesSourceIdSet.add(src.id);
-		}
-	}
-
-	// Identify initial practice targets (without weak anchors yet) for scope & learning-record association
-	const targetPracticeInitialInsights = new Map<string, ReturnType<typeof extractPracticeInsights>>();
-	const targetPracticeFolderIds = new Set<string>();
-	for (const chat of targetChats.values()) {
-		if (chat.kind === "practice") {
-			targetPracticeInitialInsights.set(chat.id, extractPracticeInsights(chat, graph.nodes));
-			const fid = org.placements[chat.id]?.folderId;
-			if (fid) targetPracticeFolderIds.add(fid);
-		}
-	}
-
-	const nodeFolderIds = (node: GraphNode): Set<string> => {
-		const fids = new Set<string>();
-		for (const pt of node.provenance) {
-			const fid = org.placements[pt.chatId]?.folderId;
-			if (fid) fids.add(fid);
-		}
-		return fids;
-	};
-
-	const inScopeNodes: GraphNode[] =
-		scope === "all"
-			? [...graph.nodes]
-			: graph.nodes.filter((node) => {
-					if (node.provenance.some((pt) => targetChatIdSet.has(pt.chatId) || targetNotesSourceIdSet.has(pt.chatId))) {
-						return true;
-					}
-					for (const insight of targetPracticeInitialInsights.values()) {
-						if (insight.contextNodeIds.includes(node.id)) return true;
-						if (insight.problems.some((p) => p.targetNodeIds.includes(node.id))) return true;
-					}
-					const nfids = nodeFolderIds(node);
-					for (const pfid of targetPracticeFolderIds) {
-						if (nfids.has(pfid)) return true;
-					}
-					return false;
-				});
-
-	inScopeNodes.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+	// ── Phase 0b: In-scope atomic notes resolved above; pre-resolve their Vault paths ──
 
 	const atomicNoteResolutions = new Map<string, SyncNoteTargetResolution>();
 	const atomicNotePathById = new Map<string, string>();
@@ -1893,6 +1968,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 	}
 
 	// ── Phase 2: Render & Sync In-Scope Atomic Notes ────────────────────────
+	const allDeepenings = stores.obsidianDeepeningStore.readAllDeepenings();
 	const diskContentCache = new Map<string, string>();
 	const vaultFileContainsAnchor = (relPathWithExt: string, blockAnchor: string): boolean => {
 		const lhIdForRel = vaultIndex.diskLhIdByPath.get(relPathWithExt);
@@ -2130,6 +2206,11 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			});
 		}
 
+		const persistedDeepening = allDeepenings[node.id] ?? null;
+		if (persistedDeepening && persistedDeepening.deepenedAt > latestUpdatedAt) {
+			latestUpdatedAt = persistedDeepening.deepenedAt;
+		}
+
 		const renderedAtomic = renderObsidianAtomicNote({
 			node,
 			nodesById,
@@ -2140,7 +2221,8 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			provenanceSources,
 			practiceExamples,
 			weakPoints: atomicWeakPoints,
-			deepenStatus: "basic",
+			deepening: persistedDeepening,
+			deepenStatus: persistedDeepening ? "deepened" : "basic",
 		});
 
 		atomicNoteHasWeak.set(node.id, renderedAtomic.tags.includes("lh/薄弱点"));
@@ -2519,7 +2601,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			practiceCount,
 			paperCount,
 			atomicNoteCount: atomicNodesPresentOnDisk.length,
-			deepenedAtomicCount: 0,
+			deepenedAtomicCount: atomicNodesPresentOnDisk.filter((n) => Boolean(allDeepenings[n.id])).length,
 			notesSourceCount: allSources.filter((s) => sourceIdsInGraph.has(s.id)).length,
 			weakPointCount: allMaterializedWeakPoints.length,
 		},

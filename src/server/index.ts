@@ -86,3 +86,4 @@ export { codexCliInstallationResponse, codexCliStatusResponse, codexCliSettingsC
 export { listOfflineKits, resolveOfflineKitBundles } from "../visual-engine/kits.ts";
 export * from "./obsidian-vault.ts";
 export * from "./obsidian-sync.ts";
+export * from "./obsidian-deepen.ts";

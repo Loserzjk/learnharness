@@ -72,6 +72,7 @@ import {
 	resolveSettings,
 	isFileAccessFolder,
 	type AgentSettings,
+	type BackgroundModelRole,
 	type CompactionSettings,
 	type GraphSettings,
 	type MineruTier,
@@ -226,7 +227,7 @@ export function composeGraphTools(agent: AgentSettings | undefined, on: boolean)
  *  Pure — exported for tests. */
 export function composeRoleModel(
 	agent: AgentSettings | undefined,
-	role: "visualMaker" | "demoBuilder",
+	role: BackgroundModelRole,
 	provider: string,
 	id: string,
 	thinking: string,
@@ -1357,7 +1358,7 @@ export function AgentSection({
 	);
 }
 
-interface ModelThinkingRowProps {
+export interface ModelThinkingRowProps {
 	label: string;
 	hint: string;
 	rowTestid: string;
@@ -1391,7 +1392,7 @@ interface ModelThinkingRowProps {
 	trailing?: React.ReactNode;
 }
 
-function ModelThinkingRow({
+export function ModelThinkingRow({
 	label,
 	hint,
 	rowTestid,
