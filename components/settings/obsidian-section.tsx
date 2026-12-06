@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { FACTORY_SETTINGS, type ObsidianSettings } from "@/src/core";
-import { SettingsGroup, SettingsRow } from "./controls.tsx";
+import { SettingsGroup, SettingsRow, Toggle } from "./controls.tsx";
 
 interface ValidationState {
 	status: "idle" | "checking" | "valid" | "invalid";
@@ -18,13 +18,15 @@ export function ObsidianSection({
 }) {
 	const [vaultPath, setVaultPath] = useState(obsidian?.vaultPath ?? "");
 	const [rootFolder, setRootFolder] = useState(obsidian?.rootFolder ?? FACTORY_SETTINGS.obsidian.rootFolder);
+	const [autoSync, setAutoSync] = useState(obsidian?.autoSync ?? FACTORY_SETTINGS.obsidian.autoSync);
 	const [validation, setValidation] = useState<ValidationState>({ status: "idle" });
 	const [saving, setSaving] = useState(false);
 
 	useEffect(() => {
 		setVaultPath(obsidian?.vaultPath ?? "");
 		setRootFolder(obsidian?.rootFolder ?? FACTORY_SETTINGS.obsidian.rootFolder);
-	}, [obsidian?.vaultPath, obsidian?.rootFolder]);
+		setAutoSync(obsidian?.autoSync ?? FACTORY_SETTINGS.obsidian.autoSync);
+	}, [obsidian?.vaultPath, obsidian?.rootFolder, obsidian?.autoSync]);
 
 	const hasDesktopPicker =
 		typeof window !== "undefined" &&
@@ -65,7 +67,7 @@ export function ObsidianSection({
 		if (ok) {
 			setSaving(true);
 			try {
-				await onSectionChange("obsidian", { vaultPath: picked, rootFolder });
+				await onSectionChange("obsidian", { vaultPath: picked, rootFolder, autoSync });
 			} finally {
 				setSaving(false);
 			}
@@ -77,7 +79,7 @@ export function ObsidianSection({
 		if (!ok) return;
 		setSaving(true);
 		try {
-			await onSectionChange("obsidian", { vaultPath: vaultPath.trim(), rootFolder });
+			await onSectionChange("obsidian", { vaultPath: vaultPath.trim(), rootFolder, autoSync });
 		} finally {
 			setSaving(false);
 		}
@@ -131,6 +133,26 @@ export function ObsidianSection({
 					}}
 					placeholder="LearnHarness"
 					className="h-7 w-64 rounded-sm border border-border bg-background px-2 font-ui text-xs text-foreground outline-none focus:border-ring"
+				/>
+			</SettingsRow>
+
+			<SettingsRow
+				label="自动增量同步"
+				hint="默认关闭；开启后在会话回合或知识提取沉淀完成时自动同步当前会话"
+			>
+				<Toggle
+					checked={autoSync}
+					label="obsidian-auto-sync"
+					onChange={(next) => {
+						setAutoSync(next);
+						if (vaultPath.trim()) {
+							void onSectionChange("obsidian", {
+								vaultPath: vaultPath.trim(),
+								rootFolder,
+								autoSync: next,
+							});
+						}
+					}}
 				/>
 			</SettingsRow>
 

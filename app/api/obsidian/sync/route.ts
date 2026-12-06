@@ -1,4 +1,4 @@
-import { runObsidianSync } from "@/src/server";
+import { runObsidianSyncExclusive } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
@@ -16,7 +16,7 @@ export async function POST(request: Request) {
 		? record.forceRefreshIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
 		: undefined;
 
-	const result = runObsidianSync({
+	const result = await runObsidianSyncExclusive({
 		scope,
 		targetId: typeof record.targetId === "string" ? record.targetId : undefined,
 		forceRefreshIds,

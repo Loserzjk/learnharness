@@ -9,6 +9,10 @@ export interface ObsidianSyncManifestEntry {
 	managedHash: string;
 	folderId: string | null;
 	updatedAt: string;
+	/** LearnHarness 侧上次同步推导出的镜像路径，用于区分双端移动意图。 */
+	lhMirrorPath?: string;
+	/** LearnHarness 侧删除后在 Vault 中标记归档的时间戳。 */
+	archivedAt?: string;
 }
 
 export interface ObsidianSyncManifest {

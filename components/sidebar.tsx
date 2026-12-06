@@ -599,6 +599,43 @@ function SessionsSidebar() {
 	const ctxAnchorRef = useRef<HTMLElement | null>(null);
 	const [renamingId, setRenamingId] = useState<string | null>(null);
 	const [deleting, setDeleting] = useState<ChatListItem | null>(null);
+	const [obsidianSyncStatus, setObsidianSyncStatus] = useState<{ ok: boolean; text: string } | null>(null);
+
+	const runScopedObsidianSync = useCallback(async (scope: "folder" | "chat", targetId: string) => {
+		setObsidianSyncStatus({ ok: true, text: "正在同步到 Obsidian…" });
+		try {
+			const res = await fetch("/api/obsidian/sync", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ scope, targetId }),
+			});
+			const data = (await res.json().catch(() => ({}))) as {
+				ok?: boolean;
+				error?: string;
+				created?: unknown[];
+				updated?: unknown[];
+				skipped?: unknown[];
+				conflicts?: unknown[];
+			};
+			if (!res.ok || !data.ok) {
+				setObsidianSyncStatus({
+					ok: false,
+					text: data.error || "Obsidian 同步失败，请检查同步库配置。",
+				});
+				return;
+			}
+			const c = data.created?.length ?? 0;
+			const u = data.updated?.length ?? 0;
+			const s = data.skipped?.length ?? 0;
+			const f = data.conflicts?.length ?? 0;
+			setObsidianSyncStatus({
+				ok: true,
+				text: `已同步到 Obsidian（新增 ${c}，更新 ${u}，跳过 ${s}${f > 0 ? `，冲突 ${f}` : ""}）`,
+			});
+		} catch {
+			setObsidianSyncStatus({ ok: false, text: "Obsidian 同步请求失败。" });
+		}
+	}, []);
 
 	const openContext = (e: React.MouseEvent<HTMLButtonElement>, chat: ChatListItem) => {
 		e.preventDefault(); // suppress the native menu
@@ -1011,6 +1048,27 @@ function SessionsSidebar() {
 				</div>
 				</div>
 
+				{obsidianSyncStatus && (
+					<div
+						role="status"
+						data-testid="sidebar-obsidian-sync-status"
+						className={cn(
+							"mx-3 mt-2 flex items-start gap-2 rounded-md border px-2.5 py-1.5 text-xs",
+							obsidianSyncStatus.ok
+								? "border-border bg-accent/40 text-foreground"
+								: "border-destructive/40 bg-destructive/10 text-destructive",
+						)}
+					>
+						<span className="min-w-0 flex-1">{obsidianSyncStatus.text}</span>
+						<button
+							type="button"
+							onClick={() => setObsidianSyncStatus(null)}
+							className="shrink-0 text-muted-foreground hover:text-foreground"
+						>
+							关闭
+						</button>
+					</div>
+				)}
 				{folderFailure && (
 					<div role="alert" data-testid="sidebar-folder-error" className="mx-3 mt-2 flex items-start gap-2 text-xs text-error">
 						<span className="min-w-0 flex-1">{folderFailure}</span>
@@ -1122,6 +1180,18 @@ function SessionsSidebar() {
 						</button>
 						<button
 							type="button"
+							data-testid="ctx-sync-obsidian"
+							onClick={() => {
+								const chatId = ctxChatId;
+								setCtxChatId(null);
+								void runScopedObsidianSync("chat", chatId);
+							}}
+							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+						>
+							同步当前会话到 Obsidian
+						</button>
+						<button
+							type="button"
 							data-testid="ctx-delete"
 							onClick={() => {
 								const target = chats?.find((c) => c.id === ctxChatId);
@@ -1168,6 +1238,18 @@ function SessionsSidebar() {
 							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
 						>
 							New subfolder
+						</button>
+						<button
+							type="button"
+							data-testid="folder-ctx-sync-obsidian"
+							onClick={() => {
+								const folderId = ctxFolderId;
+								setCtxFolderId(null);
+								void runScopedObsidianSync("folder", folderId);
+							}}
+							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+						>
+							同步该文件夹到 Obsidian
 						</button>
 						<button
 							type="button"
