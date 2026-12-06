@@ -43,6 +43,7 @@ import {
 	type GraphSettings,
 	type ModelSlot,
 	type ModelSlotName,
+	type ObsidianSettings,
 	type RoleModelOverride,
 	type UserSettings,
 } from "./settings.ts";
@@ -104,6 +105,8 @@ export interface EffectiveSettings {
 	/** Compaction (owner round 14): resolved concrete — absent record
 	 *  section resolves to the factory 150k. */
 	compaction: Required<CompactionSettings>;
+	/** Obsidian 同步库设置，解析后总是有明确的 vaultPath 与 rootFolder。 */
+	obsidian: Required<ObsidianSettings>;
 	/** Custom endpoint, resolved concrete: baseUrl defaults "", models and
 	 *  user pins default to empty. */
 	customProvider: { baseUrl: string; models: CustomModel[]; overrides: Record<string, CustomModelOverride>; manualModels: string[] };
@@ -262,6 +265,10 @@ export function resolveSettings(record: UserSettings | null): EffectiveSettings 
 		compaction: {
 			thresholdTokens: record?.compaction?.thresholdTokens ?? FACTORY_SETTINGS.compaction.thresholdTokens,
 			includeReasoning: record?.compaction?.includeReasoning ?? FACTORY_SETTINGS.compaction.includeReasoning,
+		},
+		obsidian: {
+			vaultPath: record?.obsidian?.vaultPath ?? FACTORY_SETTINGS.obsidian.vaultPath,
+			rootFolder: record?.obsidian?.rootFolder ?? FACTORY_SETTINGS.obsidian.rootFolder,
 		},
 		customProvider: {
 			baseUrl: record?.customProvider?.baseUrl ?? "",

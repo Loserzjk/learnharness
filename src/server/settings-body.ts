@@ -26,9 +26,10 @@ import type {
 	GraphSettings,
 	ModelsSettings,
 	ModelSlot,
+	ObsidianSettings,
 	RoleModelOverride,
 } from "../core/settings.ts";
-import { BACKGROUND_MODEL_ROLES, CACHE_RETENTIONS, COMPACTION_THRESHOLD_FLOOR, CUSTOM_MODEL_PIN_FLOOR, EXTRACTION_CHUNK_TOKENS_FLOOR, isTranscriptMaxWidth, MODEL_SLOTS, TRANSCRIPT_WIDTH_MAX_REM, TRANSCRIPT_WIDTH_MIN_REM } from "../core/settings.ts";
+import { BACKGROUND_MODEL_ROLES, CACHE_RETENTIONS, COMPACTION_THRESHOLD_FLOOR, CUSTOM_MODEL_PIN_FLOOR, EXTRACTION_CHUNK_TOKENS_FLOOR, isTranscriptMaxWidth, MODEL_SLOTS, normalizeObsidianRootFolder, TRANSCRIPT_WIDTH_MAX_REM, TRANSCRIPT_WIDTH_MIN_REM } from "../core/settings.ts";
 import { WRITABLE_TOOL_KEYS } from "../core/pending.ts";
 import { isSearchEngineId, SEARCH_ENGINES } from "../core/search.ts";
 import { isDictationLanguage } from "../core/dictation.ts";
@@ -568,6 +569,30 @@ export function parseCustomModelOverridesBody(
 	return { ok: true, settings: out };
 }
 
+/** obsidian: { vaultPath?: string, rootFolder?: string } */
+export function parseObsidianSettingsBody(body: unknown): SettingsBodyResult<ObsidianSettings> {
+	const raw = asRecord(body);
+	if (!raw) return { ok: false, error: "Invalid JSON body" };
+	const settings: ObsidianSettings = {};
+	if (raw.vaultPath !== undefined) {
+		if (typeof raw.vaultPath !== "string" || /[\0\r\n]/.test(raw.vaultPath)) {
+			return { ok: false, error: "vaultPath must be a valid path string" };
+		}
+		settings.vaultPath = raw.vaultPath.trim();
+	}
+	if (raw.rootFolder !== undefined) {
+		if (typeof raw.rootFolder !== "string") {
+			return { ok: false, error: "rootFolder must be a string" };
+		}
+		const normalized = normalizeObsidianRootFolder(raw.rootFolder);
+		if (normalized === null) {
+			return { ok: false, error: "rootFolder must be a safe relative folder name without traversal" };
+		}
+		settings.rootFolder = normalized;
+	}
+	return { ok: true, settings };
+}
+
 /** The section→parser map for PUT /api/settings/[section]. The custom endpoint
  *  is NOT a section — it connects via POST /api/custom-provider. */
 export const SETTINGS_SECTIONS = {
@@ -582,6 +607,7 @@ export const SETTINGS_SECTIONS = {
 	claudeCode: parseClaudeCodeSettingsBody,
 	antigravityCli: parseClaudeCodeSettingsBody,
 	codexCli: parseClaudeCodeSettingsBody,
+	obsidian: parseObsidianSettingsBody,
 } as const;
 
 export type SettingsSectionName = keyof typeof SETTINGS_SECTIONS;

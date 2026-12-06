@@ -530,6 +530,14 @@ export interface CompactionSettings {
 	includeReasoning?: boolean;
 }
 
+/** Obsidian 同步库设置（delta 段）：本地 Vault 根目录与托管子目录名。 */
+export interface ObsidianSettings {
+	/** 本地 Obsidian Vault 根目录路径；空或缺失表示尚未配置。 */
+	vaultPath?: string;
+	/** 同步库内的托管子目录名，默认 "LearnHarness"；空字符串 "" 表示直接同步到 Vault 根目录。 */
+	rootFolder?: string;
+}
+
 /** THE record. Every section optional (delta); unknown top-level keys are
  *  preserved verbatim by the sanitizer (forward-compat with newer records). */
 export interface UserSettings {
@@ -549,6 +557,7 @@ export interface UserSettings {
 	appearance?: AppearanceSettings;
 	graph?: GraphSettings;
 	compaction?: CompactionSettings;
+	obsidian?: ObsidianSettings;
 	[key: string]: unknown;
 }
 
@@ -582,6 +591,7 @@ export interface FactorySettings {
 	};
 	graph: Required<GraphSettings>;
 	compaction: Required<CompactionSettings>;
+	obsidian: Required<ObsidianSettings>;
 }
 
 export const FACTORY_SETTINGS: FactorySettings = {
@@ -604,6 +614,7 @@ export const FACTORY_SETTINGS: FactorySettings = {
 	},
 	graph: { enabled: true, rendering: true, extractionChunkTokens: 4096 },
 	compaction: { thresholdTokens: 150_000, includeReasoning: false },
+	obsidian: { vaultPath: "", rootFolder: "LearnHarness" },
 };
 
 /** The chunk budget's validated floor (GraphSettings.extractionChunkTokens
@@ -915,6 +926,35 @@ function sanitizeCompaction(raw: Record<string, unknown>): CompactionSettings {
 	return out;
 }
 
+/** 校验并规范化 Obsidian 托管子目录名：允许 ""（直接指向 Vault 根）或不含路径穿越的安全相对子路径。 */
+export function normalizeObsidianRootFolder(raw: string): string | null {
+	const trimmed = raw.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+	if (trimmed === "") return "";
+	if (/[\0\r\n]/.test(trimmed) || /^[a-zA-Z]:/.test(trimmed)) return null;
+	const segments = trimmed.split("/");
+	if (segments.some((seg) => !seg || seg === "." || seg === ".." || /[<>:"|?*]/.test(seg))) {
+		return null;
+	}
+	return segments.join("/");
+}
+
+function sanitizeObsidian(raw: Record<string, unknown>): ObsidianSettings {
+	const out: ObsidianSettings = {};
+	if (typeof raw.vaultPath === "string") {
+		const trimmed = raw.vaultPath.trim();
+		if (!/[\0\r\n]/.test(trimmed)) {
+			out.vaultPath = trimmed;
+		}
+	}
+	if (typeof raw.rootFolder === "string") {
+		const normalized = normalizeObsidianRootFolder(raw.rootFolder);
+		if (normalized !== null) {
+			out.rootFolder = normalized;
+		}
+	}
+	return out;
+}
+
 /**
  * Coerce arbitrary JSON (disk file, network body) into a valid delta record:
  * known fields validated strictly (invalid ones drop/clamp per module doc),
@@ -973,6 +1013,9 @@ export function sanitizeUserSettings(raw: unknown): UserSettings | null {
 	}
 	if (r.compaction !== undefined && r.compaction !== null && typeof r.compaction === "object") {
 		out.compaction = sanitizeCompaction(r.compaction as Record<string, unknown>);
+	}
+	if (r.obsidian !== undefined && r.obsidian !== null && typeof r.obsidian === "object" && !Array.isArray(r.obsidian)) {
+		out.obsidian = sanitizeObsidian(r.obsidian as Record<string, unknown>);
 	}
 	// Unknown top-level keys ride along untouched (forward-compat). One
 	// known-DEAD key is stripped instead of riding: `chat` (the old
