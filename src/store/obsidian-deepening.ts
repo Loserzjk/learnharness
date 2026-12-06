@@ -2,18 +2,15 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { PATHS } from "../../config.ts";
 import type { AtomicDeepeningRecord } from "../core/obsidian-deepening.ts";
+import type { ObsidianDeepeningStore } from "../core/ports.ts";
 import { writeFileAtomicSync } from "./atomic-write.ts";
 
-interface DeepeningStoreDiskPayload {
-	version: 1;
-	records: Record<string, AtomicDeepeningRecord>;
-}
+export type { ObsidianDeepeningStore };
+export const CURRENT_OBSIDIAN_DEEPENING_VERSION = 1;
 
-export interface ObsidianDeepeningStore {
-	readAllDeepenings(): Record<string, AtomicDeepeningRecord>;
-	readDeepening(nodeId: string): AtomicDeepeningRecord | undefined;
-	upsertDeepening(record: AtomicDeepeningRecord): Promise<AtomicDeepeningRecord>;
-	removeDeepening(nodeId: string): Promise<boolean>;
+interface DeepeningStoreDiskPayload {
+	version: number;
+	records: Record<string, AtomicDeepeningRecord>;
 }
 
 const DEEPENING_FILENAME = "obsidian-atomic-deepening.json";
@@ -36,23 +33,35 @@ function isValidRecord(value: unknown): value is AtomicDeepeningRecord {
 }
 
 function readRecordsFromDisk(filePath: string): Record<string, AtomicDeepeningRecord> {
+	let parsed: Partial<DeepeningStoreDiskPayload> | undefined;
 	try {
 		if (!fs.existsSync(filePath)) return {};
 		const raw = fs.readFileSync(filePath, "utf-8");
-		const parsed = JSON.parse(raw) as Partial<DeepeningStoreDiskPayload>;
-		if (!parsed || typeof parsed !== "object" || !parsed.records || typeof parsed.records !== "object") {
-			return {};
-		}
-		const clean: Record<string, AtomicDeepeningRecord> = {};
-		for (const [id, entry] of Object.entries(parsed.records)) {
-			if (isValidRecord(entry)) {
-				clean[id] = entry;
-			}
-		}
-		return clean;
+		parsed = JSON.parse(raw) as Partial<DeepeningStoreDiskPayload>;
 	} catch {
 		return {};
 	}
+	if (
+		parsed &&
+		typeof parsed === "object" &&
+		typeof parsed.version === "number" &&
+		parsed.version > CURRENT_OBSIDIAN_DEEPENING_VERSION
+	) {
+		throw new Error(
+			`Obsidian deepening store is stamped with schema version ${parsed.version}, ` +
+				`but this build understands only ${CURRENT_OBSIDIAN_DEEPENING_VERSION}. Upgrade the app before reading or writing deepening records.`,
+		);
+	}
+	if (!parsed || typeof parsed !== "object" || !parsed.records || typeof parsed.records !== "object") {
+		return {};
+	}
+	const clean: Record<string, AtomicDeepeningRecord> = {};
+	for (const [id, entry] of Object.entries(parsed.records)) {
+		if (isValidRecord(entry)) {
+			clean[id] = entry;
+		}
+	}
+	return clean;
 }
 
 function enqueueFileWrite<T>(filePath: string, task: () => T): Promise<T> {
@@ -85,7 +94,7 @@ export function createObsidianDeepeningStore(explicitPath?: string): ObsidianDee
 			return enqueueFileWrite(filePath, () => {
 				const records = readRecordsFromDisk(filePath);
 				records[record.nodeId] = record;
-				const payload: DeepeningStoreDiskPayload = { version: 1, records };
+				const payload: DeepeningStoreDiskPayload = { version: CURRENT_OBSIDIAN_DEEPENING_VERSION, records };
 				fs.mkdirSync(path.dirname(filePath), { recursive: true });
 				writeFileAtomicSync(filePath, `${JSON.stringify(payload, null, 2)}\n`);
 				return record;
@@ -98,7 +107,7 @@ export function createObsidianDeepeningStore(explicitPath?: string): ObsidianDee
 				const records = readRecordsFromDisk(filePath);
 				if (!(nodeId in records)) return false;
 				delete records[nodeId];
-				const payload: DeepeningStoreDiskPayload = { version: 1, records };
+				const payload: DeepeningStoreDiskPayload = { version: CURRENT_OBSIDIAN_DEEPENING_VERSION, records };
 				fs.mkdirSync(path.dirname(filePath), { recursive: true });
 				writeFileAtomicSync(filePath, `${JSON.stringify(payload, null, 2)}\n`);
 				return true;

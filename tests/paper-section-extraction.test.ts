@@ -9,7 +9,7 @@ import {
 	PAPER_SYNTHESIS_SECTION_ID,
 } from "../src/core/contracts/chat.ts";
 import type { CoverageEntry, GraphChain, GraphNode, NotesSource, SessionCheckpoint } from "../src/core/contracts/graph.ts";
-import { coverageOfRecord } from "../src/core/coverage.ts";
+import { coverageOfRecord, extractionMessagesForRecord } from "../src/core/coverage.ts";
 import { getGraph } from "../src/core/graph.ts";
 import { newAnswerResult, newUserMessage, type LhMessage } from "../src/core/native-messages.ts";
 import type { ChatStore, GraphStore } from "../src/core/ports.ts";
@@ -164,6 +164,29 @@ describe("coverageOfRecord — sectioned paper sessions", () => {
 		assert.equal(visible[0]!.message.id, "t1");
 		assert.equal(visible[0]!.sectionId, undefined);
 		assert.equal(cov.uncoveredCount, 1);
+	});
+
+	it("excludes archived paper sections from extractionMessagesForRecord, coverageOfRecord, and transcriptView", () => {
+		const record = sectionedPaperRecord();
+		record.paper!.sections!["sec-arch"] = {
+			sectionId: "sec-arch",
+			title: "Archived Section",
+			archived: true,
+			updatedAt: "2026-12-06T00:00:00.000Z",
+			messages: [
+				user("ua", "旧版问题"),
+				teacher("ta", "这是已归档小节里的旧讲解，不应当被纳入覆盖率统计或知识图谱提取。"),
+			],
+		};
+
+		const extractedIds = extractionMessagesForRecord(record).map((m) => m.message.id);
+		assert.equal(extractedIds.includes("ta"), false, "archived section messages must be skipped");
+
+		const cov = coverageOfRecord(record, [], record.id);
+		assert.equal(cov.slots.some((s) => s.sectionId === "sec-arch" || s.message.id === "ta"), false);
+
+		const tv = transcriptView(record);
+		assert.equal(tv.includes("TEACHER [ta]"), false);
 	});
 });
 

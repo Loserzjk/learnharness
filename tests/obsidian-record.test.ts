@@ -847,4 +847,250 @@ describe("Sectioned & Legacy Paper Export Projection (Ticket 05)", () => {
 		assert.ok(res.markdown.includes("Legacy paragraph one. ^p1"));
 		assert.ok(res.markdown.includes("第一段中文译文。"));
 	});
+
+	it("renders native practice-thinking submissions inside active-recall Callout and falls back when unconcluded", async () => {
+		const { newThinkingMessage, PRACTICE_CONCLUDE_TOOL, PRACTICE_PROBLEM_TOOL } = await import("../src/core/native-messages.ts");
+		const pngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64");
+		const think1 = { ...newThinkingMessage("tc_p1", "先用分部积分拆分 \\(u = x\\)。"), id: "m_thk_1", timestamp: 2001 };
+		const think2 = {
+			...newThinkingMessage("tc_p1", "补充第二步代换边界条件。", [{ type: "image", data: pngB64, mimeType: "image/png" }]),
+			id: "m_thk_2",
+			timestamp: 2002,
+		};
+		const thinkOpen = {
+			...newThinkingMessage("tc_p2", "未结题时的草稿思路。"),
+			id: "m_thk_open",
+			timestamp: 2012,
+		};
+
+		const chat = {
+			id: "chat_prac_thinking",
+			kind: "practice",
+			title: "分部积分与草稿思维",
+			createdAt: "2026-12-06T00:00:00.000Z",
+			updatedAt: "2026-12-06T00:05:00.000Z",
+			messages: [
+				{
+					id: "m_pose1",
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: "tc_p1",
+							name: PRACTICE_PROBLEM_TOOL,
+							arguments: { statement: "计算 $\\int x e^x dx$", modelSolution: "$(x - 1)e^x + C$" },
+						},
+					],
+					timestamp: 2000,
+				},
+				{
+					id: "m_pose1_res",
+					role: "toolResult",
+					toolCallId: "tc_p1",
+					toolName: PRACTICE_PROBLEM_TOOL,
+					isError: false,
+					content: [{ type: "text", text: "ok" }],
+					details: {},
+					timestamp: 2000,
+				},
+				think1,
+				think2,
+				{
+					id: "m_con1",
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: "tc_c1",
+							name: PRACTICE_CONCLUDE_TOOL,
+							arguments: { outcome: "solved", verdict: "方向准确，最终得出正确原函数。" },
+						},
+					],
+					timestamp: 2003,
+				},
+				{
+					id: "m_con1_res",
+					role: "toolResult",
+					toolCallId: "tc_c1",
+					toolName: PRACTICE_CONCLUDE_TOOL,
+					isError: false,
+					content: [{ type: "text", text: "ok" }],
+					details: { problemCallId: "tc_p1" },
+					timestamp: 2003,
+				},
+				{
+					id: "m_pose2",
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: "tc_p2",
+							name: PRACTICE_PROBLEM_TOOL,
+							arguments: { statement: "未结题第二题" },
+						},
+					],
+					timestamp: 2010,
+				},
+				{
+					id: "m_pose2_res",
+					role: "toolResult",
+					toolCallId: "tc_p2",
+					toolName: PRACTICE_PROBLEM_TOOL,
+					isError: false,
+					content: [{ type: "text", text: "ok" }],
+					details: {},
+					timestamp: 2011,
+				},
+				thinkOpen,
+			],
+		} as unknown as ChatRecord;
+
+		const res = renderObsidianLearningRecord(chat, { folderPath: "微积分" });
+		assert.ok(res.markdown.includes("**学习者思路 / 作答（1）：** 先用分部积分拆分 $u = x$。"));
+		assert.ok(res.markdown.includes("**学习者思路 / 作答（2）：**"));
+		assert.ok(res.markdown.includes("补充第二步代换边界条件。"));
+		assert.ok(res.markdown.includes("> 评判结论") === false);
+		assert.ok(res.markdown.includes("> [!tip]- 参考解答与评判结论"));
+		assert.ok(res.markdown.includes("**评判结论：** 独立解出"));
+		assert.ok(res.markdown.includes("> [!tip]- 学习者思路 / 作答"));
+		assert.ok(res.markdown.includes("未结题时的草稿思路。"));
+		assert.equal((res.markdown.match(/先用分部积分拆分/g) ?? []).length, 1, "concluded thinking must not render twice");
+		assert.equal(res.assets.some((a) => a.filename.endsWith(".png")), true);
+		const pngAsset = res.assets.find((a) => a.filename.endsWith(".png"))!;
+		assert.ok(res.markdown.includes(`![[资源/${pngAsset.filename}]]`));
+	});
+
+	it("materializes inline ImageContent blocks from user messages, tool results, and pluginAnswer.images into 资源/ embeds", async () => {
+		const { newUserMessage } = await import("../src/core/native-messages.ts");
+		const pngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]).toString("base64");
+		const jpegB64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 2]).toString("base64");
+		const webpB64 = Buffer.from("RIFF1234WEBP").toString("base64");
+		const gifB64 = Buffer.from("GIF89a123").toString("base64");
+
+		const userMsg = {
+			...newUserMessage("请看我的手写推导过程：", [{ type: "image", data: pngB64, mimeType: "image/png" }]),
+			id: "m_u_img",
+			timestamp: 1000,
+		};
+
+		const chat = {
+			id: "chat_inline_images",
+			kind: "teach",
+			title: "附图交互记录",
+			createdAt: "2026-12-06T00:00:00.000Z",
+			updatedAt: "2026-12-06T00:05:00.000Z",
+			messages: [
+				userMsg,
+				{
+					id: "m_q_img",
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: "tc_q_img",
+							name: "explain",
+							arguments: { question: "画出相位图并解释稳定性。" },
+						},
+					],
+					timestamp: 1001,
+				},
+				{
+					id: "m_q_img_res",
+					role: "toolResult",
+					toolCallId: "tc_q_img",
+					toolName: "explain",
+					isError: false,
+					content: [{ type: "text", text: "ok" }],
+					details: {
+						questionText: "画出相位图并解释稳定性。",
+						text: "原点为稳定焦点。",
+						note: "线性化后特征值实部为负。",
+						images: {
+							answer: [{ type: "image", data: jpegB64, mimeType: "image/jpeg" }],
+							thinking: [{ type: "image", data: webpB64, mimeType: "image/webp" }],
+						},
+					},
+					timestamp: 1002,
+				},
+				{
+					id: "m_pq_img",
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: "tc_pq_img",
+							name: "sketch_question",
+							arguments: { type: "check", question: "标出稳态吸引子轨迹。" },
+						},
+					],
+					lhQuestions: {
+						"0": {
+							protocolVersion: 1,
+							questionId: "q_plug_1",
+							pluginId: "sketch-plugin",
+							typeId: "phase-sketch",
+							contractVersion: 1,
+							label: "相图绘制",
+							variant: "teach",
+							occurrence: {
+								messageId: "m_pq_img",
+								contentIndex: 0,
+								toolCallId: "tc_pq_img",
+								toolName: "sketch_question",
+							},
+							showThinking: true,
+							requiresAnswerRefinement: false,
+							questionSchema: { type: "object" },
+							answerSchema: { type: "string" },
+							input: { type: "check", nodeId: "n_phase", question: "标出稳态吸引子轨迹。", payload: {} },
+						},
+					},
+					timestamp: 1003,
+				},
+				{
+					id: "m_pq_img_res",
+					role: "toolResult",
+					toolCallId: "tc_pq_img",
+					toolName: "sketch_question",
+					isError: false,
+					content: [{ type: "text", text: "ok" }],
+					lhQuestionOccurrence: {
+						messageId: "m_pq_img",
+						contentIndex: 0,
+						toolCallId: "tc_pq_img",
+						toolName: "sketch_question",
+					},
+					details: {
+						kind: "plugin-question",
+						questionId: "q_plug_1",
+						pluginId: "sketch-plugin",
+						typeId: "phase-sketch",
+						contractVersion: 1,
+						answer: "螺线收敛至原点",
+						thinking: "阻尼项导致振幅衰减",
+						images: {
+							readingThinking: [{ type: "image", data: gifB64, mimeType: "image/gif" }],
+						},
+						answeredAt: "2026-12-06T00:04:00.000Z",
+					},
+					timestamp: 1004,
+				},
+			],
+		} as unknown as ChatRecord;
+
+		const res = renderObsidianLearningRecord(chat, { folderPath: "动力系统" });
+		assert.equal(res.assets.length, 4);
+		const pngAsset = res.assets.find((a) => a.filename.endsWith(".png"));
+		const jpgAsset = res.assets.find((a) => a.filename.endsWith(".jpg"));
+		const webpAsset = res.assets.find((a) => a.filename.endsWith(".webp"));
+		const gifAsset = res.assets.find((a) => a.filename.endsWith(".gif"));
+		assert.ok(pngAsset && jpgAsset && webpAsset && gifAsset);
+		assert.ok(res.markdown.includes(`![[资源/${pngAsset.filename}]]`));
+		assert.ok(res.markdown.includes(`![[资源/${jpgAsset.filename}]]`));
+		assert.ok(res.markdown.includes(`![[资源/${webpAsset.filename}]]`));
+		assert.ok(res.markdown.includes(`![[资源/${gifAsset.filename}]]`));
+		assert.ok(res.markdown.includes("**作答附图：**"));
+		assert.ok(res.markdown.includes("**思考附图：**"));
+		assert.ok(res.markdown.includes("**阅读思考附图：**"));
+	});
 });

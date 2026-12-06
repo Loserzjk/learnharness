@@ -255,6 +255,19 @@ describe("Obsidian open folder & obsidian:// URI route (Ticket 02)", () => {
 			assert.ok(opened[1]!.startsWith("obsidian://open?"));
 			assert.ok(opened[1]!.includes(`vault=${encodeURIComponent(path.basename(TMP_VAULT))}`));
 			assert.ok(opened[1]!.includes(encodeURIComponent("LearnHarness/未分类/测试会话.md")));
+
+			// Omitted relativePath with action=obsidian defaults to root overview note 00-总览索引.md
+			const defaultUriRes = await POST(
+				new Request("http://127.0.0.1:3000/api/obsidian/open", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ action: "obsidian" }),
+				}),
+			);
+			assert.equal(defaultUriRes.status, 200);
+			assert.equal(opened.length, 3);
+			assert.ok(opened[2]!.startsWith("obsidian://open?"));
+			assert.ok(opened[2]!.includes(encodeURIComponent("LearnHarness/00-总览索引.md")));
 		} finally {
 			folderOpenerOverride.current = prevOpener;
 		}
@@ -349,6 +362,7 @@ describe("Obsidian baseline incremental sync, YAML merge, annotations & conflict
 
 		const initialTeachContent = fs.readFileSync(teachFile, "utf-8");
 		assert.ok(initialTeachContent.includes(`lh_id: "chat:${teachChat.id}"`));
+		assert.ok(initialTeachContent.includes("lh_source: LearnHarness"));
 		assert.ok(initialTeachContent.includes("<!-- lh:managed:start -->"));
 		assert.ok(initialTeachContent.includes("<!-- lh:managed:end -->"));
 		assert.ok(initialTeachContent.includes("## 我的笔记"));
@@ -2778,5 +2792,124 @@ describe("Obsidian Three-Tier .canvas Graph Boards, Layout Projection & Migratio
 		verifyCanvasFileOnDisk(path.join(vaultDir, "已归档专题", "_知识图谱.canvas"), vaultDir, "");
 		verifyCanvasFileOnDisk(path.join(vaultDir, "已归档专题", "经典卷积网络-知识图谱.canvas"), vaultDir, "");
 		assertZeroDanglingLinks(vaultDir);
+	});
+});
+
+describe("Review fixes — manifest schema refusal & partial sync index fallback", () => {
+	it("refuses newer obsidian-manifest schema versions (version > 1) without overwriting", async () => {
+		const { createObsidianManifestStore } = await import("../src/store/obsidian-manifest.ts");
+		const manifestFile = path.join(TMP_ROOT, "future-manifest.json");
+		const futurePayload = JSON.stringify({ version: 2, entries: { "chat:1": {} }, weakPoints: [] }, null, 2);
+		fs.writeFileSync(manifestFile, futurePayload, "utf-8");
+
+		const manifestStore = createObsidianManifestStore(manifestFile);
+		assert.throws(() => manifestStore.read(), /newer|version 2/i);
+		assert.throws(
+			() =>
+				manifestStore.write({
+					version: 2,
+					entries: {},
+				}),
+			/newer|version 2/i,
+		);
+		assert.equal(fs.readFileSync(manifestFile, "utf-8"), futurePayload);
+	});
+
+	it("avoids emitting [[undefined|...]] in index files during partial sync when untouched folders lack _索引.md", async () => {
+		const { stores } = await import("../src/server/stores.ts");
+		const { PUT: putSettings } = await import("../app/api/settings/[section]/route.ts");
+		const { POST: syncPost } = await import("../app/api/obsidian/sync/route.ts");
+
+		for (const c of stores.chatStore.listChats()) {
+			stores.chatStore.deleteChat(c.id);
+		}
+		stores.graphStore.rewriteLedgers({ nodes: [], chains: [], coverage: [], checkpoints: [] });
+		stores.graphStore.deleteSources(new Set(stores.graphStore.readSources().map((s) => s.id)));
+		stores.sourceOrganizationStore.write({ version: 1, folders: [], placements: {} });
+		stores.graphStore.writePositions({});
+		const manifestPath = path.join(TMP_DATA, "obsidian-sync-manifest.json");
+		if (fs.existsSync(manifestPath)) fs.unlinkSync(manifestPath);
+
+		const vaultDir = path.join(TMP_ROOT, "vault-partial-no-undef");
+		fs.mkdirSync(vaultDir, { recursive: true });
+		await putSettings(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: vaultDir, rootFolder: "LearnHarness", autoSync: false }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+
+		const now = "2026-12-06T00:00:00.000Z";
+		const msgBase = {
+			role: "assistant" as const,
+			api: "openai-responses" as const,
+			provider: "openai",
+			model: "gpt-4o",
+			usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop" as const,
+			timestamp: 1000,
+		};
+
+		const syncedChat = stores.chatStore.createChat("部分同步会话");
+		stores.chatStore.saveMessages(syncedChat.id, [{ ...msgBase, id: "m_ps1", content: [{ type: "text", text: "局部讲解内容。" }] }]);
+
+		const untouchedTop = stores.chatStore.createChat("未同步顶层目录会话");
+		stores.chatStore.saveMessages(untouchedTop.id, [{ ...msgBase, id: "m_ps2", content: [{ type: "text", text: "待后续同步。" }] }]);
+
+		const untouchedSub = stores.chatStore.createChat("未同步子目录会话");
+		stores.chatStore.saveMessages(untouchedSub.id, [{ ...msgBase, id: "m_ps3", content: [{ type: "text", text: "待后续子目录同步。" }] }]);
+
+		stores.sourceOrganizationStore.write({
+			version: 1,
+			folders: [
+				{ id: "f-active-parent", name: "已同步父目录", parentId: null, createdAt: now },
+				{ id: "f-untouched-sub", name: "未同步子目录", parentId: "f-active-parent", createdAt: now },
+				{ id: "f-untouched-top", name: "未同步顶层目录", parentId: null, createdAt: now },
+			],
+			placements: {
+				[syncedChat.id]: { folderId: "f-active-parent" },
+				[untouchedSub.id]: { folderId: "f-untouched-sub" },
+				[untouchedTop.id]: { folderId: "f-untouched-top" },
+			},
+		});
+
+		// Sync only the two untouched chats first so their notes exist in Vault, then remove their `_索引.md` files before partial sync
+		await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "chat", targetId: untouchedTop.id }),
+			}),
+		);
+		await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "chat", targetId: untouchedSub.id }),
+			}),
+		);
+
+		const targetRoot = path.join(vaultDir, "LearnHarness");
+		fs.unlinkSync(path.join(targetRoot, "未同步顶层目录", "_索引.md"));
+		fs.unlinkSync(path.join(targetRoot, "已同步父目录", "未同步子目录", "_索引.md"));
+
+		const res = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "chat", targetId: syncedChat.id }),
+			}),
+		);
+		assert.equal(res.status, 200);
+
+		const rootIndex = fs.readFileSync(path.join(targetRoot, "00-总览索引.md"), "utf-8");
+		const parentIndex = fs.readFileSync(path.join(targetRoot, "已同步父目录", "_索引.md"), "utf-8");
+		assert.equal(rootIndex.includes("[[undefined"), false, "root index must never contain [[undefined");
+		assert.equal(parentIndex.includes("[[undefined"), false, "parent index must never contain [[undefined");
+		assert.ok(rootIndex.includes("未同步顶层目录"));
+		assert.ok(parentIndex.includes("未同步子目录"));
+		assertZeroDanglingLinks(targetRoot);
 	});
 });

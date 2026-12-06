@@ -529,4 +529,143 @@ describe("Ticket 08 Slice 2 — deepening store, context aggregation, BYOK gatin
 			configureWorkerRequestAdmission(() => effectiveSettings().agent.workerRequestConcurrency);
 		}
 	});
+
+	it("refuses newer obsidian-deepening store schema versions (version > 1) without overwriting", async () => {
+		const { createObsidianDeepeningStore } = await import("../src/store/obsidian-deepening.ts");
+		const storeFile = path.join(testRoot, "future-deepening.json");
+		const futurePayload = JSON.stringify({ version: 2, records: { n_future: { nodeId: "n_future" } } }, null, 2);
+		fs.writeFileSync(storeFile, futurePayload, "utf-8");
+
+		const store = createObsidianDeepeningStore(storeFile);
+		assert.throws(() => store.readAllDeepenings(), /newer|version 2/i);
+		assert.throws(() => store.readDeepening("n_future"), /newer|version 2/i);
+		await assert.rejects(
+			() =>
+				store.upsertDeepening({
+					nodeId: "n_new",
+					deepenedAt: "2026-12-06T12:00:00.000Z",
+					model: "openai:gpt-4o-mini",
+					thinkingLevel: "low",
+					sourceFingerprint: "fp",
+					significantSourceKey: "sig",
+					provenanceCount: 1,
+					significantSourceCount: 0,
+					intuition: "i",
+					conditionsAndBoundaries: "c",
+					pitfallsAndCounterexamples: "p",
+					selfCheckQuestions: [],
+				}),
+			/newer|version 2/i,
+		);
+		await assert.rejects(() => store.removeDeepening("n_future"), /newer|version 2/i);
+		assert.equal(fs.readFileSync(storeFile, "utf-8"), futurePayload);
+	});
+
+	it("prevents cross-chat weak-point leakage in matchesWeakPointForNode when another provenance chat has empty messageId", async () => {
+		const { createObsidianDeepeningService } = await import("../src/server/obsidian-deepen.ts");
+		const { createObsidianDeepeningStore } = await import("../src/store/obsidian-deepening.ts");
+
+		const node: GraphNode = {
+			id: "n_cross_iso",
+			name: "贝叶斯公式",
+			statement: "后验概率正比于先验与似然的乘积。",
+			aliases: [],
+			createdAt: "2026-12-06T09:00:00.000Z",
+			provenance: [
+				{ chatId: "c_clean", messageId: "m_bayes" },
+				{ chatId: "c_other", messageId: "" },
+			],
+		};
+
+		const chatClean = {
+			id: "c_clean",
+			kind: "teach",
+			title: "概率论推导",
+			createdAt: "2026-12-06T09:00:00.000Z",
+			updatedAt: "2026-12-06T09:10:00.000Z",
+			messages: [
+				{ id: "m_bayes", role: "assistant", content: [{ type: "text", text: "贝叶斯定理连接先验与后验。" }], timestamp: 1 },
+				{
+					id: "m_unrelated_q",
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: "tc_uq",
+							name: "quiz",
+							arguments: {
+								question: "泊松分布的期望是多少？",
+								correctAnswer: "a",
+								options: [{ id: "a", text: "lambda" }],
+							},
+						},
+					],
+					timestamp: 2,
+				},
+				{
+					id: "m_unrelated_r",
+					role: "toolResult",
+					toolCallId: "tc_uq",
+					toolName: "quiz",
+					isError: false,
+					content: [{ type: "text", text: "skipped" }],
+					details: { questionText: "泊松分布的期望是多少？", dismissed: true },
+					timestamp: 3,
+				},
+			],
+		} as unknown as ChatRecord;
+
+		const chatOther = {
+			id: "c_other",
+			kind: "teach",
+			title: "另一场对话",
+			createdAt: "2026-12-06T09:20:00.000Z",
+			updatedAt: "2026-12-06T09:25:00.000Z",
+			messages: [
+				{ id: "m_other", role: "assistant", content: [{ type: "text", text: "复盘贝叶斯推断直觉。" }], timestamp: 1 },
+			],
+		} as unknown as ChatRecord;
+
+		let capturedPrompt = "";
+		const deepeningStore = createObsidianDeepeningStore(path.join(testRoot, "cross-chat-isolation.json"));
+		const service = createObsidianDeepeningService({
+			deepeningStore,
+			engineResolver: () => {
+				const faux = createFauxCore({});
+				faux.setResponses([
+					(ctx) => {
+						const norm = normalizeContext(ctx);
+						capturedPrompt = norm.messages.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n");
+						return fauxAssistantMessage(
+							[
+								fauxToolCall("submit_atomic_deepening", {
+									intuition: "用新证据比例更新先验权重。",
+									conditionsAndBoundaries: "边缘概率分母非零。",
+									pitfallsAndCounterexamples: "忽略基础率谬误。",
+									selfCheckQuestions: [{ question: "分母是什么？", answer: "证据的全概率。" }],
+								}),
+							],
+							{ stopReason: "toolUse" },
+						);
+					},
+				]);
+				return { model: faux.getModel(), streamFn: faux.streamSimple };
+			},
+			readSettings: () => ({ version: 1, models: { cheap } }),
+			providerKeyPresent: () => true,
+			readGraph: () => ({ nodes: [node], chains: [], checkpoints: [], positions: {} }),
+			listChatSummaries: (): ChatSummary[] => [
+				{ id: "c_clean", kind: "teach", title: "概率论推导", createdAt: "2026-12-06T09:00:00.000Z", updatedAt: "2026-12-06T09:10:00.000Z", messageCount: 3, phase: "teach", pendingQuestion: false, pendingProblem: false },
+				{ id: "c_other", kind: "teach", title: "另一场对话", createdAt: "2026-12-06T09:20:00.000Z", updatedAt: "2026-12-06T09:25:00.000Z", messageCount: 1, phase: "teach", pendingQuestion: false, pendingProblem: false },
+			],
+			getChat: (id) => (id === "c_clean" ? chatClean : id === "c_other" ? chatOther : undefined),
+			readOrganization: () => ({ version: 1, folders: [], placements: {} }),
+			readSources: () => [],
+		});
+
+		const report = await service.run({ scope: "all" });
+		assert.equal(report.deepenedCount, 1);
+		assert.equal(capturedPrompt.includes("泊松分布的期望是多少"), false, "unrelated weak point from c_clean must not leak via c_other's empty messageId");
+		assert.equal(service.preflight({ scope: "all" }).newSourcesHintCount, 0);
+	});
 });

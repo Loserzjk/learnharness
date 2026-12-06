@@ -1,7 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { createPortal } from "react-dom";
+import {
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useRef,
+	useState,
+	type KeyboardEvent as ReactKeyboardEvent,
+	type RefObject,
+} from "react";
 import {
 	BookMarkedIcon,
 	ChevronDownIcon,
@@ -19,6 +26,14 @@ import type {
 	ObsidianSyncConflict,
 	ObsidianSyncReport,
 } from "@/src/core";
+import { HostDialog, INTERACTION_LAYER_Z_BASE } from "./host-dialog";
+import {
+	useInteractionLayer,
+	useOptionalInteractionLayers,
+	type CloseOutcome,
+	type CloseReason,
+	type InteractionLayersController,
+} from "./interaction-layers";
 
 function parseContentDispositionFilename(header: string | null): string | null {
 	if (!header) return null;
@@ -89,7 +104,107 @@ function useObsidianZipExport(scope: "all" | "folder" | "chat", targetId?: strin
 	};
 }
 
+function MountedPopupLayer({
+	rootRef,
+	anchorRef,
+	enabled,
+	onClose,
+	onOrder,
+}: {
+	rootRef: RefObject<HTMLElement | null>;
+	anchorRef?: RefObject<HTMLElement | null>;
+	enabled: boolean;
+	onClose: (reason: CloseReason) => CloseOutcome | void;
+	onOrder?: (order: number) => void;
+}) {
+	const layer = useInteractionLayer({ kind: "popup", enabled, rootRef, anchorRef, onClose });
+	useLayoutEffect(() => {
+		onOrder?.(enabled ? layer.order : 0);
+	}, [enabled, layer.order, onOrder]);
+	return null;
+}
+
+function OptionalPopupLayer({
+	controller,
+	rootRef,
+	anchorRef,
+	enabled,
+	onClose,
+	onOrder,
+}: {
+	controller: InteractionLayersController | null;
+	rootRef: RefObject<HTMLElement | null>;
+	anchorRef?: RefObject<HTMLElement | null>;
+	enabled: boolean;
+	onClose: (reason: CloseReason) => CloseOutcome | void;
+	onOrder?: (order: number) => void;
+}) {
+	if (!controller || !enabled) return null;
+	return (
+		<MountedPopupLayer
+			rootRef={rootRef}
+			anchorRef={anchorRef}
+			enabled={enabled}
+			onClose={onClose}
+			onOrder={onOrder}
+		/>
+	);
+}
+
+function useOptionalOutsideDismiss(
+	insideRef: RefObject<HTMLElement | null>,
+	panelRef: RefObject<HTMLElement | null>,
+	open: boolean,
+	controller: InteractionLayersController | null,
+	onDismiss: () => void,
+) {
+	const dismissRef = useRef(onDismiss);
+	dismissRef.current = onDismiss;
+	useEffect(() => {
+		if (!open) return;
+		const onPointerDown = (event: PointerEvent) => {
+			if (controller && !controller.isElementEligible(panelRef.current)) return;
+			if (insideRef.current && !insideRef.current.contains(event.target as Node)) {
+				dismissRef.current();
+			}
+		};
+		document.addEventListener("pointerdown", onPointerDown);
+		return () => document.removeEventListener("pointerdown", onPointerDown);
+	}, [open, controller, insideRef, panelRef]);
+}
+
+function ObsidianZipExportErrorAlert({
+	error,
+	onClose,
+	widthClass = "w-80",
+}: {
+	error: string | null;
+	onClose: () => void;
+	widthClass?: string;
+}) {
+	if (!error) return null;
+	return (
+		<div
+			role="alert"
+			data-testid="obsidian-export-zip-error"
+			className={`absolute right-0 top-full z-50 mt-2 flex ${widthClass} max-w-[90vw] items-start justify-between gap-2 rounded-xl border border-destructive/40 bg-card p-3 text-xs text-destructive shadow-xl`}
+		>
+			<span>{error}</span>
+			<button
+				type="button"
+				aria-label="关闭导出错误提示"
+				onClick={onClose}
+				className="rounded-sm p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+			>
+				<XIcon className="size-3.5" />
+			</button>
+		</div>
+	);
+}
+
 function ObsidianSyncReportPopover({
+	anchorRef,
+	containerRef,
 	report,
 	error,
 	openError,
@@ -101,6 +216,8 @@ function ObsidianSyncReportPopover({
 	onForceRefresh,
 	onOpenTarget,
 }: {
+	anchorRef?: RefObject<HTMLElement | null>;
+	containerRef: RefObject<HTMLElement | null>;
 	report: ObsidianSyncReport | null;
 	error: string | null;
 	openError: string | null;
@@ -113,12 +230,38 @@ function ObsidianSyncReportPopover({
 	onOpenTarget: (action: "folder" | "obsidian", relativePath?: string) => void;
 }) {
 	const archivedItems = report?.archived ?? [];
+	const reportRef = useRef<HTMLDivElement>(null);
+	const controller = useOptionalInteractionLayers();
+	const [layerOrder, setLayerOrder] = useState(0);
+
+	useOptionalOutsideDismiss(containerRef, reportRef, true, controller, onClose);
+
+	const handleLayerClose = useCallback(
+		(reason: CloseReason): CloseOutcome => {
+			onClose();
+			if (reason === "escape" && controller?.isPopupOrigin(anchorRef?.current ?? null)) {
+				anchorRef?.current?.focus({ preventScroll: true });
+			}
+			return "closed";
+		},
+		[onClose, controller, anchorRef],
+	);
 
 	return (
 		<div
+			ref={reportRef}
 			data-testid="obsidian-sync-report"
+			style={layerOrder > 0 ? { zIndex: INTERACTION_LAYER_Z_BASE + layerOrder } : undefined}
 			className="absolute right-0 top-full z-50 mt-2 w-96 max-w-[90vw] rounded-xl border border-border bg-card p-3.5 text-xs shadow-xl"
 		>
+			<OptionalPopupLayer
+				controller={controller}
+				rootRef={reportRef}
+				anchorRef={anchorRef ?? containerRef}
+				enabled
+				onClose={handleLayerClose}
+				onOrder={setLayerOrder}
+			/>
 			<div className="mb-2 flex items-center justify-between gap-2">
 				<span className="font-medium text-foreground">Obsidian 同步结果</span>
 				<button
@@ -293,13 +436,25 @@ function useObsidianSyncState(scope: "all" | "folder" | "chat", targetId?: strin
 		}
 	}
 
+	const defaultObsidianPath = (() => {
+		if (scope === "chat" && targetId && report) {
+			const chatLhId = `chat:${targetId}`;
+			const match = [...report.created, ...report.updated, ...report.skipped, ...(report.archived ?? [])].find(
+				(item) => item.lhId === chatLhId,
+			);
+			if (match?.relativePath) return match.relativePath;
+		}
+		return "00-总览索引.md";
+	})();
+
 	async function openTarget(action: "folder" | "obsidian", relativePath?: string) {
 		setOpenError(null);
+		const effectiveRelativePath = action === "obsidian" ? relativePath || defaultObsidianPath : relativePath;
 		try {
 			const res = await fetch("/api/obsidian/open", {
 				method: "POST",
 				headers: { "content-type": "application/json" },
-				body: JSON.stringify({ action, ...(relativePath ? { relativePath } : {}) }),
+				body: JSON.stringify({ action, ...(effectiveRelativePath ? { relativePath: effectiveRelativePath } : {}) }),
 			});
 			if (!res.ok) {
 				const data = (await res.json().catch(() => ({}))) as { error?: string };
@@ -490,20 +645,6 @@ export function ObsidianDeepenDialog({ controller }: { controller: ObsidianDeepe
 		close,
 	} = controller;
 
-	useEffect(() => {
-		if (!dialogOpen) return;
-		const onKeyDown = (e: KeyboardEvent) => {
-			if (e.key === "Escape") {
-				e.stopPropagation();
-				close();
-			}
-		};
-		window.addEventListener("keydown", onKeyDown, true);
-		return () => window.removeEventListener("keydown", onKeyDown, true);
-	}, [dialogOpen, close]);
-
-	if (!dialogOpen || typeof document === "undefined") return null;
-
 	const scopeLabel =
 		scope === "all"
 			? targetLabel || "全库知识图谱"
@@ -513,15 +654,25 @@ export function ObsidianDeepenDialog({ controller }: { controller: ObsidianDeepe
 
 	const isByokError = error?.code === "models_not_configured" || error?.code === "provider_key_missing";
 
-	const content = (
-		<div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
-			<div
-				role="dialog"
-				aria-modal="true"
-				aria-label="原子笔记 AI 深化确认"
-				data-testid="obsidian-deepen-dialog"
-				className="w-full max-w-md rounded-xl border border-border bg-card p-4 text-xs text-card-foreground shadow-2xl"
-			>
+	return (
+		<HostDialog
+			open={dialogOpen}
+			aria-label="原子笔记 AI 深化确认"
+			onClose={() => {
+				if (running) return "blocked";
+				close();
+				return "closed";
+			}}
+			backdropProps={{
+				className: "fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs",
+			}}
+			frame={
+				<div
+					data-testid="obsidian-deepen-dialog"
+					className="w-full max-w-md rounded-xl border border-border bg-card p-4 text-xs text-card-foreground shadow-2xl"
+				/>
+			}
+		>
 				<div className="mb-3 flex items-center justify-between gap-2">
 					<div className="flex items-center gap-1.5 font-medium text-sm text-foreground">
 						<SparklesIcon className="size-4 text-primary" />
@@ -715,21 +866,21 @@ export function ObsidianDeepenDialog({ controller }: { controller: ObsidianDeepe
 						</div>
 					</div>
 				)}
-			</div>
-		</div>
+		</HostDialog>
 	);
-
-	return createPortal(content, document.body);
 }
 
 export function ObsidianSyncControl() {
 	const state = useObsidianSyncState("all");
 	const deepen = useObsidianDeepenController();
 	const zipExport = useObsidianZipExport("all");
+	const containerRef = useRef<HTMLDivElement>(null);
+	const syncTriggerRef = useRef<HTMLButtonElement>(null);
 
 	return (
-		<div className="relative flex items-center gap-1.5">
+		<div ref={containerRef} className="relative flex items-center gap-1.5">
 			<button
+				ref={syncTriggerRef}
 				type="button"
 				data-testid="obsidian-sync-all"
 				disabled={state.syncing}
@@ -762,28 +913,18 @@ export function ObsidianSyncControl() {
 				<span>{deepen.running ? "深化中…" : "AI 深化原子笔记"}</span>
 			</button>
 
-			{zipExport.exportError && (
-				<div
-					role="alert"
-					data-testid="obsidian-export-zip-error"
-					className="absolute right-0 top-full z-50 mt-2 flex w-80 max-w-[90vw] items-start justify-between gap-2 rounded-xl border border-destructive/40 bg-card p-3 text-xs text-destructive shadow-xl"
-				>
-					<span>{zipExport.exportError}</span>
-					<button
-						type="button"
-						aria-label="关闭导出错误提示"
-						onClick={zipExport.clearExportError}
-						className="rounded-sm p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-					>
-						<XIcon className="size-3.5" />
-					</button>
-				</div>
-			)}
+			<ObsidianZipExportErrorAlert
+				error={zipExport.exportError}
+				onClose={zipExport.clearExportError}
+				widthClass="w-80"
+			/>
 
 			<ObsidianDeepenDialog controller={deepen} />
 
 			{(state.report || state.error) && (
 				<ObsidianSyncReportPopover
+					anchorRef={syncTriggerRef}
+					containerRef={containerRef}
 					report={state.report}
 					error={state.error}
 					openError={state.openError}
@@ -798,8 +939,6 @@ export function ObsidianSyncControl() {
 					onOpenTarget={(action, rel) => void state.openTarget(action, rel)}
 				/>
 			)}
-
-			<ObsidianDeepenDialog controller={deepen} />
 		</div>
 	);
 }
@@ -807,14 +946,64 @@ export function ObsidianSyncControl() {
 /** 会话顶栏导出菜单：提供「同步当前会话到 Obsidian」与原有的单文件纯 Markdown 快速下载入口。 */
 export function SessionExportMenu({ chatId }: { chatId: string }) {
 	const [menuOpen, setMenuOpen] = useState(false);
+	const [menuLayerOrder, setMenuLayerOrder] = useState(0);
 	const state = useObsidianSyncState("chat", chatId);
 	const deepen = useObsidianDeepenController();
 	const zipExport = useObsidianZipExport("chat", chatId);
+	const controller = useOptionalInteractionLayers();
+	const containerRef = useRef<HTMLDivElement>(null);
+	const triggerRef = useRef<HTMLButtonElement>(null);
+	const menuRef = useRef<HTMLDivElement>(null);
+
+	useOptionalOutsideDismiss(containerRef, menuRef, menuOpen, controller, () => setMenuOpen(false));
+
+	const handleMenuLayerClose = useCallback(
+		(reason: CloseReason): CloseOutcome => {
+			setMenuOpen(false);
+			if (reason === "escape" && controller?.isPopupOrigin(triggerRef.current)) {
+				triggerRef.current?.focus({ preventScroll: true });
+			}
+			return "closed";
+		},
+		[controller],
+	);
+
+	useEffect(() => {
+		if (!menuOpen || !controller) return;
+		menuRef.current?.focus({ preventScroll: true });
+	}, [menuOpen, controller]);
+
+	const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+		if (controller && !controller.isElementEligible(menuRef.current)) return;
+		const { key } = event;
+		if (key !== "ArrowDown" && key !== "ArrowUp" && key !== "Home" && key !== "End") return;
+		const items = Array.from(
+			menuRef.current?.querySelectorAll<HTMLElement>("button:not([disabled]), a[href]") ?? [],
+		);
+		if (items.length === 0) return;
+		event.preventDefault();
+		if (key === "Home") {
+			items[0]?.focus();
+			return;
+		}
+		if (key === "End") {
+			items[items.length - 1]?.focus();
+			return;
+		}
+		const delta = key === "ArrowDown" ? 1 : -1;
+		const idx = items.findIndex((item) => item === document.activeElement);
+		const base = idx === -1 ? (delta > 0 ? -1 : 0) : idx;
+		const next = (base + delta + items.length) % items.length;
+		items[next]?.focus();
+	};
 
 	return (
-		<div className="lh-no-drag relative flex items-center">
+		<div ref={containerRef} className="lh-no-drag relative flex items-center">
 			<button
+				ref={triggerRef}
 				type="button"
+				aria-haspopup="menu"
+				aria-expanded={menuOpen}
 				data-testid="session-export-menu-trigger"
 				disabled={state.syncing || zipExport.exporting}
 				onClick={() => setMenuOpen((prev) => !prev)}
@@ -827,11 +1016,26 @@ export function SessionExportMenu({ chatId }: { chatId: string }) {
 
 			{menuOpen && (
 				<div
+					ref={menuRef}
+					role="menu"
+					tabIndex={-1}
+					data-lh-menu=""
 					data-testid="session-export-menu"
-					className="absolute right-0 top-full z-50 mt-1.5 flex w-52 flex-col gap-0.5 rounded-xl border border-border bg-card p-1.5 text-xs shadow-xl"
+					onKeyDown={onMenuKeyDown}
+					style={menuLayerOrder > 0 ? { zIndex: INTERACTION_LAYER_Z_BASE + menuLayerOrder } : undefined}
+					className="absolute right-0 top-full z-50 mt-1.5 flex w-52 flex-col gap-0.5 rounded-xl border border-border bg-card p-1.5 text-xs shadow-xl outline-none"
 				>
+					<OptionalPopupLayer
+						controller={controller}
+						rootRef={menuRef}
+						anchorRef={triggerRef}
+						enabled={menuOpen}
+						onClose={handleMenuLayerClose}
+						onOrder={setMenuLayerOrder}
+					/>
 					<button
 						type="button"
+						role="menuitem"
 						data-testid="session-sync-obsidian"
 						onClick={() => {
 							setMenuOpen(false);
@@ -844,6 +1048,7 @@ export function SessionExportMenu({ chatId }: { chatId: string }) {
 					</button>
 					<button
 						type="button"
+						role="menuitem"
 						data-testid="session-export-zip"
 						onClick={() => {
 							setMenuOpen(false);
@@ -856,6 +1061,7 @@ export function SessionExportMenu({ chatId }: { chatId: string }) {
 					</button>
 					<button
 						type="button"
+						role="menuitem"
 						data-testid="session-deepen-obsidian"
 						onClick={() => {
 							setMenuOpen(false);
@@ -867,6 +1073,7 @@ export function SessionExportMenu({ chatId }: { chatId: string }) {
 						<span>AI 深化当前会话原子笔记</span>
 					</button>
 					<a
+						role="menuitem"
 						data-testid="session-export-markdown"
 						href={`/api/chats/${encodeURIComponent(chatId)}/markdown`}
 						download=""
@@ -879,26 +1086,16 @@ export function SessionExportMenu({ chatId }: { chatId: string }) {
 				</div>
 			)}
 
-			{zipExport.exportError && (
-				<div
-					role="alert"
-					data-testid="obsidian-export-zip-error"
-					className="absolute right-0 top-full z-50 mt-2 flex w-72 max-w-[90vw] items-start justify-between gap-2 rounded-xl border border-destructive/40 bg-card p-3 text-xs text-destructive shadow-xl"
-				>
-					<span>{zipExport.exportError}</span>
-					<button
-						type="button"
-						aria-label="关闭导出错误提示"
-						onClick={zipExport.clearExportError}
-						className="rounded-sm p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-					>
-						<XIcon className="size-3.5" />
-					</button>
-				</div>
-			)}
+			<ObsidianZipExportErrorAlert
+				error={zipExport.exportError}
+				onClose={zipExport.clearExportError}
+				widthClass="w-72"
+			/>
 
 			{(state.report || state.error) && (
 				<ObsidianSyncReportPopover
+					anchorRef={triggerRef}
+					containerRef={containerRef}
 					report={state.report}
 					error={state.error}
 					openError={state.openError}

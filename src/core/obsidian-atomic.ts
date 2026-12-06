@@ -16,7 +16,7 @@ import {
 	type LhMessage,
 } from "./native-messages.ts";
 import type { AtomicDeepeningRecord } from "./obsidian-deepening.ts";
-import { formatCollapsedCallout, normalizeObsidianLatex, sanitizeObsidianBlockId } from "./obsidian-format.ts";
+import { formatCollapsedCallout, normalizeObsidianLatex, outcomeLabelZh, sanitizeObsidianBlockId } from "./obsidian-format.ts";
 
 export interface AtomicNoteProvenanceSource {
 	kind: "teach" | "paper-overview" | "paper-section" | "paper-synthesis" | "paper-legacy" | "notes" | "archived";
@@ -117,25 +117,28 @@ function normalizeSingleLine(text: string, maxLen = 140): string {
 	return `${oneLine.slice(0, maxLen - 1).trimEnd()}…`;
 }
 
-function practiceOutcomeZh(outcome?: string): string {
-	switch (outcome) {
-		case "solved":
-			return "独立解出";
-		case "solvedWithHints":
-			return "提示后解出";
-		case "movedOn":
-			return "跳过 / 转入下一题";
-		case "surrendered":
-			return "未能解出";
-		case "dismissed":
-			return "已跳过";
-		default:
-			return outcome || "练习记录";
-	}
-}
-
 function isWeakPracticeOutcome(outcome?: string): boolean {
 	return outcome === "surrendered" || outcome === "movedOn" || outcome === "dismissed";
+}
+
+export function matchPracticeProblemToNode(params: {
+	nodeId: string;
+	problem: Pick<PracticeProblemInsight, "targetNodeIds">;
+	contextNodeIds: readonly string[];
+	practiceFolderId: string | null;
+	nodeFolderIds: ReadonlySet<string>;
+}): { matched: true; isDirectTarget: boolean } | { matched: false } {
+	const isDirectTarget =
+		params.problem.targetNodeIds.includes(params.nodeId) ||
+		(params.problem.targetNodeIds.length === 0 && params.contextNodeIds.includes(params.nodeId));
+	const isTopic =
+		!isDirectTarget &&
+		params.practiceFolderId !== null &&
+		params.nodeFolderIds.has(params.practiceFolderId);
+	if (!isDirectTarget && !isTopic) {
+		return { matched: false };
+	}
+	return { matched: true, isDirectTarget };
 }
 
 /**
@@ -278,7 +281,7 @@ export function renderObsidianAtomicNote(input: RenderObsidianAtomicNoteInput): 
 	const practiceLines: string[] = [];
 	for (const ex of practiceExamples) {
 		const tagPrefix = ex.isDirectTarget ? "关联练习" : "同主题练习参考";
-		const outcomeText = practiceOutcomeZh(ex.outcome);
+		const outcomeText = outcomeLabelZh(ex.outcome);
 		const weakSuffix =
 			ex.weakAnchor && ex.notePath
 				? ` · [[${ex.notePath}#^${ex.weakAnchor}|错题卡点 #lh/薄弱点]]`

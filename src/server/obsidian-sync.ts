@@ -17,6 +17,7 @@ import { isMineruPdfPath, isValidMineruCacheKey } from "../core/mineru.ts";
 import { userFacingTextOf } from "../core/native-messages.ts";
 import {
 	extractPracticeInsights,
+	matchPracticeProblemToNode,
 	renderObsidianAtomicNote,
 	type AtomicNotePracticeExample,
 	type AtomicNoteProvenanceSource,
@@ -83,15 +84,13 @@ import { birthSessionOf } from "../core/session-clusters.ts";
 import { buildZipArchive, type ZipArchiveEntry } from "../core/obsidian-zip.ts";
 import { collectPaperWorkbenchArtifacts } from "../core/paper-workbench-projection.ts";
 import type { SourceFolder, SourceOrganization } from "../core/source-organization.ts";
+import type {
+	ObsidianManifestPracticeLink,
+	ObsidianManifestWeakPoint,
+	ObsidianSyncManifest,
+	ObsidianSyncManifestEntry,
+} from "../core/ports.ts";
 import { writeFileAtomicSync } from "../store/atomic-write.ts";
-import {
-	readObsidianManifest,
-	writeObsidianManifest,
-	type ObsidianManifestPracticeLink,
-	type ObsidianManifestWeakPoint,
-	type ObsidianSyncManifest,
-	type ObsidianSyncManifestEntry,
-} from "../store/obsidian-manifest.ts";
 import { resolveOfflineKitBundles } from "../visual-engine/kits.ts";
 import { fileAccessPolicy } from "./file-access.ts";
 import { validateObsidianVaultPath } from "./obsidian-vault.ts";
@@ -786,6 +785,7 @@ function resolveFolderChain(org: SourceOrganization, folderId: string | null): {
 const CONTROLLED_YAML_KEYS = new Set([
 	"lh_id",
 	"lh_type",
+	"lh_source",
 	"lh_title",
 	"lh_folder",
 	"lh_updated_at",
@@ -1199,6 +1199,7 @@ function syncManagedNoteFile(params: {
 			controlledFrontmatter: {
 				lh_id: lhId,
 				lh_type: lhType,
+				lh_source: "LearnHarness",
 				lh_title: title,
 				lh_folder: folderLabel,
 				lh_updated_at: updatedAt,
@@ -1242,6 +1243,7 @@ function syncManagedNoteFile(params: {
 		controlledFrontmatter: {
 			lh_id: lhId,
 			lh_type: lhType,
+			lh_source: "LearnHarness",
 			lh_title: title,
 			lh_folder: folderLabel,
 			lh_updated_at: updatedAt,
@@ -1543,7 +1545,9 @@ async function executeObsidianExport(options: ExecuteObsidianExportOptions): Pro
 	const nodesById = new Map<string, GraphNode>(graph.nodes.map((n) => [n.id, n]));
 
 	const forceSet = new Set(options.forceRefreshIds ?? []);
-	const manifest: ObsidianSyncManifest = isMemory ? { version: 1, entries: {}, canvases: {} } : readObsidianManifest();
+	const manifest: ObsidianSyncManifest = isMemory
+		? { version: 1, entries: {}, canvases: {} }
+		: stores.obsidianManifestStore.read();
 
 	const created: ObsidianSyncItem[] = [];
 	const updated: ObsidianSyncItem[] = [];
@@ -2277,6 +2281,8 @@ async function executeObsidianExport(options: ExecuteObsidianExportOptions): Pro
 		});
 		if (changed) {
 			manifestChanged = true;
+		}
+		if (changed || rendered.assets.length > 0 || legacyPaperAssets.length > 0) {
 			materializeAssets(vfs, [...rendered.assets, ...legacyPaperAssets]);
 		}
 	}
@@ -2555,11 +2561,14 @@ async function executeObsidianExport(options: ExecuteObsidianExportOptions): Pro
 		for (const pInfo of targetPracticeFullInsights.values()) {
 			const chatTitle = org.placements[pInfo.chat.id]?.name || pInfo.chat.title || pInfo.chat.id;
 			for (const prob of pInfo.insights.problems) {
-				const isDirect =
-					prob.targetNodeIds.includes(node.id) ||
-					(prob.targetNodeIds.length === 0 && pInfo.insights.contextNodeIds.includes(node.id));
-				const isTopic = !isDirect && pInfo.folderId !== null && nodeFids.has(pInfo.folderId);
-				if (!isDirect && !isTopic) continue;
+				const match = matchPracticeProblemToNode({
+					nodeId: node.id,
+					problem: prob,
+					contextNodeIds: pInfo.insights.contextNodeIds,
+					practiceFolderId: pInfo.folderId,
+					nodeFolderIds: nodeFids,
+				});
+				if (!match.matched) continue;
 				const key = `${pInfo.chat.id}:${prob.problemCallId}`;
 				if (seenPracticeKeys.has(key)) continue;
 				seenPracticeKeys.add(key);
@@ -2573,7 +2582,7 @@ async function executeObsidianExport(options: ExecuteObsidianExportOptions): Pro
 					mode: prob.mode,
 					outcome: prob.outcome,
 					verdict: prob.verdict,
-					isDirectTarget: isDirect,
+					isDirectTarget: match.isDirectTarget,
 				});
 			}
 			if (pInfo.insights.problems.length === 0 && pInfo.insights.contextNodeIds.includes(node.id)) {
@@ -3097,7 +3106,7 @@ async function executeObsidianExport(options: ExecuteObsidianExportOptions): Pro
 			).length;
 			directSubfolders.push({
 				name: childMeta.folderName,
-				indexPath: folderIndexPathByFolder.get(childFp)!,
+				indexPath: folderIndexPathByFolder.get(childFp),
 				sessionCount: childSessionsCount,
 				atomicCount: childAtomicCount,
 			});
@@ -3247,7 +3256,7 @@ async function executeObsidianExport(options: ExecuteObsidianExportOptions): Pro
 			return {
 				folderPath: fp,
 				name: meta.folderName,
-				indexPath: folderIndexPathByFolder.get(fp)!,
+				indexPath: folderIndexPathByFolder.get(fp),
 				sessionCount: materializedSessions.filter((s) => isWithinFolderPath(s.folderPath, fp)).length,
 				atomicCount: atomicNodesPresentOnDisk.filter((n) =>
 					atomicFolderPathsOf(n).some((afp) => isWithinFolderPath(afp, fp)),
@@ -3406,7 +3415,7 @@ async function executeObsidianExport(options: ExecuteObsidianExportOptions): Pro
 	}
 
 	if (manifestChanged || Object.keys(manifest.entries).length === 0) {
-		writeObsidianManifest(manifest);
+		stores.obsidianManifestStore.write(manifest);
 	}
 
 	return {

@@ -5,7 +5,7 @@ import { after, afterEach, describe, it } from "node:test";
 import { createRoot, type Root } from "react-dom/client";
 import { parseHTML } from "linkedom";
 import { installModalDom } from "./modal-dom.ts";
-import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { InteractionLayersProvider, useInteractionLayers, type InteractionLayersController } from "../components/interaction-layers.tsx";
 import { ObsidianSection } from "../components/settings/obsidian-section.tsx";
 import {
 	ObsidianDeepenDialog,
@@ -33,6 +33,12 @@ dom.window.HTMLElement.prototype.scrollIntoView = () => {};
 const originalFetch = globalThis.fetch;
 let root: Root | undefined;
 let host: HTMLDivElement | undefined;
+let layerController: InteractionLayersController | undefined;
+
+function LayerProbe({ children }: { children: React.ReactNode }) {
+	layerController = useInteractionLayers();
+	return <>{children}</>;
+}
 
 const catalogModels: ModelCatalogEntry[] = [
 	{
@@ -109,7 +115,21 @@ async function renderNode(node: React.ReactNode) {
 		root = createRoot(host);
 	}
 	await act(async () => {
-		root!.render(<InteractionLayersProvider>{node}</InteractionLayersProvider>);
+		root!.render(
+			<InteractionLayersProvider>
+				<LayerProbe>{node}</LayerProbe>
+			</InteractionLayersProvider>,
+		);
+	});
+	await flushUi();
+}
+
+async function pressKey(target: Element, value: string) {
+	const event = new window.Event("keydown", { bubbles: true, cancelable: true });
+	Object.assign(event, { key: value, shiftKey: false });
+	await act(async () => {
+		layerController?.captureKeyDown(event as KeyboardEvent);
+		target.dispatchEvent(event);
 	});
 	await flushUi();
 }
@@ -281,6 +301,7 @@ describe("Ticket 08 Slice 4 UI — ObsidianSyncControl, SessionExportMenu & pref
 
 		const dialog = document.querySelector('[data-testid="obsidian-deepen-dialog"]');
 		assert.ok(dialog, "Expected preflight confirmation dialog");
+		assert.equal(document.querySelectorAll('[data-testid="obsidian-deepen-dialog"]').length, 1, "ObsidianDeepenDialog must only mount once");
 		assert.equal(dialog.querySelector('[data-testid="obsidian-deepen-to-deepen-count"]')?.textContent?.trim(), "2");
 		assert.equal(dialog.querySelector('[data-testid="obsidian-deepen-skipped-count"]')?.textContent?.trim(), "1");
 		const hintEl = dialog.querySelector('[data-testid="obsidian-deepen-new-sources-hint"]');
@@ -455,5 +476,135 @@ describe("Ticket 08 Slice 4 UI — ObsidianSyncControl, SessionExportMenu & pref
 		const report = dialog.querySelector('[data-testid="obsidian-deepen-report"]');
 		assert.ok(report);
 		assert.match(report.textContent ?? "", /拉格朗日中值定理/);
+	});
+
+	it("wires ObsidianDeepenDialog through HostDialog (Escape close when idle, blocked while running) and popups through InteractionLayers", async () => {
+		let resolvePost!: (res: Response) => void;
+		globalThis.fetch = async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? "GET";
+			if (url.startsWith("/api/obsidian/deepen?scope=all")) {
+				return Response.json({
+					scope: "all",
+					redeepen: false,
+					totalInScope: 1,
+					unDeepenedCount: 1,
+					alreadyDeepenedCount: 0,
+					toDeepenCount: 1,
+					skippedCount: 0,
+					newSourcesHintCount: 0,
+					newSourcesNodeNames: [],
+					items: [],
+				});
+			}
+			if (url === "/api/obsidian/deepen" && method === "POST") {
+				return new Promise<Response>((resolve) => {
+					resolvePost = resolve;
+				});
+			}
+			if (url === "/api/obsidian/sync" && method === "POST") {
+				return Response.json({
+					ok: true,
+					targetDir: "/tmp/vault/LearnHarness",
+					vaultName: "vault",
+					created: [{ lhId: "chat:1", relativePath: "学习记录/会话.md" }],
+					updated: [],
+					skipped: [],
+					archived: [],
+					deleted: [],
+					conflicts: [],
+					warnings: [],
+					durationMs: 5,
+				});
+			}
+			throw new Error(`Unexpected ${method} ${url}`);
+		};
+
+		await renderNode(<ObsidianSyncControl />);
+		await act(async () => {
+			host!.querySelector<HTMLButtonElement>('[data-testid="obsidian-deepen-all"]')?.click();
+		});
+		await flushUi();
+
+		const dialog1 = document.querySelector('[data-testid="obsidian-deepen-dialog"]');
+		assert.ok(dialog1);
+		await pressKey(dialog1, "Escape");
+		assert.equal(document.querySelector('[data-testid="obsidian-deepen-dialog"]'), null, "Escape must dismiss idle HostDialog");
+
+		// Re-open, start running, and verify Escape is blocked mid-run
+		await act(async () => {
+			host!.querySelector<HTMLButtonElement>('[data-testid="obsidian-deepen-all"]')?.click();
+		});
+		await flushUi();
+		const dialog2 = document.querySelector('[data-testid="obsidian-deepen-dialog"]')!;
+		await act(async () => {
+			dialog2.querySelector<HTMLButtonElement>('[data-testid="obsidian-deepen-confirm"]')?.click();
+		});
+		await flushUi();
+		await pressKey(dialog2, "Escape");
+		assert.ok(document.querySelector('[data-testid="obsidian-deepen-dialog"]'), "Escape must be blocked while deepening is running");
+
+		await act(async () => {
+			resolvePost(
+				Response.json({
+					ok: true,
+					scope: "all",
+					deepenedCount: 1,
+					skippedCount: 0,
+					failedCount: 0,
+					redeepenedCount: 0,
+					deepened: [{ nodeId: "n1", name: "测试概念", status: "deepened" }],
+					skipped: [],
+					failed: [],
+					synced: { written: [], skipped: [], deleted: [], conflicts: [] },
+				}),
+			);
+		});
+		await flushUi();
+		await pressKey(document.querySelector('[data-testid="obsidian-deepen-dialog"]')!, "Escape");
+		assert.equal(document.querySelector('[data-testid="obsidian-deepen-dialog"]'), null);
+
+		// ObsidianSyncReportPopover dismisses on Escape and outside pointerdown
+		await act(async () => {
+			host!.querySelector<HTMLButtonElement>('[data-testid="obsidian-sync-all"]')?.click();
+		});
+		await flushUi();
+		const popover = host!.querySelector('[data-testid="obsidian-sync-report"]');
+		assert.ok(popover, "Expected ObsidianSyncReportPopover");
+		await pressKey(popover, "Escape");
+		assert.equal(host!.querySelector('[data-testid="obsidian-sync-report"]'), null, "Escape must close sync report popover");
+
+		await act(async () => {
+			host!.querySelector<HTMLButtonElement>('[data-testid="obsidian-sync-all"]')?.click();
+		});
+		await flushUi();
+		assert.ok(host!.querySelector('[data-testid="obsidian-sync-report"]'));
+		await act(async () => {
+			document.body.dispatchEvent(new window.Event("pointerdown", { bubbles: true }));
+		});
+		await flushUi();
+		assert.equal(host!.querySelector('[data-testid="obsidian-sync-report"]'), null, "Outside pointerdown must close sync report popover");
+
+		// SessionExportMenu dismisses on Escape and outside pointerdown
+		await renderNode(<SessionExportMenu chatId="c_pop" />);
+		await act(async () => {
+			host!.querySelector<HTMLButtonElement>('[data-testid="session-export-menu-trigger"]')?.click();
+		});
+		await flushUi();
+		const menu = host!.querySelector('[role="menu"]');
+		assert.ok(menu, "Expected SessionExportMenu role=menu");
+		await pressKey(menu, "Escape");
+		assert.equal(host!.querySelector('[role="menu"]'), null, "Escape must close SessionExportMenu");
+
+		await act(async () => {
+			host!.querySelector<HTMLButtonElement>('[data-testid="session-export-menu-trigger"]')?.click();
+		});
+		await flushUi();
+		assert.ok(host!.querySelector('[role="menu"]'));
+		await act(async () => {
+			document.body.dispatchEvent(new window.Event("pointerdown", { bubbles: true }));
+		});
+		await flushUi();
+		assert.equal(host!.querySelector('[role="menu"]'), null, "Outside pointerdown must close SessionExportMenu");
 	});
 });

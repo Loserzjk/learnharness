@@ -10,6 +10,7 @@ import { chatStore } from "../store/chats.ts";
 import { graphStore } from "../store/graph.ts";
 import { sourceOrganizationStore } from "../store/source-organization.ts";
 import { obsidianDeepeningStore } from "../store/obsidian-deepening.ts";
+import { obsidianManifestStore } from "../store/obsidian-manifest.ts";
 import { jobStore } from "../store/jobs.ts";
 import { settingsStore } from "../store/settings.ts";
 import { themeStore } from "../store/themes.ts";
@@ -22,6 +23,7 @@ export const stores = {
 	graphStore,
 	sourceOrganizationStore,
 	obsidianDeepeningStore,
+	obsidianManifestStore,
 	jobStore,
 	settingsStore,
 	themeStore,
