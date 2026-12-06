@@ -26,7 +26,7 @@ import { getGraph, mergeFindings, type DerivedGraph, type EmissionStats, type Gr
 import type { GraphStore } from "../../core/ports.ts";
 import { emit } from "../../core/events.ts";
 import { settleGraphLayout } from "../../core/layout-settle.ts";
-import { batchRuns, coverageOf, messageViewLines } from "../../core/coverage.ts";
+import { batchRuns, coverageOfRecord, extractionMessagesForRecord, messageViewLines } from "../../core/coverage.ts";
 import { failedOutputCallIds, type LhMessage } from "../../core/native-messages.ts";
 import { prepareAuditorReview } from "../tools/graph.ts";
 import { runSubmitAgent, healStringifiedArrays } from "./submit-agent.ts";
@@ -119,7 +119,10 @@ import { runSubmitAgent, healStringifiedArrays } from "./submit-agent.ts";
  *  passages labeled with their message ids (2026-10-13).
  */
 export function transcriptView(record: ChatRecord): string {
-	return proseView(record.messages, record.title);
+	return proseView(
+		extractionMessagesForRecord(record).map((item) => item.message),
+		record.title,
+	);
 }
 
 /** The extraction view under the teacher-prose ruling (owner, 2026-09-28):
@@ -1107,13 +1110,17 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		try {
 			const record = chatStore.getChat(chatId);
 			if (!record) throw new Error(`Chat not found: ${chatId}`);
+			if (record.kind === "practice") {
+				console.info(`[extraction ${chatId}] practice session — skipped`);
+				return { nodes: 0, chains: 0 };
+			}
 			// BYOK per-need gate (owner, 2026-09-22) + key presence
 			// (2026-09-25): the write channel needs extractor + auditor
 			// engines AND their providers' keys; a refusal lands BEFORE any
 			// stage runs (typed — the trigger skips, routes surface 503).
 			refuseIfStagesUnready();
-			const covered = coverageOf(record.messages, graphStore.readCoverage(), chatId);
-			const failedOutputCalls = failedOutputCallIds(record.messages);
+			const covered = coverageOfRecord(record, graphStore.readCoverage(), chatId);
+			const failedOutputCalls = failedOutputCallIds(covered.slots.map((slot) => slot.message));
 			if (covered.uncovered.length === 0) {
 				console.info(`[extraction ${chatId}] nothing uncovered — no-op`);
 				return { nodes: 0, chains: 0 };
@@ -1158,8 +1165,22 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 							const batchIds = new Set(
 								messages.filter((m) => messageViewLines(m, m.id, failedOutputCalls).length > 0).map((m) => m.id),
 							);
+							const sectionByMessageId = new Map<string, string>();
+							for (const slot of batch) {
+								if (slot.sectionId) sectionByMessageId.set(slot.message.id, slot.sectionId);
+							}
 							setPhase(jobKey, "extracting", "chat", undefined, part);
-							const findings = await extract(jobKey, chatId, view, batchIds);
+							const rawFindings = await extract(jobKey, chatId, view, batchIds);
+							const findings: SessionFindings =
+								sectionByMessageId.size === 0
+									? rawFindings
+									: {
+											...rawFindings,
+											propositions: rawFindings.propositions.map((p) => {
+												const sectionId = p.messageId ? sectionByMessageId.get(p.messageId) : undefined;
+												return sectionId ? { ...p, sectionId } : p;
+											}),
+									  };
 							// SERIALIZED AUDIT (owner, 2026-09-28): audit + merge are the
 							// graph-mutating critical section — one job at a time,
 							// process-wide, so the auditor explores the graph as it

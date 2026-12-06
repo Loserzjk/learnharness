@@ -71,6 +71,8 @@ export interface ProvenancePoint {
 	 *  recorded through the mapping line + the source record). */
 	chatId: string;
 	messageId: string;
+	/** Optional section thread id for sectioned paper sessions (ADR 0011). */
+	sectionId?: string;
 }
 
 /** Imported notes source processed by the extractor → auditor → merger pipeline.
@@ -226,6 +228,8 @@ export interface ExtractedProposition {
 	 *  undefined → messageId "" (chat-level), so NO persisted shape or
 	 *  format version changes (GraphNode / ProvenancePoint untouched). */
 	messageId?: string;
+	/** Optional section thread id populated by extraction for sectioned paper sessions. */
+	sectionId?: string;
 }
 
 /** One proposed argument (extractor redesign, 2026-09-30). Endpoints are
