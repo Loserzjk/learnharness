@@ -8,8 +8,31 @@ import { comparisonPath, isWithin, realSourcePath } from "../agent/tools/file-ac
 import { setFileAccessPolicy } from "../agent/tools/file-access.ts";
 import { resolveSourcePath } from "../agent/tools/fs-shared.ts";
 import { loadPaperDocument, relocatePaperArtifactsIfStale, type PaperDocumentIndex } from "../agent/tools/paper-document.ts";
-import type { ChatKind, ChatRecord, PaperArtifacts } from "../core/contracts/chat.ts";
+import type { ChatKind, ChatRecord, ChatSummary, PaperArtifacts } from "../core/contracts/chat.ts";
+import type { GraphNode, NotesSource } from "../core/contracts/graph.ts";
+import { getGraph } from "../core/graph.ts";
 import { isMineruPdfPath, isValidMineruCacheKey } from "../core/mineru.ts";
+import { userFacingTextOf } from "../core/native-messages.ts";
+import {
+	extractPracticeInsights,
+	renderObsidianAtomicNote,
+	type AtomicNotePracticeExample,
+	type AtomicNoteProvenanceSource,
+	type AtomicNoteWeakPoint,
+	type ObsidianAssociatedAtomicNote,
+} from "../core/obsidian-atomic.ts";
+import {
+	renderObsidianFolderIndex,
+	renderObsidianRootIndex,
+	type FolderIndexAtomicEntry,
+	type FolderIndexSessionEntry,
+	type FolderIndexSubfolderEntry,
+	type FolderIndexWeakPointEntry,
+	type RootIndexAtomicEntry,
+	type RootIndexFolderEntry,
+	type RootIndexSessionEntry,
+	type RootIndexWeakPointEntry,
+} from "../core/obsidian-index.ts";
 import {
 	planSectionedPaperExport,
 	renderSectionedPaperBundle,
@@ -18,8 +41,10 @@ import {
 } from "../core/obsidian-paper.ts";
 import {
 	renderObsidianLearningRecord,
+	sanitizeObsidianBlockId,
 	type LegacyPaperContext,
 	type ObsidianAssetFile,
+	type ObsidianWeakPoint,
 } from "../core/obsidian-record.ts";
 import {
 	composeObsidianNote,
@@ -28,6 +53,7 @@ import {
 	OBSIDIAN_UNCATEGORIZED_FOLDER,
 	parseObsidianMarkdown,
 	sanitizeObsidianSegment,
+	type ObsidianNoteType,
 	type ObsidianSyncConflict,
 	type ObsidianSyncItem,
 	type ObsidianSyncReport,
@@ -43,7 +69,14 @@ import { isPaperSectionThreadsEnabled } from "../core/paper-outline.ts";
 import { collectPaperWorkbenchArtifacts } from "../core/paper-workbench-projection.ts";
 import type { SourceFolder, SourceOrganization } from "../core/source-organization.ts";
 import { writeFileAtomicSync } from "../store/atomic-write.ts";
-import { readObsidianManifest, writeObsidianManifest, type ObsidianSyncManifest } from "../store/obsidian-manifest.ts";
+import {
+	readObsidianManifest,
+	writeObsidianManifest,
+	type ObsidianManifestPracticeLink,
+	type ObsidianManifestWeakPoint,
+	type ObsidianSyncManifest,
+	type ObsidianSyncManifestEntry,
+} from "../store/obsidian-manifest.ts";
 import { resolveOfflineKitBundles } from "../visual-engine/kits.ts";
 import { fileAccessPolicy } from "./file-access.ts";
 import { validateObsidianVaultPath } from "./obsidian-vault.ts";
@@ -569,9 +602,179 @@ function resolveNoteTarget(params: {
 	return { actualRelPath, targetRelPath, desiredMirrorRelPath };
 }
 
+function stripMdExt(relPath: string): string {
+	return relPath.replace(/\.md$/i, "");
+}
+
+interface FolderMeta {
+	folderId: string | null;
+	folderName: string;
+	folderPath: string;
+	parentFolderPath: string | null;
+	indexLhId: string;
+}
+
+function indexLhIdOfFolder(folderId: string | null): string {
+	return folderId ? `index:folder:${folderId}` : "index:uncategorized";
+}
+
+function resolveFolderChain(org: SourceOrganization, folderId: string | null): {
+	folderId: string | null;
+	segments: string[];
+	folderPath: string;
+	chain: FolderMeta[];
+} {
+	if (!folderId) {
+		return {
+			folderId: null,
+			segments: [OBSIDIAN_UNCATEGORIZED_FOLDER],
+			folderPath: OBSIDIAN_UNCATEGORIZED_FOLDER,
+			chain: [
+				{
+					folderId: null,
+					folderName: OBSIDIAN_UNCATEGORIZED_FOLDER,
+					folderPath: OBSIDIAN_UNCATEGORIZED_FOLDER,
+					parentFolderPath: null,
+					indexLhId: "index:uncategorized",
+				},
+			],
+		};
+	}
+
+	const byId = new Map<string, SourceFolder>(org.folders.map((f) => [f.id, f]));
+	const rawFolders: SourceFolder[] = [];
+	const visited = new Set<string>();
+	let curId: string | null = folderId;
+	while (curId && !visited.has(curId)) {
+		visited.add(curId);
+		const folder = byId.get(curId);
+		if (!folder) break;
+		rawFolders.unshift(folder);
+		curId = folder.parentId;
+	}
+
+	if (rawFolders.length === 0) {
+		return resolveFolderChain(org, null);
+	}
+
+	const segments: string[] = [];
+	const chain: FolderMeta[] = [];
+	for (const f of rawFolders) {
+		const seg = sanitizeObsidianSegment(f.name, f.id);
+		const parentFolderPath = segments.length > 0 ? segments.join("/") : null;
+		segments.push(seg);
+		const folderPath = segments.join("/");
+		chain.push({
+			folderId: f.id,
+			folderName: f.name,
+			folderPath,
+			parentFolderPath,
+			indexLhId: indexLhIdOfFolder(f.id),
+		});
+	}
+
+	return {
+		folderId,
+		segments,
+		folderPath: segments.join("/"),
+		chain,
+	};
+}
+
+const CONTROLLED_YAML_KEYS = new Set([
+	"lh_id",
+	"lh_type",
+	"lh_title",
+	"lh_folder",
+	"lh_updated_at",
+	"lh_managed_hash",
+	"tags",
+	"aliases",
+	"folders",
+	"sources",
+	"deepen_status",
+	"lh_archived",
+	"lh_archived_at",
+]);
+
+function isUnmodifiedGeneratedIndexFile(rawDisk: string, expectedManagedHash: string | undefined): boolean {
+	if (!expectedManagedHash) return false;
+	const parsed = parseObsidianMarkdown(rawDisk);
+	if (parsed.managedBody === null) return false;
+	if (sha256(parsed.managedBody) !== expectedManagedHash) return false;
+	if (parsed.beforeManaged.trim() !== "") return false;
+	const trimmedAfter = parsed.afterManaged.trim();
+	if (trimmedAfter !== "" && trimmedAfter !== "## 我的笔记") return false;
+	for (const [key, value] of Object.entries(parsed.frontmatter)) {
+		if (!CONTROLLED_YAML_KEYS.has(key)) return false;
+		if (key === "tags" && Array.isArray(value) && value.some((t) => typeof t === "string" && !t.startsWith("lh/"))) {
+			return false;
+		}
+		if (key === "aliases" && Array.isArray(value) && value.length > 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function sourceFolderLabel(org: SourceOrganization, sourceId: string): { folderId: string | null; folderPath: string; chain: FolderMeta[] } {
+	const fid = org.placements[sourceId]?.folderId ?? null;
+	const resolved = resolveFolderChain(org, fid);
+	return { folderId: resolved.folderId, folderPath: resolved.folderPath, chain: resolved.chain };
+}
+
+function firstTeacherExcerpt(chat: ChatRecord, messageId: string, sectionId?: string): string | undefined {
+	const pool =
+		chat.kind === "paper" && chat.paper && isPaperSectionThreadsEnabled(chat.paper)
+			? (sectionId ? chat.paper.sections?.[sectionId]?.messages : undefined) ??
+				Object.values(chat.paper.sections ?? {}).flatMap((s) => s.messages)
+			: chat.messages;
+	const msg = pool.find((m) => m.id === messageId && m.role === "assistant");
+	if (!msg) return undefined;
+	const texts = userFacingTextOf(msg.content);
+	return texts[0]?.trim() || undefined;
+}
+
+function sectionTitleOfPaper(chat: ChatRecord, sectionId: string): string {
+	if (sectionId === "overview") return "全篇鸟瞰";
+	if (sectionId === "synthesis") return "收尾复盘";
+	const fromOutline = chat.paper?.outline?.sections.find((s) => s.id === sectionId)?.title;
+	if (fromOutline) return fromOutline;
+	return chat.paper?.sections?.[sectionId]?.title || sectionId;
+}
+
+function findMessageSectionInPaper(chat: ChatRecord, messageId: string): string | undefined {
+	const sections = chat.paper?.sections;
+	if (!sections || !messageId) return undefined;
+	for (const [secId, thread] of Object.entries(sections)) {
+		if (thread.messages.some((m) => m.id === messageId)) return secId;
+	}
+	return undefined;
+}
+
+function chatKindLabelZh(kind: string | undefined): string {
+	switch (kind) {
+		case "practice":
+			return "练习";
+		case "paper":
+			return "论文精读";
+		default:
+			return "教学";
+	}
+}
+
+interface SyncManagedNoteExtraMeta {
+	lhType?: ObsidianNoteType;
+	title?: string;
+	weakPoints?: ObsidianManifestWeakPoint[];
+	atomicNodeIds?: string[];
+	practiceLinks?: ObsidianManifestPracticeLink[];
+	sectionCount?: number;
+}
+
 function syncManagedNoteFile(params: {
 	lhId: string;
-	lhType: ChatKind;
+	lhType: ObsidianNoteType;
 	title: string;
 	folderId: string | null;
 	folderLabel: string;
@@ -579,6 +782,11 @@ function syncManagedNoteFile(params: {
 	resolution: SyncNoteTargetResolution;
 	managedBody: string;
 	tags: string[];
+	aliases?: string[];
+	folders?: string[];
+	sources?: string[];
+	deepenStatus?: "basic" | "deepened";
+	manifestMeta?: SyncManagedNoteExtraMeta;
 	forceSet: ReadonlySet<string>;
 	manifest: ObsidianSyncManifest;
 	vaultIndex: VaultMarkdownIndex;
@@ -599,6 +807,11 @@ function syncManagedNoteFile(params: {
 		resolution,
 		managedBody,
 		tags,
+		aliases,
+		folders,
+		sources,
+		deepenStatus,
+		manifestMeta,
 		forceSet,
 		manifest,
 		vaultIndex,
@@ -647,6 +860,7 @@ function syncManagedNoteFile(params: {
 				vaultIndex.diskByLhId.set(lhId, targetRelPath);
 				manifest.entries[lhId] = {
 					...manifestEntry,
+					...manifestMeta,
 					relativePath: targetRelPath,
 					lhMirrorPath: desiredMirrorRelPath,
 					folderId,
@@ -669,8 +883,23 @@ function syncManagedNoteFile(params: {
 			manifestEntry?.lhMirrorPath === desiredMirrorRelPath &&
 			manifestEntry?.relativePath === targetRelPath
 		) {
+			// Still backfill lightweight manifest metadata if absent without touching disk
+			let metaBackfilled = false;
+			if (manifestEntry && manifestMeta) {
+				const needsBackfill =
+					manifestEntry.lhType !== manifestMeta.lhType ||
+					manifestEntry.title !== manifestMeta.title ||
+					JSON.stringify(manifestEntry.weakPoints ?? []) !== JSON.stringify(manifestMeta.weakPoints ?? []) ||
+					JSON.stringify(manifestEntry.atomicNodeIds ?? []) !== JSON.stringify(manifestMeta.atomicNodeIds ?? []) ||
+					JSON.stringify(manifestEntry.practiceLinks ?? []) !== JSON.stringify(manifestMeta.practiceLinks ?? []) ||
+					manifestEntry.sectionCount !== manifestMeta.sectionCount;
+				if (needsBackfill) {
+					manifest.entries[lhId] = { ...manifestEntry, ...manifestMeta };
+					metaBackfilled = true;
+				}
+			}
 			skipped.push({ lhId, title, relativePath: targetRelPath });
-			return false;
+			return metaBackfilled;
 		}
 
 		const nextContent = composeObsidianNote({
@@ -682,6 +911,10 @@ function syncManagedNoteFile(params: {
 				lh_updated_at: updatedAt,
 				lh_managed_hash: newManagedHash,
 				tags,
+				...(aliases !== undefined ? { aliases } : {}),
+				...(folders !== undefined ? { folders } : {}),
+				...(sources !== undefined ? { sources } : {}),
+				...(deepenStatus !== undefined ? { deepen_status: deepenStatus } : {}),
 			},
 			managedBody,
 			existing: parsed,
@@ -705,6 +938,9 @@ function syncManagedNoteFile(params: {
 			managedHash: newManagedHash,
 			folderId,
 			updatedAt,
+			lhType,
+			title,
+			...manifestMeta,
 		};
 		updated.push({ lhId, title, relativePath: targetRelPath });
 		return true;
@@ -719,6 +955,10 @@ function syncManagedNoteFile(params: {
 			lh_updated_at: updatedAt,
 			lh_managed_hash: newManagedHash,
 			tags,
+			...(aliases !== undefined ? { aliases } : {}),
+			...(folders !== undefined ? { folders } : {}),
+			...(sources !== undefined ? { sources } : {}),
+			...(deepenStatus !== undefined ? { deepen_status: deepenStatus } : {}),
 		},
 		managedBody,
 		existing: null,
@@ -736,6 +976,9 @@ function syncManagedNoteFile(params: {
 		managedHash: newManagedHash,
 		folderId,
 		updatedAt,
+		lhType,
+		title,
+		...manifestMeta,
 	};
 	created.push({ lhId, title, relativePath: targetRelPath });
 	return true;
@@ -761,13 +1004,20 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 
 	const org = stores.sourceOrganizationStore.read();
 	const allSummaries = stores.chatStore.listChats();
+	const summaryById = new Map<string, ChatSummary>(allSummaries.map((s) => [s.id, s]));
+	const graph = getGraph(stores.graphStore);
+	const allSources = stores.graphStore.readSources();
+	const sourcesById = new Map<string, NotesSource>(allSources.map((s) => [s.id, s]));
+	const nodesById = new Map<string, GraphNode>(graph.nodes.map((n) => [n.id, n]));
+
 	let targetSummaries = allSummaries;
+	let scopedFolderIds: Set<string> | null = null;
 
 	if (scope === "chat") {
 		if (!options.targetId) {
 			return { ok: false, status: 400, code: "missing_target_id", error: "缺少目标会话 ID。" };
 		}
-		const match = allSummaries.find((s) => s.id === options.targetId);
+		const match = summaryById.get(options.targetId);
 		if (!match) {
 			return { ok: false, status: 404, code: "chat_not_found", error: "未找到指定的学习会话。" };
 		}
@@ -776,13 +1026,13 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		if (!options.targetId) {
 			return { ok: false, status: 400, code: "missing_target_id", error: "缺少目标文件夹 ID。" };
 		}
-		const folderIds = collectFolderSubtreeIds(org, options.targetId);
-		if (!folderIds) {
+		scopedFolderIds = collectFolderSubtreeIds(org, options.targetId);
+		if (!scopedFolderIds) {
 			return { ok: false, status: 404, code: "folder_not_found", error: "未找到指定的文件夹。" };
 		}
 		targetSummaries = allSummaries.filter((s) => {
 			const fid = org.placements[s.id]?.folderId;
-			return Boolean(fid && folderIds.has(fid));
+			return Boolean(fid && scopedFolderIds!.has(fid));
 		});
 	}
 
@@ -797,14 +1047,85 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 
 	fs.mkdirSync(validated.targetDir, { recursive: true });
 	const vaultIndex = scanVaultMarkdownFiles(validated.targetDir);
-	const usedPaths = new Set<string>();
+	const usedPaths = new Set<string>(["00-总览索引.md"]);
+	const usedAtomicMirrorPaths = new Set<string>();
 	const usedPaperDirs = new Set<string>();
 	const vacatedDirs = new Set<string>();
 	let manifestChanged = false;
 	const syncedAt = new Date().toISOString();
 
+	// ── Active non-empty LearnHarness folder hierarchy ──────────────────────
+	const activeFoldersByPath = new Map<string, FolderMeta>();
+	const directChatsByFolderPath = new Map<string, ChatSummary[]>();
+	const directSourcesByFolderPath = new Map<string, NotesSource[]>();
+
+	const registerFolderChain = (chain: readonly FolderMeta[]) => {
+		for (const meta of chain) {
+			if (!activeFoldersByPath.has(meta.folderPath)) {
+				activeFoldersByPath.set(meta.folderPath, meta);
+				usedPaths.add(`${meta.folderPath}/_索引.md`);
+			}
+		}
+	};
+
+	for (const s of allSummaries) {
+		const resolved = sourceFolderLabel(org, s.id);
+		registerFolderChain(resolved.chain);
+		const list = directChatsByFolderPath.get(resolved.folderPath) ?? [];
+		list.push(s);
+		directChatsByFolderPath.set(resolved.folderPath, list);
+	}
+
+	const sourceIdsInGraph = new Set<string>();
+	for (const node of graph.nodes) {
+		for (const pt of node.provenance) sourceIdsInGraph.add(pt.chatId);
+	}
+	for (const src of allSources) {
+		if (!sourceIdsInGraph.has(src.id)) continue;
+		const resolved = sourceFolderLabel(org, src.id);
+		registerFolderChain(resolved.chain);
+		const list = directSourcesByFolderPath.get(resolved.folderPath) ?? [];
+		list.push(src);
+		directSourcesByFolderPath.set(resolved.folderPath, list);
+	}
+
+	// ── Load target chats (ONLY targetSummaries — never read unrelated chats!) ──
+	const targetChats = new Map<string, ChatRecord>();
 	for (const summary of targetSummaries) {
 		const chat = stores.chatStore.getChat(summary.id);
+		if (chat) targetChats.set(summary.id, chat);
+	}
+
+	// ── Phase 0a: Pre-resolve learning record target paths ──────────────────
+	interface PlannedSectionedPaper {
+		kind: "sectioned-paper";
+		chat: ChatRecord;
+		title: string;
+		folderId: string | null;
+		folderLabel: string;
+		paperData: LoadedPaperExportData;
+		overviewRes: SyncNoteTargetResolution;
+		actualPaperDirRel: string;
+		plan: ReturnType<typeof planSectionedPaperExport>;
+		sectionResolutions: Map<string, SyncNoteTargetResolution>;
+		sectionRelPaths: Map<string, string>;
+		bilingualRes: SyncNoteTargetResolution | null;
+	}
+	interface PlannedStandardChat {
+		kind: "standard";
+		chat: ChatRecord;
+		title: string;
+		folderId: string | null;
+		folderLabel: string;
+		resolution: SyncNoteTargetResolution;
+	}
+	const plannedChats: Array<PlannedSectionedPaper | PlannedStandardChat> = [];
+
+	// Seed resolved paths from existing Vault files on disk
+	const resolvedPathByLhId = new Map<string, string>(vaultIndex.diskByLhId);
+
+	for (const summary of targetSummaries) {
+		const chat = targetChats.get(summary.id);
 		if (!chat) continue;
 		const title = org.placements[chat.id]?.name || chat.title || chat.id;
 		const { folderId, segments } = resolveFolderSegments(org, chat.id);
@@ -837,6 +1158,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 				usedPaths,
 				targetDir: validated.targetDir,
 			});
+			resolvedPathByLhId.set(overviewLhId, overviewRes.targetRelPath);
 
 			const actualPaperDirRel = path.posix.dirname(overviewRes.targetRelPath);
 			const actualPaperSegments = actualPaperDirRel.split("/");
@@ -860,6 +1182,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 				});
 				sectionResolutions.set(sec.id, res);
 				sectionRelPaths.set(sec.id, res.targetRelPath);
+				resolvedPathByLhId.set(secLhId, res.targetRelPath);
 			}
 
 			const hasBilingual =
@@ -881,12 +1204,250 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 						targetDir: validated.targetDir,
 					})
 				: null;
+			if (bilingualRes) {
+				resolvedPathByLhId.set(bilingualLhId, bilingualRes.targetRelPath);
+			}
+
+			plannedChats.push({
+				kind: "sectioned-paper",
+				chat,
+				title,
+				folderId,
+				folderLabel,
+				paperData,
+				overviewRes,
+				actualPaperDirRel,
+				plan,
+				sectionResolutions,
+				sectionRelPaths,
+				bilingualRes,
+			});
+			continue;
+		}
+
+		const lhId = `chat:${chat.id}`;
+		const desiredMirrorRelPath = resolveDeterministicRelPath(
+			segments,
+			baseName,
+			chat.id,
+			lhId,
+			usedPaths,
+			vaultIndex,
+		);
+		const resolution = resolveNoteTarget({
+			lhId,
+			folderId,
+			desiredMirrorRelPath,
+			preferredBaseSegments: segments,
+			preferredFileBase: baseName,
+			uniqueHint: chat.id,
+			manifest,
+			vaultIndex,
+			usedPaths,
+			targetDir: validated.targetDir,
+		});
+		resolvedPathByLhId.set(lhId, resolution.targetRelPath);
+		plannedChats.push({
+			kind: "standard",
+			chat,
+			title,
+			folderId,
+			folderLabel,
+			resolution,
+		});
+	}
+
+	// ── Phase 0b: Identify in-scope atomic notes & pre-resolve their Vault paths ──
+	const targetChatIdSet = new Set(targetChats.keys());
+	const targetNotesSourceIdSet = new Set<string>();
+	if (scopedFolderIds) {
+		for (const src of allSources) {
+			const fid = org.placements[src.id]?.folderId;
+			if (fid && scopedFolderIds.has(fid)) targetNotesSourceIdSet.add(src.id);
+		}
+	}
+
+	// Identify initial practice targets (without weak anchors yet) for scope & learning-record association
+	const targetPracticeInitialInsights = new Map<string, ReturnType<typeof extractPracticeInsights>>();
+	const targetPracticeFolderIds = new Set<string>();
+	for (const chat of targetChats.values()) {
+		if (chat.kind === "practice") {
+			targetPracticeInitialInsights.set(chat.id, extractPracticeInsights(chat, graph.nodes));
+			const fid = org.placements[chat.id]?.folderId;
+			if (fid) targetPracticeFolderIds.add(fid);
+		}
+	}
+
+	const nodeFolderIds = (node: GraphNode): Set<string> => {
+		const fids = new Set<string>();
+		for (const pt of node.provenance) {
+			const fid = org.placements[pt.chatId]?.folderId;
+			if (fid) fids.add(fid);
+		}
+		return fids;
+	};
+
+	const inScopeNodes: GraphNode[] =
+		scope === "all"
+			? [...graph.nodes]
+			: graph.nodes.filter((node) => {
+					if (node.provenance.some((pt) => targetChatIdSet.has(pt.chatId) || targetNotesSourceIdSet.has(pt.chatId))) {
+						return true;
+					}
+					for (const insight of targetPracticeInitialInsights.values()) {
+						if (insight.contextNodeIds.includes(node.id)) return true;
+						if (insight.problems.some((p) => p.targetNodeIds.includes(node.id))) return true;
+					}
+					const nfids = nodeFolderIds(node);
+					for (const pfid of targetPracticeFolderIds) {
+						if (nfids.has(pfid)) return true;
+					}
+					return false;
+				});
+
+	inScopeNodes.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+
+	const atomicNoteResolutions = new Map<string, SyncNoteTargetResolution>();
+	const atomicNotePathById = new Map<string, string>();
+	for (const node of graph.nodes) {
+		const existingRel = vaultIndex.diskByLhId.get(`node:${node.id}`);
+		if (existingRel) atomicNotePathById.set(node.id, stripMdExt(existingRel));
+	}
+
+	for (const node of inScopeNodes) {
+		const lhId = `node:${node.id}`;
+		const baseName = sanitizeObsidianSegment(node.name, node.id);
+		const hint = node.id.replace(/^n_/, "") || node.id;
+		const desiredMirrorRelPath = resolveDeterministicRelPath(
+			["原子笔记"],
+			baseName,
+			hint,
+			lhId,
+			usedAtomicMirrorPaths,
+			vaultIndex,
+		);
+		usedAtomicMirrorPaths.add(desiredMirrorRelPath);
+		const res = resolveNoteTarget({
+			lhId,
+			folderId: null,
+			desiredMirrorRelPath,
+			preferredBaseSegments: ["原子笔记"],
+			preferredFileBase: baseName,
+			uniqueHint: hint,
+			manifest,
+			vaultIndex,
+			usedPaths,
+			targetDir: validated.targetDir,
+		});
+		atomicNoteResolutions.set(node.id, res);
+		atomicNotePathById.set(node.id, stripMdExt(res.targetRelPath));
+		resolvedPathByLhId.set(lhId, res.targetRelPath);
+	}
+
+	// Helper to compute associated atomic notes for a chat (for top section of learning records)
+	const buildAssociatedAtomicNotesForChat = (chat: ChatRecord): ObsidianAssociatedAtomicNote[] => {
+		const result: ObsidianAssociatedAtomicNote[] = [];
+		const seen = new Set<string>();
+		const pushNode = (node: GraphNode, roleLabel?: string) => {
+			if (seen.has(node.id)) return;
+			const notePath = atomicNotePathById.get(node.id);
+			if (!notePath) return;
+			seen.add(node.id);
+			result.push({
+				nodeId: node.id,
+				name: node.name,
+				notePath,
+				statement: node.statement,
+				...(roleLabel ? { roleLabel } : {}),
+			});
+		};
+
+		if (chat.kind === "practice") {
+			const insight = targetPracticeInitialInsights.get(chat.id);
+			const directTargetSet = new Set<string>();
+			const contextSet = new Set<string>(insight?.contextNodeIds ?? []);
+			for (const p of insight?.problems ?? []) {
+				for (const tid of p.targetNodeIds) directTargetSet.add(tid);
+			}
+			const chatFid = org.placements[chat.id]?.folderId ?? null;
+			for (const node of graph.nodes) {
+				if (directTargetSet.has(node.id)) {
+					pushNode(node, "目标练习命题");
+				} else if (contextSet.has(node.id)) {
+					pushNode(node, "练习选定命题");
+				} else if (chatFid !== null && nodeFolderIds(node).has(chatFid)) {
+					pushNode(node, "同主题命题");
+				}
+			}
+		} else {
+			for (const node of graph.nodes) {
+				if (node.provenance.some((pt) => pt.chatId === chat.id)) {
+					pushNode(node);
+				}
+			}
+		}
+		return result.sort((a, b) => a.name.localeCompare(b.name) || a.nodeId.localeCompare(b.nodeId));
+	};
+
+	// Track rendered Markdown & weak points for Phase 2 & Phase 3
+	const renderedMarkdownByLhId = new Map<string, string>();
+	interface SyncedWeakPointInfo {
+		lhId: string;
+		chatId: string;
+		sessionTitle: string;
+		sessionNotePath: string;
+		kindLabel: string;
+		folderId: string | null;
+		folderPath: string;
+		targetNotePath: string;
+		anchorId: string;
+		reason: string;
+		label: string;
+		sourceMessageId?: string;
+		sectionId?: string;
+		atomicNodeIds: string[];
+	}
+	const targetWeakPoints: SyncedWeakPointInfo[] = [];
+	const targetPracticeFullInsights = new Map<string, { chat: ChatRecord; notePath: string; folderId: string | null; insights: ReturnType<typeof extractPracticeInsights> }>();
+
+	// ── Phase 1: Render & Sync Target Learning Records ──────────────────────
+	for (const planned of plannedChats) {
+		if (planned.kind === "sectioned-paper") {
+			const { chat, title, folderId, folderLabel, paperData, overviewRes, sectionResolutions, sectionRelPaths, bilingualRes } = planned;
+			const associatedAll = buildAssociatedAtomicNotesForChat(chat);
+			const associatedBySection = new Map<string, ObsidianAssociatedAtomicNote[]>();
+			for (const sec of planned.plan.exportableSections) {
+				const secMsgIds = new Set(sec.thread.messages.map((m) => m.id));
+				const secNodes: ObsidianAssociatedAtomicNote[] = [];
+				for (const node of graph.nodes) {
+					const matchesSec = node.provenance.some(
+						(pt) =>
+							pt.chatId === chat.id &&
+							(pt.sectionId === sec.id || (!pt.sectionId && pt.messageId && secMsgIds.has(pt.messageId))),
+					);
+					if (matchesSec) {
+						const np = atomicNotePathById.get(node.id);
+						if (np) {
+							secNodes.push({
+								nodeId: node.id,
+								name: node.name,
+								notePath: np,
+								statement: node.statement,
+							});
+						}
+					}
+				}
+				if (secNodes.length > 0) {
+					secNodes.sort((a, b) => a.name.localeCompare(b.name) || a.nodeId.localeCompare(b.nodeId));
+					associatedBySection.set(sec.id, secNodes);
+				}
+			}
 
 			const bundle = renderSectionedPaperBundle({
 				chat,
 				title,
 				folderPath: folderLabel,
-				paperDirRel: actualPaperDirRel,
+				paperDirRel: planned.actualPaperDirRel,
 				overviewRelPath: overviewRes.targetRelPath,
 				bilingualRelPath: bilingualRes?.targetRelPath ?? null,
 				sectionRelPaths,
@@ -900,7 +1461,44 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 				pdfAssetFilename: paperData.pdfAssetFilename,
 				pdfDisplayName: paperData.pdfDisplayName,
 				resolveDemoKits: resolveOfflineKitBundles,
+				associatedAtomicNotes: associatedAll,
+				associatedAtomicNotesBySection: associatedBySection,
 			});
+
+			const overviewOwnWeakPoints: ObsidianWeakPoint[] = [];
+			// Overview/synthesis weak points are those originating in overviewThread or synthesisThread messages; section notes own theirs.
+			const overviewThreadMsgs = planned.plan.overviewThread?.messages ?? [];
+			const synthesisThreadMsgs = planned.plan.synthesisThread?.messages ?? [];
+			const overviewMsgSet = new Set([...overviewThreadMsgs, ...synthesisThreadMsgs].map((m) => m.id));
+			for (const w of bundle.overview.weakPoints) {
+				if (w.sourceMessageId && overviewMsgSet.has(w.sourceMessageId)) {
+					overviewOwnWeakPoints.push(w);
+				}
+			}
+
+			const overviewPathNoExt = stripMdExt(overviewRes.targetRelPath);
+			renderedMarkdownByLhId.set(bundle.overview.lhId, bundle.overview.markdown);
+			for (const w of overviewOwnWeakPoints) {
+				const secId = planned.plan.overviewThread?.messages.some((m) => m.id === w.sourceMessageId)
+					? "overview"
+					: "synthesis";
+				targetWeakPoints.push({
+					lhId: bundle.overview.lhId,
+					chatId: chat.id,
+					sessionTitle: title,
+					sessionNotePath: overviewPathNoExt,
+					kindLabel: "论文精读",
+					folderId,
+					folderPath: folderLabel,
+					targetNotePath: overviewPathNoExt,
+					anchorId: w.anchorId,
+					reason: w.reason,
+					label: w.label,
+					sourceMessageId: w.sourceMessageId,
+					sectionId: secId,
+					atomicNodeIds: associatedAll.map((a) => a.nodeId),
+				});
+			}
 
 			let wroteAny = false;
 			if (
@@ -914,6 +1512,17 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 					resolution: overviewRes,
 					managedBody: bundle.overview.markdown,
 					tags: bundle.overview.tags,
+					manifestMeta: {
+						lhType: "paper",
+						title: bundle.overview.title,
+						weakPoints: overviewOwnWeakPoints.map((w) => ({
+							anchorId: w.anchorId,
+							label: w.label,
+							reason: w.reason,
+						})),
+						atomicNodeIds: associatedAll.map((a) => a.nodeId),
+						sectionCount: bundle.sections.length,
+					},
 					forceSet,
 					manifest,
 					vaultIndex,
@@ -931,6 +1540,29 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 
 			for (const secNote of bundle.sections) {
 				const res = sectionResolutions.get(secNote.sectionId)!;
+				const secPathNoExt = stripMdExt(res.targetRelPath);
+				const secAtomicIds = (associatedBySection.get(secNote.sectionId) ?? []).map((a) => a.nodeId);
+				renderedMarkdownByLhId.set(secNote.lhId, secNote.markdown);
+
+				for (const w of secNote.weakPoints) {
+					targetWeakPoints.push({
+						lhId: secNote.lhId,
+						chatId: chat.id,
+						sessionTitle: title,
+						sessionNotePath: overviewPathNoExt,
+						kindLabel: "论文精读",
+						folderId,
+						folderPath: folderLabel,
+						targetNotePath: secPathNoExt,
+						anchorId: w.anchorId,
+						reason: w.reason,
+						label: w.label,
+						sourceMessageId: w.sourceMessageId,
+						sectionId: secNote.sectionId,
+						atomicNodeIds: secAtomicIds.length > 0 ? secAtomicIds : associatedAll.map((a) => a.nodeId),
+					});
+				}
+
 				if (
 					syncManagedNoteFile({
 						lhId: secNote.lhId,
@@ -942,6 +1574,16 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 						resolution: res,
 						managedBody: secNote.markdown,
 						tags: secNote.tags,
+						manifestMeta: {
+							lhType: "paper",
+							title: secNote.title,
+							weakPoints: secNote.weakPoints.map((w) => ({
+								anchorId: w.anchorId,
+								label: w.label,
+								reason: w.reason,
+							})),
+							atomicNodeIds: secAtomicIds,
+						},
 						forceSet,
 						manifest,
 						vaultIndex,
@@ -970,6 +1612,10 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 						resolution: bilingualRes,
 						managedBody: bundle.bilingual.markdown,
 						tags: bundle.bilingual.tags,
+						manifestMeta: {
+							lhType: "paper",
+							title: bundle.bilingual.title,
+						},
 						forceSet,
 						manifest,
 						vaultIndex,
@@ -993,28 +1639,8 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		}
 
 		// Standard teach / practice / legacy single-stream paper session
+		const { chat, title, folderId, folderLabel, resolution } = planned;
 		const lhId = `chat:${chat.id}`;
-		const desiredMirrorRelPath = resolveDeterministicRelPath(
-			segments,
-			baseName,
-			chat.id,
-			lhId,
-			usedPaths,
-			vaultIndex,
-		);
-		const resolution = resolveNoteTarget({
-			lhId,
-			folderId,
-			desiredMirrorRelPath,
-			preferredBaseSegments: segments,
-			preferredFileBase: baseName,
-			uniqueHint: chat.id,
-			manifest,
-			vaultIndex,
-			usedPaths,
-			targetDir: validated.targetDir,
-		});
-
 		let legacyPaperCtx: LegacyPaperContext | undefined;
 		let legacyPaperAssets: ObsidianAssetFile[] = [];
 		if (chat.kind === "paper" && chat.paper) {
@@ -1033,12 +1659,83 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			};
 		}
 
+		const associatedAll = buildAssociatedAtomicNotesForChat(chat);
 		const rendered = renderObsidianLearningRecord(chat, {
 			title,
 			folderPath: folderLabel,
 			resolveDemoKits: resolveOfflineKitBundles,
+			associatedAtomicNotes: associatedAll,
 			...(legacyPaperCtx ? { paperContext: legacyPaperCtx } : {}),
 		});
+
+		const chatPathNoExt = stripMdExt(resolution.targetRelPath);
+		renderedMarkdownByLhId.set(lhId, rendered.markdown);
+
+		let practiceLinksCache: ObsidianManifestPracticeLink[] | undefined;
+		if (chat.kind === "practice") {
+			const fullInsights = extractPracticeInsights(chat, graph.nodes, rendered.weakPoints);
+			targetPracticeFullInsights.set(chat.id, {
+				chat,
+				notePath: chatPathNoExt,
+				folderId,
+				insights: fullInsights,
+			});
+			practiceLinksCache = [];
+			for (const prob of fullInsights.problems) {
+				const directIds = new Set<string>(
+					prob.targetNodeIds.length > 0 ? prob.targetNodeIds : fullInsights.contextNodeIds,
+				);
+				for (const nid of directIds) {
+					practiceLinksCache.push({
+						nodeId: nid,
+						problemCallId: prob.problemCallId,
+						problemAnchor: prob.problemAnchor,
+						statement: prob.statement,
+						mode: prob.mode,
+						outcome: prob.outcome,
+						verdict: prob.verdict,
+						weakAnchor: prob.weakAnchor,
+						isDirectTarget: true,
+					});
+				}
+				if (folderId !== null) {
+					for (const node of graph.nodes) {
+						if (directIds.has(node.id)) continue;
+						if (nodeFolderIds(node).has(folderId)) {
+							practiceLinksCache.push({
+								nodeId: node.id,
+								problemCallId: prob.problemCallId,
+								problemAnchor: prob.problemAnchor,
+								statement: prob.statement,
+								mode: prob.mode,
+								outcome: prob.outcome,
+								verdict: prob.verdict,
+								weakAnchor: prob.weakAnchor,
+								isDirectTarget: false,
+							});
+						}
+					}
+				}
+			}
+		}
+
+		for (const w of rendered.weakPoints) {
+			targetWeakPoints.push({
+				lhId,
+				chatId: chat.id,
+				sessionTitle: title,
+				sessionNotePath: chatPathNoExt,
+				kindLabel: chatKindLabelZh(chat.kind),
+				folderId,
+				folderPath: folderLabel,
+				targetNotePath: chatPathNoExt,
+				anchorId: w.anchorId,
+				reason: w.reason,
+				label: w.label,
+				sourceMessageId: w.sourceMessageId,
+				atomicNodeIds: associatedAll.map((a) => a.nodeId),
+			});
+		}
 
 		const changed = syncManagedNoteFile({
 			lhId,
@@ -1050,6 +1747,17 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			resolution,
 			managedBody: rendered.markdown,
 			tags: rendered.tags,
+			manifestMeta: {
+				lhType: (chat.kind ?? "teach") as ChatKind,
+				title,
+				weakPoints: rendered.weakPoints.map((w) => ({
+					anchorId: w.anchorId,
+					label: w.label,
+					reason: w.reason,
+				})),
+				atomicNodeIds: associatedAll.map((a) => a.nodeId),
+				...(practiceLinksCache ? { practiceLinks: practiceLinksCache } : {}),
+			},
 			forceSet,
 			manifest,
 			vaultIndex,
@@ -1066,16 +1774,798 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		}
 	}
 
+	// ── Determine affected folders & which folders exist in Vault ───────────
+	const affectedFolderPaths = new Set<string>();
+	const affectedOldFolderIds = new Set<string | null>();
+
+	if (scope === "all") {
+		for (const fp of activeFoldersByPath.keys()) affectedFolderPaths.add(fp);
+		for (const entry of Object.values(manifest.entries)) {
+			if (entry.lhId.startsWith("index:folder:") || entry.lhId === "index:uncategorized") {
+				affectedOldFolderIds.add(entry.folderId);
+			}
+		}
+	} else {
+		for (const chat of targetChats.values()) {
+			const prevEntry = manifest.entries[`chat:${chat.id}`];
+			if (prevEntry && prevEntry.folderId !== (org.placements[chat.id]?.folderId ?? null)) {
+				affectedOldFolderIds.add(prevEntry.folderId);
+				const prevChain = resolveFolderChain(org, prevEntry.folderId);
+				for (const m of prevChain.chain) affectedFolderPaths.add(m.folderPath);
+			}
+			const curChain = sourceFolderLabel(org, chat.id).chain;
+			for (const m of curChain) affectedFolderPaths.add(m.folderPath);
+		}
+		if (scopedFolderIds) {
+			for (const fid of scopedFolderIds) {
+				const chain = resolveFolderChain(org, fid).chain;
+				for (const m of chain) affectedFolderPaths.add(m.folderPath);
+			}
+		}
+	}
+
+	// Clean up stale _索引.md for LearnHarness folders that became empty
+	const allIndexEntries = Object.values(manifest.entries).filter(
+		(e) => e.lhId.startsWith("index:folder:") || e.lhId === "index:uncategorized",
+	);
+	const activeIndexLhIds = new Set(Array.from(activeFoldersByPath.values()).map((m) => m.indexLhId));
+	for (const entry of allIndexEntries) {
+		if (activeIndexLhIds.has(entry.lhId)) continue;
+		if (scope !== "all" && !affectedOldFolderIds.has(entry.folderId)) continue;
+		const rel = vaultIndex.diskByLhId.get(entry.lhId) ?? entry.relativePath;
+		const abs = fromPosixRel(validated.targetDir, rel);
+		if (!fs.existsSync(abs)) {
+			delete manifest.entries[entry.lhId];
+			manifestChanged = true;
+			continue;
+		}
+		const rawDisk = fs.readFileSync(abs, "utf-8");
+		if (isUnmodifiedGeneratedIndexFile(rawDisk, entry.managedHash)) {
+			fs.unlinkSync(abs);
+			vacatedDirs.add(path.dirname(abs));
+			vaultIndex.allDiskMdPaths.delete(rel);
+			vaultIndex.diskLhIdByPath.delete(rel);
+			vaultIndex.diskByLhId.delete(entry.lhId);
+			delete manifest.entries[entry.lhId];
+			manifestChanged = true;
+		} else if (scope === "all") {
+			const parsed = parseObsidianMarkdown(rawDisk);
+			if (parsed.frontmatter.lh_archived !== true) {
+				writeFileAtomicSync(abs, markObsidianNoteArchived(rawDisk, syncedAt));
+				entry.archivedAt = syncedAt;
+				manifestChanged = true;
+			}
+		}
+	}
+
+	// Folders materialized in Vault (active & either affected now or already present on disk)
+	const syncedFoldersInVault = new Set<string>();
+	for (const [fp, meta] of activeFoldersByPath.entries()) {
+		if (scope === "all" || affectedFolderPaths.has(fp) || vaultIndex.diskByLhId.has(meta.indexLhId)) {
+			syncedFoldersInVault.add(fp);
+			continue;
+		}
+		const chatsHere = directChatsByFolderPath.get(fp) ?? [];
+		if (chatsHere.some((c) => resolvedPathByLhId.has(`chat:${c.id}`))) {
+			syncedFoldersInVault.add(fp);
+		}
+	}
+	// Ensure ancestor chain of any synced folder is also marked synced
+	for (const fp of Array.from(syncedFoldersInVault)) {
+		const meta = activeFoldersByPath.get(fp);
+		if (meta) {
+			for (const anc of resolveFolderChain(org, meta.folderId).chain) {
+				if (activeFoldersByPath.has(anc.folderPath)) syncedFoldersInVault.add(anc.folderPath);
+			}
+		}
+	}
+
+	// Pre-resolve folder _索引.md paths so atomic notes & cross-folder links use exact real paths
+	const folderIndexResolutions = new Map<string, SyncNoteTargetResolution>();
+	const folderIndexPathByFolder = new Map<string, string>();
+	for (const fp of syncedFoldersInVault) {
+		const meta = activeFoldersByPath.get(fp)!;
+		const shouldRefresh = scope === "all" || affectedFolderPaths.has(fp);
+		if (shouldRefresh) {
+			const segs = fp.split("/");
+			usedPaths.delete(`${fp}/_索引.md`);
+			const res = resolveNoteTarget({
+				lhId: meta.indexLhId,
+				folderId: meta.folderId,
+				desiredMirrorRelPath: `${fp}/_索引.md`,
+				preferredBaseSegments: segs,
+				preferredFileBase: "_索引",
+				uniqueHint: meta.folderId ?? "uncat",
+				manifest,
+				vaultIndex,
+				usedPaths,
+				targetDir: validated.targetDir,
+			});
+			folderIndexResolutions.set(fp, res);
+			folderIndexPathByFolder.set(fp, stripMdExt(res.targetRelPath));
+			resolvedPathByLhId.set(meta.indexLhId, res.targetRelPath);
+		} else {
+			const diskRel = vaultIndex.diskByLhId.get(meta.indexLhId);
+			if (diskRel) {
+				folderIndexPathByFolder.set(fp, stripMdExt(diskRel));
+			}
+		}
+	}
+
+	// ── Phase 2: Render & Sync In-Scope Atomic Notes ────────────────────────
+	const diskContentCache = new Map<string, string>();
+	const vaultFileContainsAnchor = (relPathWithExt: string, blockAnchor: string): boolean => {
+		const lhIdForRel = vaultIndex.diskLhIdByPath.get(relPathWithExt);
+		if (lhIdForRel && renderedMarkdownByLhId.has(lhIdForRel)) {
+			return renderedMarkdownByLhId.get(lhIdForRel)!.includes(`^${blockAnchor}`);
+		}
+		let content = diskContentCache.get(relPathWithExt);
+		if (content === undefined) {
+			try {
+				content = fs.readFileSync(fromPosixRel(validated.targetDir, relPathWithExt), "utf-8");
+			} catch {
+				content = "";
+			}
+			diskContentCache.set(relPathWithExt, content);
+		}
+		return content.includes(`^${blockAnchor}`);
+	};
+
+	const atomicNoteHasWeak = new Map<string, boolean>();
+	for (const node of inScopeNodes) {
+		const res = atomicNoteResolutions.get(node.id)!;
+		const foldersSet = new Set<string>();
+		const provenanceSources: AtomicNoteProvenanceSource[] = [];
+		const seenProv = new Set<string>();
+		let latestUpdatedAt = node.createdAt;
+
+		for (const pt of node.provenance) {
+			const src = sourcesById.get(pt.chatId);
+			if (src) {
+				const fInfo = sourceFolderLabel(org, src.id);
+				foldersSet.add(fInfo.folderPath);
+				if (src.importedAt > latestUpdatedAt) latestUpdatedAt = src.importedAt;
+				const key = `notes:${src.id}`;
+				if (!seenProv.has(key)) {
+					seenProv.add(key);
+					const fileName = src.filePath.split(/[\\/]/).pop() || src.filePath;
+					const displayLabel = org.placements[src.id]?.name || fileName;
+					provenanceSources.push({
+						kind: "notes",
+						sourceId: src.id,
+						label: displayLabel,
+						fileName,
+					});
+				}
+				continue;
+			}
+
+			const summary = summaryById.get(pt.chatId);
+			if (summary) {
+				const fInfo = sourceFolderLabel(org, summary.id);
+				foldersSet.add(fInfo.folderPath);
+				if (summary.updatedAt > latestUpdatedAt) latestUpdatedAt = summary.updatedAt;
+				const chatTitle = org.placements[summary.id]?.name || summary.title || summary.id;
+				const targetChat = targetChats.get(summary.id);
+				const isSectionedPaper = Boolean(
+					targetChat?.kind === "paper" && targetChat.paper && isPaperSectionThreadsEnabled(targetChat.paper),
+				);
+
+				let targetLhId = `chat:${summary.id}`;
+				let provKind: AtomicNoteProvenanceSource["kind"] =
+					summary.kind === "paper" ? "paper-legacy" : "teach";
+				let provLabel = chatTitle;
+				let resolvedSecId = pt.sectionId;
+
+				if (targetChat && isSectionedPaper) {
+					if (!resolvedSecId && pt.messageId) {
+						resolvedSecId = findMessageSectionInPaper(targetChat, pt.messageId);
+					}
+					if (resolvedSecId === "overview") {
+						provKind = "paper-overview";
+						provLabel = `${chatTitle} · 全篇鸟瞰`;
+					} else if (resolvedSecId === "synthesis") {
+						provKind = "paper-synthesis";
+						provLabel = `${chatTitle} · 收尾复盘`;
+					} else if (resolvedSecId) {
+						const secLhId = `chat:${summary.id}:sec:${resolvedSecId}`;
+						if (resolvedPathByLhId.has(secLhId)) {
+							targetLhId = secLhId;
+							provKind = "paper-section";
+							provLabel = `${chatTitle} · ${sectionTitleOfPaper(targetChat, resolvedSecId)}`;
+						} else {
+							provKind = "paper-overview";
+						}
+					} else {
+						provKind = "paper-overview";
+					}
+				} else if (!targetChat && summary.kind === "paper" && resolvedSecId && resolvedSecId !== "overview" && resolvedSecId !== "synthesis") {
+					const secLhId = `chat:${summary.id}:sec:${resolvedSecId}`;
+					if (resolvedPathByLhId.has(secLhId)) {
+						targetLhId = secLhId;
+						provKind = "paper-section";
+						const cachedTitle = manifest.entries[secLhId]?.title;
+						provLabel = cachedTitle || `${chatTitle} · ${resolvedSecId}`;
+					} else if (resolvedPathByLhId.has(`chat:${summary.id}`)) {
+						provKind = "paper-overview";
+					}
+				}
+
+				const dedupeKey = `${targetLhId}:${pt.messageId}`;
+				if (seenProv.has(dedupeKey)) continue;
+				seenProv.add(dedupeKey);
+
+				const targetRel = resolvedPathByLhId.get(targetLhId);
+				let blockAnchor: string | undefined;
+				if (targetRel && pt.messageId) {
+					const candidateAnchor = `msg-${sanitizeObsidianBlockId(pt.messageId)}`;
+					if (vaultFileContainsAnchor(targetRel, candidateAnchor)) {
+						blockAnchor = candidateAnchor;
+					}
+				}
+				const excerpt = targetChat ? firstTeacherExcerpt(targetChat, pt.messageId, resolvedSecId) : undefined;
+
+				provenanceSources.push({
+					kind: provKind,
+					sourceId: summary.id,
+					label: provLabel,
+					...(targetRel ? { notePath: stripMdExt(targetRel) } : {}),
+					...(blockAnchor ? { blockAnchor } : {}),
+					...(excerpt ? { excerpt } : {}),
+				});
+				continue;
+			}
+
+			// Deleted / archived chat preserved in graph
+			const archivedRel = vaultIndex.diskByLhId.get(`chat:${pt.chatId}`);
+			const key = `archived:${pt.chatId}:${pt.messageId}`;
+			if (!seenProv.has(key)) {
+				seenProv.add(key);
+				const archivedTitle = manifest.entries[`chat:${pt.chatId}`]?.title || "历史学习记录";
+				provenanceSources.push({
+					kind: "archived",
+					sourceId: pt.chatId,
+					label: archivedTitle,
+					...(archivedRel ? { notePath: stripMdExt(archivedRel) } : {}),
+				});
+			}
+		}
+
+		if (foldersSet.size === 0) {
+			foldersSet.add(OBSIDIAN_UNCATEGORIZED_FOLDER);
+		}
+		const folders = Array.from(foldersSet);
+		const nodeFids = nodeFolderIds(node);
+
+		// Collect practice examples (from target practice chats + cached manifest of already-synced practice chats)
+		const practiceExamples: AtomicNotePracticeExample[] = [];
+		const seenPracticeKeys = new Set<string>();
+		for (const pInfo of targetPracticeFullInsights.values()) {
+			const chatTitle = org.placements[pInfo.chat.id]?.name || pInfo.chat.title || pInfo.chat.id;
+			for (const prob of pInfo.insights.problems) {
+				const isDirect =
+					prob.targetNodeIds.includes(node.id) ||
+					(prob.targetNodeIds.length === 0 && pInfo.insights.contextNodeIds.includes(node.id));
+				const isTopic = !isDirect && pInfo.folderId !== null && nodeFids.has(pInfo.folderId);
+				if (!isDirect && !isTopic) continue;
+				const key = `${pInfo.chat.id}:${prob.problemCallId}`;
+				if (seenPracticeKeys.has(key)) continue;
+				seenPracticeKeys.add(key);
+				practiceExamples.push({
+					chatId: pInfo.chat.id,
+					chatTitle,
+					notePath: pInfo.notePath,
+					problemAnchor: prob.problemAnchor,
+					weakAnchor: prob.weakAnchor,
+					statement: prob.statement,
+					mode: prob.mode,
+					outcome: prob.outcome,
+					verdict: prob.verdict,
+					isDirectTarget: isDirect,
+				});
+			}
+			if (pInfo.insights.problems.length === 0 && pInfo.insights.contextNodeIds.includes(node.id)) {
+				const key = `${pInfo.chat.id}:ctx`;
+				if (!seenPracticeKeys.has(key)) {
+					seenPracticeKeys.add(key);
+					practiceExamples.push({
+						chatId: pInfo.chat.id,
+						chatTitle,
+						notePath: pInfo.notePath,
+						statement: "练习会话选定了本命题作为练习上下文。",
+						isDirectTarget: true,
+					});
+				}
+			}
+		}
+
+		// Also include already-synced non-target practice chats from manifest (without reading chatStore!)
+		for (const entry of Object.values(manifest.entries)) {
+			if (entry.lhType !== "practice" || !entry.practiceLinks?.length) continue;
+			const chatId = extractChatIdFromLhId(entry.lhId);
+			if (!chatId || targetChats.has(chatId)) continue;
+			const diskRel = vaultIndex.diskByLhId.get(entry.lhId);
+			if (!diskRel) continue;
+			for (const link of entry.practiceLinks) {
+				if (link.nodeId !== node.id) continue;
+				const key = `${chatId}:${link.problemCallId}`;
+				if (seenPracticeKeys.has(key)) continue;
+				seenPracticeKeys.add(key);
+				practiceExamples.push({
+					chatId,
+					chatTitle: entry.title || chatId,
+					notePath: stripMdExt(diskRel),
+					problemAnchor: link.problemAnchor,
+					weakAnchor: link.weakAnchor,
+					statement: link.statement,
+					mode: link.mode,
+					outcome: link.outcome,
+					verdict: link.verdict,
+					isDirectTarget: link.isDirectTarget,
+				});
+			}
+		}
+
+		// Collect direct teaching/paper weak points matching provenance messages/sections
+		const atomicWeakPoints: AtomicNoteWeakPoint[] = [];
+		const seenWeakKeys = new Set<string>();
+		for (const w of targetWeakPoints) {
+			if (w.kindLabel === "练习") continue; // practice weak points already ride in practiceExamples
+			const matchesNode = node.provenance.some(
+				(pt) =>
+					pt.chatId === w.chatId &&
+					((w.sourceMessageId && pt.messageId === w.sourceMessageId) ||
+						(w.sectionId && pt.sectionId === w.sectionId)),
+			);
+			if (!matchesNode) continue;
+			const key = `${w.targetNotePath}#${w.anchorId}`;
+			if (seenWeakKeys.has(key)) continue;
+			seenWeakKeys.add(key);
+			atomicWeakPoints.push({
+				sourceTitle: w.sessionTitle,
+				notePath: w.targetNotePath,
+				anchorId: w.anchorId,
+				reason: w.reason,
+				label: w.label,
+			});
+		}
+
+		const renderedAtomic = renderObsidianAtomicNote({
+			node,
+			nodesById,
+			chains: graph.chains,
+			atomicNotePathById,
+			folders,
+			folderIndexPathByFolder,
+			provenanceSources,
+			practiceExamples,
+			weakPoints: atomicWeakPoints,
+			deepenStatus: "basic",
+		});
+
+		atomicNoteHasWeak.set(node.id, renderedAtomic.tags.includes("lh/薄弱点"));
+
+		const atomicChanged = syncManagedNoteFile({
+			lhId: renderedAtomic.lhId,
+			lhType: "atomic",
+			title: renderedAtomic.title,
+			folderId: null,
+			folderLabel: folders[0] ?? OBSIDIAN_UNCATEGORIZED_FOLDER,
+			updatedAt: latestUpdatedAt,
+			resolution: res,
+			managedBody: renderedAtomic.managedBody,
+			tags: renderedAtomic.tags,
+			aliases: renderedAtomic.aliases,
+			folders: renderedAtomic.folders,
+			sources: renderedAtomic.sources,
+			deepenStatus: renderedAtomic.deepenStatus,
+			manifestMeta: {
+				lhType: "atomic",
+				title: renderedAtomic.title,
+			},
+			forceSet,
+			manifest,
+			vaultIndex,
+			targetDir: validated.targetDir,
+			vacatedDirs,
+			created,
+			updated,
+			skipped,
+			conflicts,
+		});
+		if (atomicChanged) {
+			manifestChanged = true;
+		}
+	}
+
+	// Clean up truly empty vacated directories before refreshing indexes
 	for (const vacated of vacatedDirs) {
 		cleanupEmptyDirs(vacated, validated.targetDir);
 	}
 
-	// 非破坏性归档：LearnHarness 中已删除的会话绝不物理删除 Vault 文件，仅报告并标记归档元数据
+	// ── Phase 3: Refresh Affected `_索引.md` & Root `00-总览索引.md` ───────────
+	// Gather materialized sessions, weak points, and atomic notes across Vault (combining live targetChats + manifest for untouched synced chats)
+	interface MaterializedSessionInfo {
+		chatId: string;
+		title: string;
+		kind: ChatKind;
+		kindLabel: string;
+		folderId: string | null;
+		folderPath: string;
+		notePath: string;
+		updatedAt: string;
+		sectionCount?: number;
+		weakCount: number;
+		atomicNodeIds: string[];
+	}
+	const materializedSessions: MaterializedSessionInfo[] = [];
+	const weakPointsByChatId = new Map<string, SyncedWeakPointInfo[]>();
+	for (const w of targetWeakPoints) {
+		const list = weakPointsByChatId.get(w.chatId) ?? [];
+		list.push(w);
+		weakPointsByChatId.set(w.chatId, list);
+	}
+
+	for (const s of allSummaries) {
+		const lhId = `chat:${s.id}`;
+		const relPath = resolvedPathByLhId.get(lhId);
+		if (!relPath) continue;
+		const notePath = stripMdExt(relPath);
+		const folderInfo = sourceFolderLabel(org, s.id);
+		const title = org.placements[s.id]?.name || s.title || s.id;
+		const kind = (s.kind ?? "teach") as ChatKind;
+
+		if (targetChats.has(s.id)) {
+			const chat = targetChats.get(s.id)!;
+			const wList = weakPointsByChatId.get(s.id) ?? [];
+			const entry = manifest.entries[lhId];
+			materializedSessions.push({
+				chatId: s.id,
+				title,
+				kind,
+				kindLabel: chatKindLabelZh(kind),
+				folderId: folderInfo.folderId,
+				folderPath: folderInfo.folderPath,
+				notePath,
+				updatedAt: chat.updatedAt,
+				sectionCount: entry?.sectionCount,
+				weakCount: wList.length,
+				atomicNodeIds: entry?.atomicNodeIds ?? [],
+			});
+		} else {
+			// Untouched already-synced chat: read strictly from manifest (zero chatStore.getChat calls!)
+			const overviewEntry = manifest.entries[lhId];
+			const secEntries = Object.values(manifest.entries).filter(
+				(e) => e.lhId.startsWith(`chat:${s.id}:sec:`) && vaultIndex.diskByLhId.has(e.lhId),
+			);
+			const allChatWeak: SyncedWeakPointInfo[] = [];
+			if (overviewEntry?.weakPoints?.length) {
+				for (const w of overviewEntry.weakPoints) {
+					allChatWeak.push({
+						lhId,
+						chatId: s.id,
+						sessionTitle: title,
+						sessionNotePath: notePath,
+						kindLabel: chatKindLabelZh(kind),
+						folderId: folderInfo.folderId,
+						folderPath: folderInfo.folderPath,
+						targetNotePath: notePath,
+						anchorId: w.anchorId,
+						reason: w.reason,
+						label: w.label,
+						atomicNodeIds: overviewEntry.atomicNodeIds ?? [],
+					});
+				}
+			}
+			for (const secE of secEntries) {
+				const secRel = vaultIndex.diskByLhId.get(secE.lhId);
+				if (!secRel || !secE.weakPoints?.length) continue;
+				const secPathNoExt = stripMdExt(secRel);
+				for (const w of secE.weakPoints) {
+					allChatWeak.push({
+						lhId: secE.lhId,
+						chatId: s.id,
+						sessionTitle: title,
+						sessionNotePath: notePath,
+						kindLabel: chatKindLabelZh(kind),
+						folderId: folderInfo.folderId,
+						folderPath: folderInfo.folderPath,
+						targetNotePath: secPathNoExt,
+						anchorId: w.anchorId,
+						reason: w.reason,
+						label: w.label,
+						atomicNodeIds: secE.atomicNodeIds ?? overviewEntry?.atomicNodeIds ?? [],
+					});
+				}
+			}
+			weakPointsByChatId.set(s.id, allChatWeak);
+			materializedSessions.push({
+				chatId: s.id,
+				title,
+				kind,
+				kindLabel: chatKindLabelZh(kind),
+				folderId: folderInfo.folderId,
+				folderPath: folderInfo.folderPath,
+				notePath,
+				updatedAt: s.updatedAt,
+				sectionCount: overviewEntry?.sectionCount ?? (secEntries.length > 0 ? secEntries.length : undefined),
+				weakCount: allChatWeak.length,
+				atomicNodeIds: overviewEntry?.atomicNodeIds ?? [],
+			});
+		}
+	}
+
+	const allMaterializedWeakPoints: SyncedWeakPointInfo[] = [];
+	for (const s of materializedSessions) {
+		allMaterializedWeakPoints.push(...(weakPointsByChatId.get(s.chatId) ?? []));
+	}
+
+	// Precompute atomic notes associated with each folder path (subtree)
+	const atomicNodesPresentOnDisk = graph.nodes.filter((n) => atomicNotePathById.has(n.id));
+	const atomicFolderPathsOf = (node: GraphNode): string[] => {
+		const paths = new Set<string>();
+		for (const pt of node.provenance) {
+			const fInfo = sourceFolderLabel(org, pt.chatId);
+			paths.add(fInfo.folderPath);
+		}
+		if (paths.size === 0) paths.add(OBSIDIAN_UNCATEGORIZED_FOLDER);
+		return Array.from(paths);
+	};
+
+	const isWithinFolderPath = (candidatePath: string, folderPath: string): boolean =>
+		candidatePath === folderPath || candidatePath.startsWith(`${folderPath}/`);
+
+	// Sync each affected folder's `_索引.md` (sorted deepest-first or parent-first deterministically)
+	const sortedSyncedFolders = Array.from(syncedFoldersInVault).sort((a, b) => a.localeCompare(b));
+	for (const fp of sortedSyncedFolders) {
+		const res = folderIndexResolutions.get(fp);
+		if (!res) continue; // not in affected refresh scope
+		const meta = activeFoldersByPath.get(fp)!;
+
+		const parentFolder =
+			meta.parentFolderPath && folderIndexPathByFolder.has(meta.parentFolderPath)
+				? {
+						name: activeFoldersByPath.get(meta.parentFolderPath)!.folderName,
+						indexPath: folderIndexPathByFolder.get(meta.parentFolderPath)!,
+					}
+				: null;
+
+		const directSubfolders: FolderIndexSubfolderEntry[] = [];
+		for (const childFp of sortedSyncedFolders) {
+			const childMeta = activeFoldersByPath.get(childFp)!;
+			if (childMeta.parentFolderPath !== fp) continue;
+			const childSessionsCount = materializedSessions.filter((s) => isWithinFolderPath(s.folderPath, childFp)).length;
+			const childAtomicCount = atomicNodesPresentOnDisk.filter((n) =>
+				atomicFolderPathsOf(n).some((afp) => isWithinFolderPath(afp, childFp)),
+			).length;
+			directSubfolders.push({
+				name: childMeta.folderName,
+				indexPath: folderIndexPathByFolder.get(childFp)!,
+				sessionCount: childSessionsCount,
+				atomicCount: childAtomicCount,
+			});
+		}
+
+		const directSessions: FolderIndexSessionEntry[] = materializedSessions
+			.filter((s) => s.folderPath === fp)
+			.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.title.localeCompare(b.title))
+			.map((s) => ({
+				title: s.title,
+				notePath: s.notePath,
+				kindLabel: s.kindLabel,
+				sectionCount: s.sectionCount,
+				weakCount: s.weakCount,
+			}));
+
+		const directNotesSources = (directSourcesByFolderPath.get(fp) ?? []).map((src) => ({
+			fileName: src.filePath.split(/[\\/]/).pop() || src.filePath,
+		}));
+
+		const subtreeAtomic: FolderIndexAtomicEntry[] = atomicNodesPresentOnDisk
+			.filter((n) => atomicFolderPathsOf(n).some((afp) => isWithinFolderPath(afp, fp)))
+			.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+			.map((n) => ({
+				nodeId: n.id,
+				name: n.name,
+				notePath: atomicNotePathById.get(n.id)!,
+				statement: n.statement,
+				hasWeakPoint: atomicNoteHasWeak.get(n.id) ?? false,
+			}));
+
+		const subtreeWeak: FolderIndexWeakPointEntry[] = allMaterializedWeakPoints
+			.filter((w) => isWithinFolderPath(w.folderPath, fp))
+			.map((w) => ({
+				sessionTitle: w.sessionTitle,
+				targetNotePath: w.targetNotePath,
+				anchorId: w.anchorId,
+				reason: w.reason,
+				label: w.label,
+			}));
+
+		const renderedIdx = renderObsidianFolderIndex({
+			folderId: meta.folderId,
+			folderName: meta.folderName,
+			folderPath: fp,
+			parentFolder,
+			subfolders: directSubfolders,
+			sessions: directSessions,
+			notesSources: directNotesSources,
+			atomicNotes: subtreeAtomic,
+			weakPoints: subtreeWeak,
+		});
+
+		const idxChanged = syncManagedNoteFile({
+			lhId: renderedIdx.lhId,
+			lhType: "index",
+			title: renderedIdx.title,
+			folderId: meta.folderId,
+			folderLabel: fp,
+			updatedAt: syncedAt,
+			resolution: res,
+			managedBody: renderedIdx.managedBody,
+			tags: renderedIdx.tags,
+			manifestMeta: { lhType: "index", title: renderedIdx.title },
+			forceSet,
+			manifest,
+			vaultIndex,
+			targetDir: validated.targetDir,
+			vacatedDirs,
+			created,
+			updated,
+			skipped,
+			conflicts,
+		});
+		if (idxChanged) manifestChanged = true;
+	}
+
+	// Clean up any vacated directories from index migrations
+	for (const vacated of vacatedDirs) {
+		cleanupEmptyDirs(vacated, validated.targetDir);
+	}
+
+	// ── Root `00-总览索引.md` ─────────────────────────────────────────────
+	usedPaths.delete("00-总览索引.md");
+	const rootIndexRes = resolveNoteTarget({
+		lhId: "index:root",
+		folderId: null,
+		desiredMirrorRelPath: "00-总览索引.md",
+		preferredBaseSegments: [],
+		preferredFileBase: "00-总览索引",
+		uniqueHint: "root",
+		manifest,
+		vaultIndex,
+		usedPaths,
+		targetDir: validated.targetDir,
+	});
+
+	const topFolders: RootIndexFolderEntry[] = sortedSyncedFolders
+		.filter((fp) => activeFoldersByPath.get(fp)?.parentFolderPath === null)
+		.map((fp) => {
+			const meta = activeFoldersByPath.get(fp)!;
+			return {
+				folderPath: fp,
+				name: meta.folderName,
+				indexPath: folderIndexPathByFolder.get(fp)!,
+				sessionCount: materializedSessions.filter((s) => isWithinFolderPath(s.folderPath, fp)).length,
+				atomicCount: atomicNodesPresentOnDisk.filter((n) =>
+					atomicFolderPathsOf(n).some((afp) => isWithinFolderPath(afp, fp)),
+				).length,
+				weakCount: allMaterializedWeakPoints.filter((w) => isWithinFolderPath(w.folderPath, fp)).length,
+			};
+		});
+
+	const degreeById = new Map<string, number>();
+	for (const c of graph.chains) {
+		degreeById.set(c.conclusion, (degreeById.get(c.conclusion) ?? 0) + 1);
+		for (const p of c.premises) degreeById.set(p, (degreeById.get(p) ?? 0) + 1);
+	}
+
+	const coreAtomicNotes: RootIndexAtomicEntry[] = [...atomicNodesPresentOnDisk]
+		.sort((a, b) => {
+			const degDiff = (degreeById.get(b.id) ?? 0) - (degreeById.get(a.id) ?? 0);
+			if (degDiff !== 0) return degDiff;
+			const provDiff = b.provenance.length - a.provenance.length;
+			if (provDiff !== 0) return provDiff;
+			return a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+		})
+		.slice(0, 20)
+		.map((n) => ({
+			nodeId: n.id,
+			name: n.name,
+			notePath: atomicNotePathById.get(n.id)!,
+			statement: n.statement,
+			folders: atomicFolderPathsOf(n),
+			degree: degreeById.get(n.id) ?? 0,
+			hasWeakPoint: atomicNoteHasWeak.get(n.id) ?? false,
+		}));
+
+	const rootWeakEntries: RootIndexWeakPointEntry[] = allMaterializedWeakPoints.map((w) => ({
+		folderPath: w.folderPath,
+		folderIndexPath: folderIndexPathByFolder.get(w.folderPath),
+		sessionTitle: w.sessionTitle,
+		sessionNotePath: w.sessionNotePath,
+		kindLabel: w.kindLabel,
+		anchorId: w.anchorId,
+		targetNotePath: w.targetNotePath,
+		reason: w.reason,
+		label: w.label,
+		atomicLinks: w.atomicNodeIds
+			.map((nid) => {
+				const np = atomicNotePathById.get(nid);
+				const node = nodesById.get(nid);
+				return np && node ? { name: node.name, notePath: np } : null;
+			})
+			.filter((x): x is { name: string; notePath: string } => x !== null),
+	}));
+
+	const recentSessions: RootIndexSessionEntry[] = [...materializedSessions]
+		.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.chatId.localeCompare(b.chatId))
+		.slice(0, 10)
+		.map((s) => ({
+			title: s.title,
+			notePath: s.notePath,
+			kindLabel: s.kindLabel,
+			folderPath: s.folderPath,
+		}));
+
+	const teachCount = materializedSessions.filter((s) => s.kind === "teach").length;
+	const practiceCount = materializedSessions.filter((s) => s.kind === "practice").length;
+	const paperCount = materializedSessions.filter((s) => s.kind === "paper").length;
+
+	const renderedRoot = renderObsidianRootIndex({
+		stats: {
+			totalSessions: materializedSessions.length,
+			teachCount,
+			practiceCount,
+			paperCount,
+			atomicNoteCount: atomicNodesPresentOnDisk.length,
+			deepenedAtomicCount: 0,
+			notesSourceCount: allSources.filter((s) => sourceIdsInGraph.has(s.id)).length,
+			weakPointCount: allMaterializedWeakPoints.length,
+		},
+		topFolders,
+		weakPoints: rootWeakEntries,
+		coreAtomicNotes,
+		recentSessions,
+	});
+
+	if (
+		syncManagedNoteFile({
+			lhId: renderedRoot.lhId,
+			lhType: "index",
+			title: renderedRoot.title,
+			folderId: null,
+			folderLabel: "",
+			updatedAt: syncedAt,
+			resolution: rootIndexRes,
+			managedBody: renderedRoot.managedBody,
+			tags: renderedRoot.tags,
+			manifestMeta: { lhType: "index", title: renderedRoot.title },
+			forceSet,
+			manifest,
+			vaultIndex,
+			targetDir: validated.targetDir,
+			vacatedDirs,
+			created,
+			updated,
+			skipped,
+			conflicts,
+		})
+	) {
+		manifestChanged = true;
+	}
+
+	// ── Phase 4: Non-destructive archival for deleted chats & deleted propositions ──
 	if (scope === "all") {
 		const activeChatIds = new Set(allSummaries.map((s) => s.id));
+		const activeNodeIds = new Set(graph.nodes.map((n) => n.id));
 		for (const entry of Object.values(manifest.entries)) {
 			const baseChatId = extractChatIdFromLhId(entry.lhId);
-			if (!baseChatId || activeChatIds.has(baseChatId)) continue;
+			const isDeletedChat = Boolean(baseChatId && !activeChatIds.has(baseChatId));
+			const isDeletedNode =
+				entry.lhId.startsWith("node:") && !activeNodeIds.has(entry.lhId.slice("node:".length));
+			if (!isDeletedChat && !isDeletedNode) continue;
+
 			const relPath = vaultIndex.diskByLhId.get(entry.lhId) ?? entry.relativePath;
 			const absPath = fromPosixRel(validated.targetDir, relPath);
 			if (!fs.existsSync(absPath)) continue;

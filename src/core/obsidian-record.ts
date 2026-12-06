@@ -12,6 +12,10 @@
 import { createHash } from "node:crypto";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import { citationsToReadableText } from "./citations.ts";
+import {
+	renderAssociatedAtomicNotesSection,
+	type ObsidianAssociatedAtomicNote,
+} from "./obsidian-atomic.ts";
 import type { ChatKind, ChatRecord, ImageSnapshot, SideChatThread } from "./contracts/chat.ts";
 import type { DemoKitId, DemoResult, SteerDetails, VisualResult } from "./contracts/jobs.ts";
 import type { PlanTree } from "./contracts/plan.ts";
@@ -62,6 +66,8 @@ export interface ObsidianWeakPoint {
 	anchorId: string;
 	label: string;
 	reason: string;
+	sourceMessageId?: string;
+	problemCallId?: string;
 }
 
 export interface ObsidianAssetFile {
@@ -108,6 +114,8 @@ export interface RenderObsidianRecordOptions {
 	decorativePaths?: ReadonlySet<string>;
 	/** Legacy single-stream paper context (bilingual source, inline anchor targets, optional PDF). */
 	paperContext?: LegacyPaperContext;
+	/** Associated atomic notes mounted in the top navigation section. */
+	associatedAtomicNotes?: readonly ObsidianAssociatedAtomicNote[];
 }
 
 export interface RenderObsidianRecordResult {
@@ -142,6 +150,7 @@ export function renderPlanTreeMermaid(tree: PlanTree): string {
 interface CallLookupEntry {
 	name: string;
 	args: Record<string, unknown> | undefined;
+	messageId: string;
 }
 
 interface RecordContext {
@@ -187,6 +196,7 @@ function buildRecordContext(
 				calls.set(block.id, {
 					name: typeof block.name === "string" ? block.name : "",
 					args: (block.arguments ?? undefined) as Record<string, unknown> | undefined,
+					messageId: message.id,
 				});
 			}
 		}
@@ -222,7 +232,12 @@ function buildRecordContext(
 	};
 }
 
-function registerWeakPoint(ctx: RecordContext, label: string, reason: string): string {
+function registerWeakPoint(
+	ctx: RecordContext,
+	label: string,
+	reason: string,
+	meta: { sourceMessageId?: string; problemCallId?: string } = {},
+): string {
 	const idx = ctx.weakPointNextIndex++;
 	const anchorId = `weak-${idx}`;
 	const cleanLabel = label.replace(/\s+/g, " ").trim().slice(0, 60);
@@ -230,8 +245,53 @@ function registerWeakPoint(ctx: RecordContext, label: string, reason: string): s
 		anchorId,
 		label: cleanLabel || reason,
 		reason,
+		...(meta.sourceMessageId ? { sourceMessageId: meta.sourceMessageId } : {}),
+		...(meta.problemCallId ? { problemCallId: meta.problemCallId } : {}),
 	});
 	return anchorId;
+}
+
+function findPosedProblemCallIdBeforeConclude(
+	messages: ReadonlyArray<LhMessage>,
+	concludeCallId: string,
+): string | undefined {
+	let concludeMsgIdx = -1;
+	for (let i = 0; i < messages.length; i++) {
+		const m = messages[i]!;
+		if (m.role === "assistant" && m.content.some((b) => b.type === "toolCall" && b.id === concludeCallId)) {
+			concludeMsgIdx = i;
+			break;
+		}
+	}
+	if (concludeMsgIdx < 0) return undefined;
+	const clean = new Set<string>();
+	for (const m of messages) {
+		if (m.role === "toolResult" && !m.isError) clean.add(m.toolCallId);
+	}
+	for (let mi = concludeMsgIdx; mi >= 0; mi--) {
+		const m = messages[mi]!;
+		if (m.role !== "assistant") continue;
+		const lastIdx =
+			mi === concludeMsgIdx
+				? m.content.findIndex((b) => b.type === "toolCall" && b.id === concludeCallId) - 1
+				: m.content.length - 1;
+		for (let bi = lastIdx; bi >= 0; bi--) {
+			const b = m.content[bi]!;
+			if (b.type !== "toolCall" || !clean.has(b.id)) continue;
+			if (b.name === PRACTICE_PROBLEM_TOOL) return b.id;
+			const res = messages.find(
+				(r) => r.role === "toolResult" && !r.isError && r.toolCallId === b.id && r.toolName === b.name,
+			);
+			if (
+				res &&
+				res.role === "toolResult" &&
+				readPluginProblemSnapshot((res.details as { pluginProblem?: unknown } | undefined)?.pluginProblem)
+			) {
+				return b.id;
+			}
+		}
+	}
+	return undefined;
 }
 
 function formatWeakPointMarker(anchorId: string, reason: string): string {
@@ -432,12 +492,14 @@ function renderDemoBlock(
 }
 
 function renderToolResultBlock(ctx: RecordContext, result: ToolResultMessage): string | null {
-	const callArgs = ctx.calls.get(result.toolCallId)?.args;
+	const callEntry = ctx.calls.get(result.toolCallId);
+	const callArgs = callEntry?.args;
 
 	const pluginAnswer = readPluginQuestionAnswer(result.details);
 	const cancellation = readPluginQuestionCancellation(result.details);
 	if (pluginAnswer || cancellation) {
 		let posedQuestion: string | undefined;
+		let posedMessageId: string | undefined;
 		for (const message of ctx.messages) {
 			if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
 			for (const [contentIndex, block] of message.content.entries()) {
@@ -453,6 +515,7 @@ function renderToolResultBlock(ctx: RecordContext, result: ToolResultMessage): s
 				) {
 					if (annotation.status === "posed") {
 						posedQuestion = annotation.snapshot.input.question;
+						posedMessageId = message.id;
 					}
 					break;
 				}
@@ -463,7 +526,9 @@ function renderToolResultBlock(ctx: RecordContext, result: ToolResultMessage): s
 		const lines: string[] = [`### 理解检验`];
 		if (posedQuestion) lines.push(normalizeObsidianLatex(posedQuestion.trim()));
 		if (cancellation) {
-			const weakId = registerWeakPoint(ctx, posedQuestion || "跳过理解检验", "跳过检验");
+			const weakId = registerWeakPoint(ctx, posedQuestion || "跳过理解检验", "跳过检验", {
+				sourceMessageId: posedMessageId ?? callEntry?.messageId,
+			});
 			lines.push(formatWeakPointMarker(weakId, "跳过检验"));
 			lines.push(formatCollapsedCallout("tip", "作答记录", ["学习者取消/跳过了本题。"]));
 		} else if (pluginAnswer) {
@@ -519,7 +584,9 @@ function renderToolResultBlock(ctx: RecordContext, result: ToolResultMessage): s
 		else if (out?.correct === false) weakReason = "答错";
 
 		if (weakReason) {
-			const weakId = registerWeakPoint(ctx, question, weakReason);
+			const weakId = registerWeakPoint(ctx, question, weakReason, {
+				sourceMessageId: callEntry?.messageId,
+			});
 			lines.push(formatWeakPointMarker(weakId, weakReason));
 		}
 
@@ -562,17 +629,20 @@ function renderToolResultBlock(ctx: RecordContext, result: ToolResultMessage): s
 
 	const pluginProblem = readPluginProblemSnapshot((result.details as { pluginProblem?: unknown } | undefined)?.pluginProblem);
 	if (pluginProblem && pluginProblemById(ctx.messages, pluginProblem.problemId)) {
-		return `### 练习题\n\n${normalizeObsidianLatex(pluginProblem.input.statement.trim())}`;
+		const blockId = `prob-${sanitizeObsidianBlockId(result.toolCallId)}`;
+		return `### 练习题\n\n${attachBlockId(normalizeObsidianLatex(pluginProblem.input.statement.trim()), blockId)}`;
 	}
 	if (result.toolName === PRACTICE_PROBLEM_TOOL) {
 		const statement = typeof callArgs?.statement === "string" && callArgs.statement.trim() ? callArgs.statement.trim() : "(无题干)";
-		return `### 练习题\n\n${normalizeObsidianLatex(statement)}`;
+		const blockId = `prob-${sanitizeObsidianBlockId(result.toolCallId)}`;
+		return `### 练习题\n\n${attachBlockId(normalizeObsidianLatex(statement), blockId)}`;
 	}
 
 	if (result.toolName === PRACTICE_CONCLUDE_TOOL) {
 		const outcome = typeof callArgs?.outcome === "string" && callArgs.outcome.trim() ? callArgs.outcome.trim() : "";
 		const verdict = typeof callArgs?.verdict === "string" && callArgs.verdict.trim() ? callArgs.verdict.trim() : undefined;
 		const input = problemInputForConclude(ctx.messages, result.toolCallId);
+		const problemCallId = findPosedProblemCallIdBeforeConclude(ctx.messages, result.toolCallId);
 		const problemTitle = typeof input?.statement === "string" ? input.statement : "练习题";
 
 		const lines: string[] = [];
@@ -586,7 +656,10 @@ function renderToolResultBlock(ctx: RecordContext, result: ToolResultMessage): s
 						: null;
 
 		if (weakOutcome) {
-			const weakId = registerWeakPoint(ctx, problemTitle, weakOutcome);
+			const weakId = registerWeakPoint(ctx, problemTitle, weakOutcome, {
+				sourceMessageId: callEntry?.messageId,
+				problemCallId,
+			});
 			lines.push(formatWeakPointMarker(weakId, weakOutcome));
 		}
 
@@ -782,7 +855,9 @@ function renderMessageBlock(ctx: RecordContext, message: LhMessage): string | nu
 				body = attachBlockId(body, `msg-${sanitizeObsidianBlockId(message.id)}`);
 			}
 			if (hasRemediation) {
-				const weakId = registerWeakPoint(ctx, body.slice(0, 50), "触发支路补课");
+				const weakId = registerWeakPoint(ctx, body.slice(0, 50), "触发支路补课", {
+					sourceMessageId: message.id,
+				});
 				body = `${body}\n\n${formatWeakPointMarker(weakId, "触发支路补课")}`;
 			}
 			parts.push(`### 教师讲解\n\n${body}`);
@@ -888,6 +963,11 @@ export function renderObsidianLearningRecord(
 				(w) => `- [[#^${w.anchorId}|${w.reason}：${w.label}]]`,
 			);
 			sections.push(`## 薄弱点汇总\n\n${weakLines.join("\n")}`);
+		}
+
+		const atomicSection = renderAssociatedAtomicNotesSection(options.associatedAtomicNotes);
+		if (atomicSection) {
+			sections.push(atomicSection);
 		}
 
 		if (kind === "teach" && chat.tree && chat.tree.nodes.length > 0) {

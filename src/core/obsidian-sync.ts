@@ -63,7 +63,15 @@ function unquoteYamlScalar(raw: string): string {
 		(trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
 		(trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
 	) {
-		return trimmed.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+		const inner = trimmed.slice(1, -1);
+		if (trimmed.startsWith('"')) {
+			return inner
+				.replace(/\\n/g, "\n")
+				.replace(/\\r/g, "\r")
+				.replace(/\\"/g, '"')
+				.replace(/\\\\/g, "\\");
+		}
+		return inner.replace(/''/g, "'");
 	}
 	return trimmed;
 }
@@ -151,7 +159,11 @@ function formatYamlScalar(value: unknown): string {
 	if (value === null || value === undefined) return "null";
 	const str = String(value);
 	if (/[:#\[\]{}&*!|>'"%@`\n\r]/.test(str) || str.trim() !== str || str === "") {
-		return `"${str.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+		return `"${str
+			.replace(/\\/g, "\\\\")
+			.replace(/"/g, '\\"')
+			.replace(/\r/g, "\\r")
+			.replace(/\n/g, "\\n")}"`;
 	}
 	return str;
 }
@@ -166,16 +178,41 @@ function toStringArray(value: unknown): string[] {
 	return [];
 }
 
+function formatYamlEntries(entries: Record<string, unknown>): string[] {
+	const yamlLines: string[] = ["---"];
+	for (const [key, value] of Object.entries(entries)) {
+		if (Array.isArray(value)) {
+			if (value.length === 0) {
+				yamlLines.push(`${key}: []`);
+			} else {
+				yamlLines.push(`${key}:`);
+				for (const item of value) {
+					yamlLines.push(`  - ${formatYamlScalar(item)}`);
+				}
+			}
+		} else {
+			yamlLines.push(`${key}: ${formatYamlScalar(value)}`);
+		}
+	}
+	yamlLines.push("---");
+	return yamlLines;
+}
+
+export type ObsidianNoteType = "teach" | "practice" | "paper" | "atomic" | "index";
+
 export interface ComposeObsidianNoteInput {
 	controlledFrontmatter: {
 		lh_id: string;
-		lh_type: "teach" | "practice" | "paper";
+		lh_type: ObsidianNoteType;
 		lh_title: string;
 		lh_folder: string;
 		lh_updated_at: string;
 		lh_managed_hash: string;
 		tags: string[];
 		aliases?: string[];
+		folders?: string[];
+		sources?: string[];
+		deepen_status?: "basic" | "deepened";
 	};
 	managedBody: string;
 	existing?: ParsedObsidianMarkdown | null;
@@ -186,6 +223,9 @@ export function composeObsidianNote(input: ComposeObsidianNoteInput): string {
 	const { controlledFrontmatter, managedBody, existing } = input;
 	const merged: Record<string, unknown> = existing ? { ...existing.frontmatter } : {};
 
+	delete merged.lh_archived;
+	delete merged.lh_archived_at;
+
 	merged.lh_id = controlledFrontmatter.lh_id;
 	merged.lh_type = controlledFrontmatter.lh_type;
 	merged.lh_title = controlledFrontmatter.lh_title;
@@ -193,32 +233,32 @@ export function composeObsidianNote(input: ComposeObsidianNoteInput): string {
 	merged.lh_updated_at = controlledFrontmatter.lh_updated_at;
 	merged.lh_managed_hash = controlledFrontmatter.lh_managed_hash;
 
-	const mergedTags = Array.from(
-		new Set([...controlledFrontmatter.tags, ...toStringArray(merged.tags)]),
-	);
+	if (controlledFrontmatter.folders !== undefined) {
+		merged.folders = [...controlledFrontmatter.folders];
+	}
+	if (controlledFrontmatter.sources !== undefined) {
+		merged.sources = [...controlledFrontmatter.sources];
+	}
+	if (controlledFrontmatter.deepen_status !== undefined) {
+		merged.deepen_status = controlledFrontmatter.deepen_status;
+	}
+
+	const userCustomTags = toStringArray(merged.tags).filter((tag) => !tag.startsWith("lh/"));
+	const mergedTags = Array.from(new Set([...controlledFrontmatter.tags, ...userCustomTags]));
 	if (mergedTags.length > 0) {
 		merged.tags = mergedTags;
+	} else {
+		delete merged.tags;
 	}
 
 	const mergedAliases = Array.from(
 		new Set([...(controlledFrontmatter.aliases ?? []), ...toStringArray(merged.aliases)]),
 	);
-	if (mergedAliases.length > 0) {
+	if (controlledFrontmatter.aliases !== undefined || mergedAliases.length > 0) {
 		merged.aliases = mergedAliases;
 	}
 
-	const yamlLines: string[] = ["---"];
-	for (const [key, value] of Object.entries(merged)) {
-		if (Array.isArray(value)) {
-			yamlLines.push(`${key}:`);
-			for (const item of value) {
-				yamlLines.push(`  - ${formatYamlScalar(item)}`);
-			}
-		} else {
-			yamlLines.push(`${key}: ${formatYamlScalar(value)}`);
-		}
-	}
-	yamlLines.push("---");
+	const yamlLines = formatYamlEntries(merged);
 
 	const beforeManaged = existing?.beforeManaged ?? "";
 	const afterManaged = existing
@@ -249,18 +289,7 @@ export function markObsidianNoteArchived(rawContent: string, archivedAt: string)
 	const mergedTags = Array.from(new Set([...toStringArray(merged.tags), "lh/已归档"]));
 	merged.tags = mergedTags;
 
-	const yamlLines: string[] = ["---"];
-	for (const [key, value] of Object.entries(merged)) {
-		if (Array.isArray(value)) {
-			yamlLines.push(`${key}:`);
-			for (const item of value) {
-				yamlLines.push(`  - ${formatYamlScalar(item)}`);
-			}
-		} else {
-			yamlLines.push(`${key}: ${formatYamlScalar(value)}`);
-		}
-	}
-	yamlLines.push("---");
+	const yamlLines = formatYamlEntries(merged);
 
 	if (parsed.managedBody !== null) {
 		return (
