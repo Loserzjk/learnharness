@@ -17,6 +17,10 @@ import {
 } from "./contracts/chat.ts";
 import type { DemoKitId } from "./contracts/jobs.ts";
 import {
+	renderAssociatedAtomicNotesSection,
+	type ObsidianAssociatedAtomicNote,
+} from "./obsidian-atomic.ts";
+import {
 	convertPaperInlineAnchors,
 	renderPaperBilingualMarkdown,
 	type ConvertPaperInlineAnchorsOptions,
@@ -218,6 +222,8 @@ export interface RenderSectionedPaperBundleInput {
 	pdfAssetFilename?: string | null;
 	pdfDisplayName?: string;
 	resolveDemoKits?: (kits: readonly DemoKitId[]) => Partial<Record<DemoKitId, DemoKitPayload>>;
+	associatedAtomicNotes?: readonly ObsidianAssociatedAtomicNote[];
+	associatedAtomicNotesBySection?: ReadonlyMap<string, readonly ObsidianAssociatedAtomicNote[]>;
 }
 
 export interface RenderedSectionedPaperNote {
@@ -369,6 +375,12 @@ export function renderSectionedPaperBundle(
 		if (recordRes.weakPoints.length > 0) {
 			const weakLines = recordRes.weakPoints.map((w) => `- [[#^${w.anchorId}|${w.reason}：${w.label}]]`);
 			parts.push(`## 薄弱点汇总\n\n${weakLines.join("\n")}`);
+		}
+		const secAtomicSection = renderAssociatedAtomicNotesSection(
+			input.associatedAtomicNotesBySection?.get(sec.id),
+		);
+		if (secAtomicSection) {
+			parts.push(secAtomicSection);
 		}
 		parts.push(convertedBody);
 
@@ -568,6 +580,11 @@ export function renderSectionedPaperBundle(
 
 	if (aggregatedWeakLines.length > 0) {
 		overviewParts.push(`## 薄弱点汇总\n\n${aggregatedWeakLines.join("\n")}`);
+	}
+
+	const overviewAtomicSection = renderAssociatedAtomicNotesSection(input.associatedAtomicNotes);
+	if (overviewAtomicSection) {
+		overviewParts.push(overviewAtomicSection);
 	}
 
 	overviewParts.push(`## 全篇鸟瞰\n\n${overviewBody}`);

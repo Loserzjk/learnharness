@@ -1,7 +1,26 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { PATHS } from "../../config.ts";
+import type { ObsidianNoteType } from "../core/obsidian-sync.ts";
 import { writeFileAtomicSync } from "./atomic-write.ts";
+
+export interface ObsidianManifestWeakPoint {
+	anchorId: string;
+	label: string;
+	reason: string;
+}
+
+export interface ObsidianManifestPracticeLink {
+	nodeId: string;
+	problemCallId: string;
+	problemAnchor: string;
+	statement: string;
+	mode?: string;
+	outcome?: string;
+	verdict?: string;
+	weakAnchor?: string;
+	isDirectTarget: boolean;
+}
 
 export interface ObsidianSyncManifestEntry {
 	lhId: string;
@@ -13,6 +32,13 @@ export interface ObsidianSyncManifestEntry {
 	lhMirrorPath?: string;
 	/** LearnHarness 侧删除后在 Vault 中标记归档的时间戳。 */
 	archivedAt?: string;
+	/** 笔记类型与轻量缓存元数据：供局部同步增量刷新索引与跨会话练习关联使用，避免重扫无关会话。 */
+	lhType?: ObsidianNoteType;
+	title?: string;
+	weakPoints?: ObsidianManifestWeakPoint[];
+	atomicNodeIds?: string[];
+	practiceLinks?: ObsidianManifestPracticeLink[];
+	sectionCount?: number;
 }
 
 export interface ObsidianSyncManifest {

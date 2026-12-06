@@ -286,7 +286,8 @@ describe("Obsidian baseline incremental sync, YAML merge, annotations & conflict
 			conflicts: Array<{ lhId: string; relativePath: string }>;
 		};
 		assert.equal(report1.ok, true);
-		assert.equal(report1.created.length, 2);
+		assert.equal(report1.created.filter((i) => i.lhId.startsWith("chat:")).length, 2);
+		assert.ok(report1.created.some((i) => i.lhId === "index:root"));
 		assert.equal(report1.updated.length, 0);
 		assert.equal(report1.skipped.length, 0);
 		assert.equal(report1.conflicts.length, 0);
@@ -318,7 +319,7 @@ describe("Obsidian baseline incremental sync, YAML merge, annotations & conflict
 		const report2 = (await res2.json()) as typeof report1;
 		assert.equal(report2.created.length, 0);
 		assert.equal(report2.updated.length, 0);
-		assert.equal(report2.skipped.length, 2);
+		assert.equal(report2.skipped.filter((i) => i.lhId.startsWith("chat:")).length, 2);
 		assert.equal(fs.statSync(teachFile).mtimeMs, statBefore.mtimeMs);
 
 		// 3. Add custom YAML properties, extra tags/aliases, and personal notes; then update chat in LearnHarness
@@ -348,8 +349,8 @@ describe("Obsidian baseline incremental sync, YAML merge, annotations & conflict
 		);
 		assert.equal(res3.status, 200);
 		const report3 = (await res3.json()) as typeof report1;
-		assert.equal(report3.updated.length, 1);
-		assert.equal(report3.skipped.length, 1);
+		assert.equal(report3.updated.filter((i) => i.lhId.startsWith("chat:")).length, 1);
+		assert.equal(report3.skipped.filter((i) => i.lhId.startsWith("chat:")).length, 1);
 
 		const afterUpdate = fs.readFileSync(teachFile, "utf-8");
 		assert.ok(afterUpdate.includes("新增一轮几何意义讲解。"));
@@ -943,7 +944,7 @@ describe("Obsidian non-destructive archival, scoped sync & autoSync trigger (Tic
 		);
 		assert.equal(folderRes.status, 200);
 		const folderReport = (await folderRes.json()) as { created: Array<{ lhId: string }> };
-		assert.equal(folderReport.created.length, 2);
+		assert.equal(folderReport.created.filter((i) => i.lhId.startsWith("chat:")).length, 2);
 		assert.ok(fs.existsSync(path.join(vaultDir, "LearnHarness", "物理", "父目录会话.md")));
 		assert.ok(fs.existsSync(path.join(vaultDir, "LearnHarness", "物理", "量子力学", "子目录会话.md")));
 		assert.ok(!fs.existsSync(path.join(vaultDir, "LearnHarness", "化学", "无关目录会话.md")));
@@ -1471,5 +1472,736 @@ describe("Obsidian Paper Deep-Reading split export, bilingual ^pN, PDF toggle & 
 		assert.ok(report5.archived.some((a) => a.lhId === `chat:${paperChat.id}:bilingual`));
 		assert.ok(fs.existsSync(path.join(movedPaperDir, "00-论文总览.md")));
 		assert.ok(fs.readFileSync(path.join(movedPaperDir, "01-1 Introduction.md"), "utf-8").includes("lh_archived: true"));
+	});
+});
+
+describe("Obsidian Baseline Atomic Notes, Theme Indexes, Scoped Sync & Native Graph (Ticket 06)", () => {
+	function assertZeroDanglingLinks(rootDir: string) {
+		const mdFiles: string[] = [];
+		const walk = (dir: string) => {
+			for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+				const full = path.join(dir, entry.name);
+				if (entry.isDirectory()) walk(full);
+				else if (entry.isFile() && entry.name.endsWith(".md")) mdFiles.push(full);
+			}
+		};
+		walk(rootDir);
+
+		const fileContents = new Map<string, string>();
+		for (const abs of mdFiles) {
+			const relNoExt = path.relative(rootDir, abs).split(path.sep).join("/").replace(/\.md$/i, "");
+			fileContents.set(relNoExt, fs.readFileSync(abs, "utf-8"));
+		}
+
+		for (const [relNoExt, content] of fileContents.entries()) {
+			// Match Obsidian wikilinks [[target]] or [[target|alias]] or [[target\|alias]]
+			const linkRe = /\[\[([^\]|\\]+)(?:\\?\|[^\]]*)?\]\]/g;
+			for (const match of content.matchAll(linkRe)) {
+				const rawTarget = match[1]!.trim();
+				const hashIdx = rawTarget.indexOf("#");
+				const targetNote = hashIdx === -1 ? rawTarget : rawTarget.slice(0, hashIdx);
+				const targetAnchor = hashIdx === -1 ? "" : rawTarget.slice(hashIdx + 1);
+
+				// Resource embeds / attachments (e.g. 资源/foo.png)
+				if (targetNote.startsWith("资源/")) {
+					const resAbs = path.join(rootDir, ...targetNote.split("/"));
+					assert.ok(fs.existsSync(resAbs), `Dangling resource link [[${rawTarget}]] in ${relNoExt}`);
+					continue;
+				}
+
+				const resolvedNote = targetNote === "" ? relNoExt : targetNote;
+				const targetContent = fileContents.get(resolvedNote);
+				assert.ok(targetContent !== undefined, `Dangling note link [[${rawTarget}]] in ${relNoExt}`);
+
+				if (targetAnchor.startsWith("^")) {
+					assert.ok(
+						targetContent.includes(targetAnchor),
+						`Dangling block anchor [[${rawTarget}]] in ${relNoExt}`,
+					);
+				}
+			}
+		}
+	}
+
+	it("exports zero-LLM baseline atomic notes (teach, sectioned paper, NotesSource), bidirectional multi-premise chains, practice examples, weak-point index table, conflict protection & archival", async () => {
+		const { stores } = await import("../src/server/stores.ts");
+		const { PUT: putSettings } = await import("../app/api/settings/[section]/route.ts");
+		const { POST: syncPost } = await import("../app/api/obsidian/sync/route.ts");
+		const { parseObsidianMarkdown } = await import("../src/core/obsidian-sync.ts");
+
+		// Isolate data dir cleanly? Actually we share TMP_DATA across suites, so create a clean Vault & clean graph/chats?
+		// Better: delete prior chats & reset graph ledgers cleanly for deterministic full-vault assertion!
+		for (const c of stores.chatStore.listChats()) {
+			stores.chatStore.deleteChat(c.id);
+		}
+		stores.graphStore.rewriteLedgers({ nodes: [], chains: [], coverage: [], checkpoints: [] });
+		stores.graphStore.deleteSources(new Set(stores.graphStore.readSources().map((s) => s.id)));
+		stores.sourceOrganizationStore.write({ version: 1, folders: [], placements: {} });
+
+		const vaultDir = path.join(TMP_ROOT, "vault-ticket06-e2e");
+		fs.mkdirSync(vaultDir, { recursive: true });
+		await putSettings(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: vaultDir, rootFolder: "LearnHarness", autoSync: false }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+
+		const now = "2026-12-06T00:00:00.000Z";
+		const assistantBase = {
+			role: "assistant" as const,
+			api: "openai-responses" as const,
+			provider: "openai",
+			model: "gpt-4o",
+			usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop" as const,
+			timestamp: 1000,
+		};
+
+		// 1. Teach chat with quiz weak point
+		const teachChat = stores.chatStore.createChat("注意力缩放推导");
+		stores.chatStore.saveMessages(teachChat.id, [
+			{
+				...assistantBase,
+				id: "m_t1",
+				content: [
+					{ type: "text", text: "向量点积的方差随维度 $d_k$ 线性增长。" },
+				],
+			},
+			{
+				...assistantBase,
+				id: "m_t2",
+				content: [
+					{ type: "text", text: "因此将点积除以 $\\sqrt{d_k}$ 可使方差维持在 $1$。" },
+					{
+						type: "toolCall",
+						id: "q_t2",
+						name: "quiz",
+						arguments: {
+							type: "check",
+							nodeId: "scale",
+							question: "为什么要除以 $\\sqrt{d_k}$？",
+							options: [
+								{ value: "a", label: "保持点积方差为 1" },
+								{ value: "b", label: "减小矩阵乘法计算量" },
+							],
+							correctAnswer: "a",
+						},
+					},
+				],
+			},
+			{
+				id: "r_t2",
+				role: "toolResult",
+				toolCallId: "q_t2",
+				toolName: "quiz",
+				isError: false,
+				timestamp: 1001,
+				content: [{ type: "text", text: "Incorrect" }],
+				details: { questionText: "为什么要除以 $\\sqrt{d_k}$？", correct: false, answers: ["b"] },
+			},
+		]);
+
+		// 2. Sectioned paper chat sharing proposition + adding conclusion
+		const paperChat = stores.chatStore.createChat("Attention Is All You Need", "paper", {
+			source: { kind: "mineru-cache", cacheKey: "k_t06", label: "attention.pdf" },
+			status: "ready",
+			sectionMode: "threads",
+			activeSectionId: "sec-attn",
+			outline: {
+				version: 1,
+				sections: [
+					{ id: "sec-attn", title: "3.2 Attention", depth: 1, pageStart: 3, pageEnd: 4, source: "body" },
+				],
+			},
+			sections: {
+				overview: {
+					sectionId: "overview",
+					updatedAt: now,
+					messages: [
+						{ ...assistantBase, id: "m_pov", content: [{ type: "text", text: "Transformer 完全采用自注意力机制实现并行序列建模。" }] },
+					],
+				},
+				"sec-attn": {
+					sectionId: "sec-attn",
+					updatedAt: now,
+					messages: [
+						{
+							...assistantBase,
+							id: "m_pattn",
+							content: [
+								{ type: "text", text: "Scaled Dot-Product Attention 通过 $1/\\sqrt{d_k}$ 抑制 softmax 饱和。" },
+								{
+									type: "toolCall",
+									id: "q_pattn",
+									name: "quiz",
+									arguments: {
+										type: "check",
+										sectionId: "sec-attn",
+										question: "大维度未缩放点积会导致 softmax 发生什么？",
+										correctAnswer: "梯度极小（饱和）。",
+									},
+								},
+							],
+						},
+						{
+							id: "r_pattn",
+							role: "toolResult",
+							toolCallId: "q_pattn",
+							toolName: "quiz",
+							isError: false,
+							timestamp: 1002,
+							content: [{ type: "text", text: "Dont know" }],
+							details: { questionText: "大维度未缩放点积会导致 softmax 发生什么？", dontKnow: true },
+						},
+					],
+				},
+			},
+		});
+
+		// 3. Practice chat targeting n_scale with surrendered problem
+		const practiceChat = stores.chatStore.createChat("Transformer 专项刷题", "practice");
+		stores.chatStore.saveMessages(practiceChat.id, [
+			{
+				...assistantBase,
+				id: "m_pr1",
+				content: [
+					{
+						type: "toolCall",
+						id: "call_prob_t06",
+						name: "problem",
+						arguments: {
+							statement: "设 $q,k \\sim \\mathcal{N}(0, I_{d_k})$ 独立，求 $q^\\top k / \\sqrt{d_k}$ 的方差。",
+							mode: "composition",
+							target: ["n_scale"],
+							modelSolution: "$\\operatorname{Var}(q^\\top k) = d_k$，除以 $\\sqrt{d_k}$ 后方差为 $1$。",
+						},
+					},
+				],
+			},
+			{
+				id: "r_pr1",
+				role: "toolResult",
+				toolCallId: "call_prob_t06",
+				toolName: "problem",
+				isError: false,
+				timestamp: 1003,
+				content: [{ type: "text", text: "Posed" }],
+			},
+			{
+				...assistantBase,
+				id: "m_pr2",
+				content: [
+					{
+						type: "toolCall",
+						id: "call_conc_t06",
+						name: "conclude",
+						arguments: {
+							outcome: "surrendered",
+							verdict: "未能将独立分量方差相加。",
+							rung: "R3",
+							missClass: "structural",
+							retest: true,
+						},
+					},
+				],
+			},
+			{
+				id: "r_pr2",
+				role: "toolResult",
+				toolCallId: "call_conc_t06",
+				toolName: "conclude",
+				isError: false,
+				timestamp: 1004,
+				content: [{ type: "text", text: "Concluded" }],
+			},
+		]);
+
+		// 4. External NotesSource (file must NEVER be copied to Vault)
+		const externalNotesFile = path.join(TMP_ROOT, "external-probability-notes.md");
+		fs.writeFileSync(externalNotesFile, "# Probability Notes\nSoftmax saturation.", "utf-8");
+		stores.graphStore.upsertSource({
+			id: "src_ext_prob",
+			filePath: externalNotesFile,
+			importedAt: now,
+		});
+
+		// 5. Folders: 数学/线性代数 (teach + practice), 人工智能/论文精读 (paper), 外部资料 (notes source), 空文件夹 (empty)
+		stores.sourceOrganizationStore.write({
+			version: 1,
+			folders: [
+				{ id: "f-math", name: "数学", parentId: null, createdAt: now },
+				{ id: "f-linalg", name: "线性代数", parentId: "f-math", createdAt: now },
+				{ id: "f-ai", name: "人工智能", parentId: null, createdAt: now },
+				{ id: "f-papers", name: "论文精读", parentId: "f-ai", createdAt: now },
+				{ id: "f-ext", name: "外部资料", parentId: null, createdAt: now },
+				{ id: "f-empty", name: "纯空专题", parentId: null, createdAt: now },
+			],
+			placements: {
+				[teachChat.id]: { folderId: "f-linalg" },
+				[practiceChat.id]: { folderId: "f-linalg" },
+				[paperChat.id]: { folderId: "f-papers" },
+				src_ext_prob: { folderId: "f-ext" },
+			},
+		});
+
+		// 6. Seed knowledge graph nodes & multi-premise + single-premise chains
+		stores.graphStore.appendNode({
+			id: "n_var",
+			name: "点积方差随维度增长",
+			statement: "The variance of dot product $q \\cdot k$ grows linearly with $d_k$.",
+			aliases: ["点积方差为 d_k"],
+			createdAt: now,
+			provenance: [{ chatId: teachChat.id, messageId: "m_t1" }],
+		});
+		stores.graphStore.appendNode({
+			id: "n_softmax",
+			name: "大输入导致 Softmax 饱和",
+			statement: "Large magnitude logits push softmax into regions of vanishing gradients.",
+			aliases: [],
+			createdAt: now,
+			provenance: [{ chatId: "src_ext_prob", messageId: "" }],
+		});
+		stores.graphStore.appendNode({
+			id: "n_scale",
+			name: "缩放点积注意力",
+			statement: "Scaling dot products by $1/\\sqrt{d_k}$ keeps variance at $1$ and prevents saturation.",
+			aliases: ["Scaled Dot-Product Attention"],
+			createdAt: now,
+			provenance: [{ chatId: teachChat.id, messageId: "m_t2" }],
+		});
+		// Link-append from sectioned paper to n_scale
+		stores.graphStore.appendNode({
+			id: "n_scale",
+			name: "缩放点积注意力",
+			statement: "Dividing by $\\sqrt{d_k}$ suppresses softmax saturation.",
+			aliases: ["除以根号 d_k 稳定梯度"],
+			createdAt: now,
+			provenance: [{ chatId: paperChat.id, messageId: "m_pattn", sectionId: "sec-attn" }],
+		});
+		stores.graphStore.appendNode({
+			id: "n_transformer",
+			name: "纯注意力序列建模",
+			statement: "Transformer models global dependencies in $O(1)$ path length without recurrence.",
+			aliases: [],
+			createdAt: now,
+			provenance: [{ chatId: paperChat.id, messageId: "m_pov", sectionId: "overview" }],
+		});
+
+		// Multi-premise: n_var + n_softmax => n_scale
+		stores.graphStore.appendChain({
+			id: "arg_multi",
+			premises: ["n_var", "n_softmax"],
+			conclusion: "n_scale",
+			createdAt: now,
+			provenance: [{ chatId: paperChat.id, messageId: "" }],
+		});
+		// Single-premise: n_scale -> n_transformer
+		stores.graphStore.appendChain({
+			id: "arg_single",
+			premises: ["n_scale"],
+			conclusion: "n_transformer",
+			createdAt: now,
+			provenance: [{ chatId: paperChat.id, messageId: "" }],
+		});
+
+		// Run offline full sync (zero model keys in TMP_AUTH)
+		const res1 = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all" }),
+			}),
+		);
+		assert.equal(res1.status, 200);
+
+		const targetRoot = path.join(vaultDir, "LearnHarness");
+		const atomicDir = path.join(targetRoot, "原子笔记");
+		assert.ok(fs.existsSync(atomicDir));
+
+		// Check all 4 propositions exported (including NotesSource-only n_softmax)
+		const scalePath = path.join(atomicDir, "缩放点积注意力.md");
+		const softmaxPath = path.join(atomicDir, "大输入导致 Softmax 饱和.md");
+		const varPath = path.join(atomicDir, "点积方差随维度增长.md");
+		const transPath = path.join(atomicDir, "纯注意力序列建模.md");
+		assert.ok(fs.existsSync(scalePath));
+		assert.ok(fs.existsSync(softmaxPath));
+		assert.ok(fs.existsSync(varPath));
+		assert.ok(fs.existsSync(transPath));
+
+		// Empty folder NOT created; external raw file NOT copied into Vault
+		assert.ok(!fs.existsSync(path.join(targetRoot, "纯空专题")));
+		assert.ok(!fs.existsSync(path.join(targetRoot, "资源", "external-probability-notes.md")));
+		assert.ok(!fs.existsSync(path.join(targetRoot, "外部资料", "external-probability-notes.md")));
+
+		// Verify atomic note YAML & body
+		const scaleRaw = fs.readFileSync(scalePath, "utf-8");
+		const scaleParsed = parseObsidianMarkdown(scaleRaw);
+		assert.equal(scaleParsed.frontmatter.lh_id, "node:n_scale");
+		assert.equal(scaleParsed.frontmatter.lh_type, "atomic");
+		assert.equal(scaleParsed.frontmatter.deepen_status, "basic");
+		assert.deepEqual(scaleParsed.frontmatter.folders, ["数学/线性代数", "人工智能/论文精读"]);
+		assert.ok((scaleParsed.frontmatter.aliases as string[]).includes("Scaled Dot-Product Attention"));
+		assert.ok((scaleParsed.frontmatter.tags as string[]).includes("lh/原子笔记"));
+		assert.ok((scaleParsed.frontmatter.tags as string[]).includes("lh/主题/数学/线性代数"));
+		assert.ok((scaleParsed.frontmatter.tags as string[]).includes("lh/主题/人工智能/论文精读"));
+		assert.ok((scaleParsed.frontmatter.tags as string[]).includes("lh/薄弱点"));
+
+		// Bidirectional single & multi-premise chains + block-anchored backlinks + practice link
+		assert.ok(scaleRaw.includes("[[原子笔记/点积方差随维度增长|点积方差随维度增长]]"));
+		assert.ok(scaleRaw.includes("[[原子笔记/大输入导致 Softmax 饱和|大输入导致 Softmax 饱和]]"));
+		assert.ok(scaleRaw.includes("[[原子笔记/纯注意力序列建模|纯注意力序列建模]]"));
+		assert.ok(scaleRaw.includes("[[数学/线性代数/注意力缩放推导#^msg-m-t2|"));
+		assert.ok(scaleRaw.includes("[[人工智能/论文精读/Attention Is All You Need/01-3.2 Attention#^msg-m-pattn|"));
+		assert.ok(scaleRaw.includes("[[数学/线性代数/Transformer 专项刷题#^prob-call-prob-t06|"));
+		assert.ok(scaleRaw.includes("[[数学/线性代数/Transformer 专项刷题#^weak-1|"));
+
+		// Verify NotesSource-only atomic note & overview section backlink
+		const softmaxRaw = fs.readFileSync(softmaxPath, "utf-8");
+		assert.ok(softmaxRaw.includes("external-probability-notes.md"));
+		assert.ok(softmaxRaw.includes("[[原子笔记/缩放点积注意力|缩放点积注意力]]"));
+		const transRaw = fs.readFileSync(transPath, "utf-8");
+		assert.ok(transRaw.includes("[[人工智能/论文精读/Attention Is All You Need/00-论文总览#^msg-m-pov|"));
+
+		// Verify top of learning records & 00-论文总览.md list associated atomic notes
+		const teachText = fs.readFileSync(path.join(targetRoot, "数学", "线性代数", "注意力缩放推导.md"), "utf-8");
+		assert.ok(teachText.includes("## 关联原子笔记"));
+		assert.ok(teachText.includes("[[原子笔记/缩放点积注意力|缩放点积注意力]]"));
+		const practiceText = fs.readFileSync(path.join(targetRoot, "数学", "线性代数", "Transformer 专项刷题.md"), "utf-8");
+		assert.ok(practiceText.includes("## 关联原子笔记"));
+		assert.ok(practiceText.includes("[[原子笔记/缩放点积注意力|缩放点积注意力]]"));
+		const paperOverviewText = fs.readFileSync(path.join(targetRoot, "人工智能", "论文精读", "Attention Is All You Need", "00-论文总览.md"), "utf-8");
+		assert.ok(paperOverviewText.includes("## 关联原子笔记"));
+		assert.ok(paperOverviewText.includes("[[原子笔记/缩放点积注意力|缩放点积注意力]]"));
+		assert.ok(paperOverviewText.includes("[[原子笔记/纯注意力序列建模|纯注意力序列建模]]"));
+
+		// Verify hierarchical indexes (00-总览索引.md & _索引.md)
+		const rootIndexPath = path.join(targetRoot, "00-总览索引.md");
+		assert.ok(fs.existsSync(rootIndexPath));
+		const rootIndexText = fs.readFileSync(rootIndexPath, "utf-8");
+		assert.ok(rootIndexText.includes("## 全库薄弱点汇总"));
+		assert.ok(rootIndexText.includes("[[数学/_索引|数学]]"));
+		assert.ok(rootIndexText.includes("[[人工智能/_索引|人工智能]]"));
+		assert.ok(rootIndexText.includes("[[外部资料/_索引|外部资料]]"));
+		assert.ok(rootIndexText.includes("[[数学/线性代数/Transformer 专项刷题#^weak-1\\|跳转]]"));
+		assert.ok(rootIndexText.includes("[[人工智能/论文精读/Attention Is All You Need/01-3.2 Attention#^weak-1\\|跳转]]"));
+
+		assert.ok(fs.existsSync(path.join(targetRoot, "数学", "_索引.md")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "数学", "线性代数", "_索引.md")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "人工智能", "_索引.md")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "人工智能", "论文精读", "_索引.md")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "外部资料", "_索引.md")));
+
+		assertZeroDanglingLinks(targetRoot);
+
+		// Conflict protection & user notes preservation on atomic note
+		const annotatedScale = scaleRaw
+			.replace("deepen_status: basic", "deepen_status: basic\nmy_flag: important")
+			.replace("## 我的笔记", "## 我的笔记\n\n原子笔记个人记忆口诀。")
+			.replace("Dividing by $\\sqrt{d_k}$", "用户在原子笔记托管区手改");
+		fs.writeFileSync(scalePath, annotatedScale, "utf-8");
+
+		const resConflict = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all" }),
+			}),
+		);
+		const reportConflict = (await resConflict.json()) as {
+			conflicts: Array<{ lhId: string }>;
+		};
+		assert.ok(reportConflict.conflicts.some((c) => c.lhId === "node:n_scale"));
+		assert.ok(fs.readFileSync(scalePath, "utf-8").includes("用户在原子笔记托管区手改"));
+
+		// Force refresh atomic note -> preserves custom YAML & 我的笔记
+		const resForce = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all", forceRefreshIds: ["node:n_scale"] }),
+			}),
+		);
+		assert.equal(resForce.status, 200);
+		const afterForce = fs.readFileSync(scalePath, "utf-8");
+		assert.ok(!afterForce.includes("用户在原子笔记托管区手改"));
+		assert.ok(afterForce.includes("my_flag: important"));
+		assert.ok(afterForce.includes("原子笔记个人记忆口诀。"));
+
+		// Folder rename/move in LearnHarness: rename 线性代数 -> 应用数学 and nest under 理学
+		fs.writeFileSync(
+			path.join(targetRoot, "数学", "线性代数", "_索引.md"),
+			fs.readFileSync(path.join(targetRoot, "数学", "线性代数", "_索引.md"), "utf-8")
+				.replace("## 我的笔记", "## 我的笔记\n\n目录级复习随笔"),
+			"utf-8",
+		);
+		const curOrg = stores.sourceOrganizationStore.read();
+		stores.sourceOrganizationStore.write({
+			...curOrg,
+			folders: [
+				{ id: "f-sci", name: "理学", parentId: null, createdAt: now },
+				{ id: "f-math", name: "数学", parentId: "f-sci", createdAt: now },
+				{ id: "f-linalg", name: "应用数学", parentId: "f-math", createdAt: now },
+				{ id: "f-ai", name: "人工智能", parentId: null, createdAt: now },
+				{ id: "f-papers", name: "论文精读", parentId: "f-ai", createdAt: now },
+				{ id: "f-ext", name: "外部资料", parentId: null, createdAt: now },
+			],
+		});
+
+		const resMoved = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all" }),
+			}),
+		);
+		assert.equal(resMoved.status, 200);
+
+		const newIdxPath = path.join(targetRoot, "理学", "数学", "应用数学", "_索引.md");
+		assert.ok(fs.existsSync(newIdxPath), "moved folder _索引.md must migrate");
+		assert.ok(fs.readFileSync(newIdxPath, "utf-8").includes("目录级复习随笔"), "_索引.md user notes must survive folder rename/move");
+		assert.ok(!fs.existsSync(path.join(targetRoot, "数学")), "old empty folder tree must clean up");
+		const updatedScaleMeta = parseObsidianMarkdown(fs.readFileSync(scalePath, "utf-8"));
+		assert.deepEqual(updatedScaleMeta.frontmatter.folders, ["理学/数学/应用数学", "人工智能/论文精读"]);
+		assert.ok((updatedScaleMeta.frontmatter.tags as string[]).includes("lh/主题/理学/数学/应用数学"));
+		assert.ok(!(updatedScaleMeta.frontmatter.tags as string[]).includes("lh/主题/数学/线性代数"));
+		assertZeroDanglingLinks(targetRoot);
+
+		// Delete a proposition in LearnHarness -> atomic note NEVER physically deleted, marked archived
+		const { deleteGraphNode } = await import("../src/server/graph.ts");
+		deleteGraphNode("n_var");
+		const resArchived = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all" }),
+			}),
+		);
+		const reportArchived = (await resArchived.json()) as { archived: Array<{ lhId: string }> };
+		assert.ok(reportArchived.archived.some((a) => a.lhId === "node:n_var"));
+		assert.ok(fs.existsSync(varPath), "deleted proposition atomic note must never be physically deleted");
+		assert.ok(fs.readFileSync(varPath, "utf-8").includes("lh_archived: true"));
+	});
+
+	it("supports scoped sync (single chat / single folder) syncing shared atomic notes & affected index chain without rescanning unrelated sessions or leaving dangling links", async () => {
+		const { stores } = await import("../src/server/stores.ts");
+		const { PUT: putSettings } = await import("../app/api/settings/[section]/route.ts");
+		const { POST: syncPost } = await import("../app/api/obsidian/sync/route.ts");
+
+		for (const c of stores.chatStore.listChats()) {
+			stores.chatStore.deleteChat(c.id);
+		}
+		stores.graphStore.rewriteLedgers({ nodes: [], chains: [], coverage: [], checkpoints: [] });
+		stores.graphStore.deleteSources(new Set(stores.graphStore.readSources().map((s) => s.id)));
+		stores.sourceOrganizationStore.write({ version: 1, folders: [], placements: {} });
+
+		const vaultDir = path.join(TMP_ROOT, "vault-ticket06-scoped");
+		fs.mkdirSync(vaultDir, { recursive: true });
+		await putSettings(
+			new Request("http://localhost:3000/api/settings/obsidian", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ vaultPath: vaultDir, rootFolder: "LearnHarness", autoSync: false }),
+			}),
+			{ params: Promise.resolve({ section: "obsidian" }) },
+		);
+
+		const now = "2026-12-06T00:00:00.000Z";
+		const msgBase = {
+			role: "assistant" as const,
+			api: "openai-responses" as const,
+			provider: "openai",
+			model: "gpt-4o",
+			usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop" as const,
+			timestamp: 1000,
+		};
+
+		const chatA = stores.chatStore.createChat("量子态叠加");
+		stores.chatStore.saveMessages(chatA.id, [{ ...msgBase, id: "m_a", content: [{ type: "text", text: "量子态处于叠加态。" }] }]);
+		const chatB = stores.chatStore.createChat("线性空间基");
+		stores.chatStore.saveMessages(chatB.id, [{ ...msgBase, id: "m_b", content: [{ type: "text", text: "希尔伯特空间正交基展开。" }] }]);
+
+		stores.sourceOrganizationStore.write({
+			version: 1,
+			folders: [
+				{ id: "f-phys", name: "物理", parentId: null, createdAt: now },
+				{ id: "f-qm", name: "量子力学", parentId: "f-phys", createdAt: now },
+				{ id: "f-math2", name: "数学2", parentId: null, createdAt: now },
+			],
+			placements: {
+				[chatA.id]: { folderId: "f-qm" },
+				[chatB.id]: { folderId: "f-math2" },
+			},
+		});
+
+		// Shared proposition across chatA (物理/量子力学) and chatB (数学2), plus chatB-only proposition chaining into shared
+		stores.graphStore.appendNode({
+			id: "n_shared",
+			name: "叠加原理",
+			statement: "Linear combinations of valid states are valid states.",
+			aliases: [],
+			createdAt: now,
+			provenance: [{ chatId: chatA.id, messageId: "m_a" }],
+		});
+		stores.graphStore.appendNode({
+			id: "n_shared",
+			name: "叠加原理",
+			statement: "Vector space linear combinations.",
+			aliases: ["线性叠加"],
+			createdAt: now,
+			provenance: [{ chatId: chatB.id, messageId: "m_b" }],
+		});
+		stores.graphStore.appendNode({
+			id: "n_basis_only",
+			name: "正交基完备性",
+			statement: "Any state expands uniquely in an orthonormal basis.",
+			aliases: [],
+			createdAt: now,
+			provenance: [{ chatId: chatB.id, messageId: "m_b" }],
+		});
+		stores.graphStore.appendChain({
+			id: "arg_b_to_shared",
+			premises: ["n_basis_only"],
+			conclusion: "n_shared",
+			createdAt: now,
+			provenance: [{ chatId: chatB.id, messageId: "m_b" }],
+		});
+
+		// Spy on chatStore.getChat to verify unrelated chatB is NOT scanned during chatA sync
+		const originalGetChat = stores.chatStore.getChat.bind(stores.chatStore);
+		const readChatIds: string[] = [];
+		stores.chatStore.getChat = (id: string) => {
+			readChatIds.push(id);
+			return originalGetChat(id);
+		};
+
+		try {
+			const resScoped = await syncPost(
+				new Request("http://localhost:3000/api/obsidian/sync", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ scope: "chat", targetId: chatA.id }),
+				}),
+			);
+			assert.equal(resScoped.status, 200);
+		} finally {
+			stores.chatStore.getChat = originalGetChat;
+		}
+
+		assert.ok(!readChatIds.includes(chatB.id), "scoped sync must NOT load/rescan unrelated chatB");
+
+		const targetRoot = path.join(vaultDir, "LearnHarness");
+		assert.ok(fs.existsSync(path.join(targetRoot, "物理", "量子力学", "量子态叠加.md")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "物理", "量子力学", "_索引.md")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "物理", "_索引.md")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "00-总览索引.md")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "原子笔记", "叠加原理.md")), "shared atomic note must be synced");
+		assert.ok(!fs.existsSync(path.join(targetRoot, "数学2")), "unrelated folder must NOT be created");
+		assert.ok(!fs.existsSync(path.join(targetRoot, "原子笔记", "正交基完备性.md")), "unrelated atomic note not synced");
+
+		// Zero dangling links in partial Vault (e.g. unsynced chatB & unsynced n_basis_only must NOT be dangling [[...]])
+		assertZeroDanglingLinks(targetRoot);
+
+		// Now sync chatB -> upgrades links on shared 叠加原理.md & 00-总览索引.md cleanly
+		const resB = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "chat", targetId: chatB.id }),
+			}),
+		);
+		assert.equal(resB.status, 200);
+		assert.ok(fs.existsSync(path.join(targetRoot, "数学2", "线性空间基.md")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "数学2", "_索引.md")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "原子笔记", "正交基完备性.md")));
+		const sharedAfterB = fs.readFileSync(path.join(targetRoot, "原子笔记", "叠加原理.md"), "utf-8");
+		assert.ok(sharedAfterB.includes("[[数学2/线性空间基#^msg-m-b|"));
+		assert.ok(sharedAfterB.includes("[[原子笔记/正交基完备性|正交基完备性]]"));
+		assertZeroDanglingLinks(targetRoot);
+
+		// Folder-scoped recursive sync on 物理 (f-phys) updates child 量子力学 + parent 物理 + 00-总览索引 without reading 数学2
+		const chatA2 = stores.chatStore.createChat("量子纠缠推导");
+		stores.chatStore.saveMessages(chatA2.id, [{ ...msgBase, id: "m_a2", content: [{ type: "text", text: "纠缠态不可分解为直积。" }] }]);
+		const curOrgScoped = stores.sourceOrganizationStore.read();
+		stores.sourceOrganizationStore.write({
+			...curOrgScoped,
+			placements: {
+				...curOrgScoped.placements,
+				[chatA2.id]: { folderId: "f-qm" },
+			},
+		});
+		stores.graphStore.appendNode({
+			id: "n_entangle",
+			name: "量子纠缠",
+			statement: "Composite states that cannot be factored into product states.",
+			aliases: [],
+			createdAt: now,
+			provenance: [{ chatId: chatA2.id, messageId: "m_a2" }],
+		});
+		stores.graphStore.appendChain({
+			id: "arg_super_to_entangle",
+			premises: ["n_shared"],
+			conclusion: "n_entangle",
+			createdAt: now,
+			provenance: [{ chatId: chatA2.id, messageId: "m_a2" }],
+		});
+
+		const readIdsFolderSync: string[] = [];
+		const origGetChat2 = stores.chatStore.getChat.bind(stores.chatStore);
+		stores.chatStore.getChat = (id: string) => {
+			readIdsFolderSync.push(id);
+			return origGetChat2(id);
+		};
+		try {
+			const resFolder = await syncPost(
+				new Request("http://localhost:3000/api/obsidian/sync", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ scope: "folder", targetId: "f-phys" }),
+				}),
+			);
+			assert.equal(resFolder.status, 200);
+		} finally {
+			stores.chatStore.getChat = origGetChat2;
+		}
+		assert.ok(!readIdsFolderSync.includes(chatB.id), "folder-scoped sync must NOT rescan unrelated chatB");
+		assert.ok(fs.existsSync(path.join(targetRoot, "物理", "量子力学", "量子纠缠推导.md")));
+		assert.ok(fs.existsSync(path.join(targetRoot, "原子笔记", "量子纠缠.md")));
+		assert.ok(fs.readFileSync(path.join(targetRoot, "物理", "_索引.md"), "utf-8").includes("[[原子笔记/量子纠缠|量子纠缠]]"));
+		assert.ok(fs.readFileSync(path.join(targetRoot, "原子笔记", "叠加原理.md"), "utf-8").includes("[[原子笔记/量子纠缠|量子纠缠]]"));
+		assertZeroDanglingLinks(targetRoot);
+
+		// Obsidian-side move/rename of an atomic note -> in-place update & updated wikilinks everywhere
+		const oldBasisAbs = path.join(targetRoot, "原子笔记", "正交基完备性.md");
+		const movedBasisAbs = path.join(targetRoot, "我的精选概念", "正交基手记.md");
+		fs.mkdirSync(path.dirname(movedBasisAbs), { recursive: true });
+		fs.renameSync(oldBasisAbs, movedBasisAbs);
+
+		// Mutate an adjacent node slightly so sync refreshes references
+		stores.graphStore.appendNode({
+			id: "n_basis_only",
+			name: "正交基完备性",
+			statement: "Any Hilbert space vector expands uniquely in an orthonormal basis.",
+			aliases: ["基展开"],
+			createdAt: now,
+			provenance: [{ chatId: chatB.id, messageId: "m_b" }],
+		});
+
+		const resObsMove = await syncPost(
+			new Request("http://localhost:3000/api/obsidian/sync", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ scope: "all" }),
+			}),
+		);
+		assert.equal(resObsMove.status, 200);
+		assert.ok(!fs.existsSync(oldBasisAbs), "Obsidian-moved atomic note must NOT be recreated at default path");
+		assert.ok(fs.existsSync(movedBasisAbs), "atomic note must stay at user's moved location");
+		assert.ok(fs.readFileSync(movedBasisAbs, "utf-8").includes("Hilbert space vector expands uniquely"));
+		assert.ok(fs.readFileSync(path.join(targetRoot, "原子笔记", "叠加原理.md"), "utf-8").includes("[[我的精选概念/正交基手记|正交基完备性]]"));
+		assertZeroDanglingLinks(targetRoot);
 	});
 });
