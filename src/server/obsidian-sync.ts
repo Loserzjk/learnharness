@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { sessionMarkdown } from "../core/session-markdown.ts";
+import {
+	renderObsidianLearningRecord,
+	type ObsidianAssetFile,
+} from "../core/obsidian-record.ts";
 import {
 	composeObsidianNote,
 	markObsidianNoteArchived,
@@ -18,6 +21,7 @@ import type { SourceFolder, SourceOrganization } from "../core/source-organizati
 import { comparisonPath, isWithin } from "../agent/tools/file-access.ts";
 import { writeFileAtomicSync } from "../store/atomic-write.ts";
 import { readObsidianManifest, writeObsidianManifest } from "../store/obsidian-manifest.ts";
+import { resolveOfflineKitBundles } from "../visual-engine/kits.ts";
 import { validateObsidianVaultPath } from "./obsidian-vault.ts";
 import { effectiveSettings, stores } from "./stores.ts";
 
@@ -167,10 +171,21 @@ function resolveFolderSegments(org: SourceOrganization, chatId: string): { folde
 	return { folderId: placement.folderId, segments };
 }
 
-function renderBaselineManagedBody(chat: ChatRecord): string {
-	const title = chat.title || chat.id;
-	const md = sessionMarkdown(chat.messages, { title, anchors: true }).trim();
-	return md || `# ${title}\n\n（暂无学习记录）`;
+function materializeAssets(targetDir: string, assets: readonly ObsidianAssetFile[]): void {
+	if (assets.length === 0) return;
+	const assetsDir = path.join(targetDir, "资源");
+	fs.mkdirSync(assetsDir, { recursive: true });
+	for (const asset of assets) {
+		const dest = path.join(assetsDir, asset.filename);
+		if (fs.existsSync(dest)) continue;
+		if (asset.encoding === "base64") {
+			const tmp = `${dest}.tmp-${process.pid}-${Date.now()}`;
+			fs.writeFileSync(tmp, Buffer.from(asset.content, "base64"));
+			fs.renameSync(tmp, dest);
+		} else {
+			writeFileAtomicSync(dest, asset.content);
+		}
+	}
 }
 
 export interface RunObsidianSyncOptions {
@@ -276,11 +291,15 @@ export function runObsidianSync(options: RunObsidianSyncOptions = {}): RunObsidi
 		usedPaths.add(targetRelPath);
 
 		const targetAbsPath = fromPosixRel(validated.targetDir, targetRelPath);
-		const managedBody = renderBaselineManagedBody(chat);
-		const newManagedHash = sha256(managedBody);
-		const kindTag =
-			chat.kind === "practice" ? "lh/练习" : chat.kind === "paper" ? "lh/论文精读" : "lh/教学";
 		const folderLabel = segments.join("/");
+		const rendered = renderObsidianLearningRecord(chat, {
+			title,
+			folderPath: folderLabel,
+			resolveDemoKits: resolveOfflineKitBundles,
+		});
+		const managedBody = rendered.markdown;
+		const newManagedHash = sha256(managedBody);
+		const tags = rendered.tags;
 
 		const actualAbsPath = actualRelPath ? fromPosixRel(validated.targetDir, actualRelPath) : null;
 		const existsOnDisk = Boolean(actualAbsPath && fs.existsSync(actualAbsPath));
@@ -342,7 +361,7 @@ export function runObsidianSync(options: RunObsidianSyncOptions = {}): RunObsidi
 					lh_folder: folderLabel,
 					lh_updated_at: chat.updatedAt,
 					lh_managed_hash: newManagedHash,
-					tags: [kindTag],
+					tags,
 				},
 				managedBody,
 				existing: parsed,
@@ -350,6 +369,7 @@ export function runObsidianSync(options: RunObsidianSyncOptions = {}): RunObsidi
 
 			fs.mkdirSync(path.dirname(targetAbsPath), { recursive: true });
 			writeFileAtomicSync(targetAbsPath, nextContent);
+			materializeAssets(validated.targetDir, rendered.assets);
 			if (actualRelPath !== targetRelPath) {
 				fs.unlinkSync(actualAbsPath);
 				vacatedDirs.add(path.dirname(actualAbsPath));
@@ -359,7 +379,6 @@ export function runObsidianSync(options: RunObsidianSyncOptions = {}): RunObsidi
 			vaultIndex.allDiskMdPaths.add(targetRelPath);
 			vaultIndex.diskLhIdByPath.set(targetRelPath, lhId);
 			vaultIndex.diskByLhId.set(lhId, targetRelPath);
-
 			manifest.entries[lhId] = {
 				lhId,
 				relativePath: targetRelPath,
@@ -379,7 +398,7 @@ export function runObsidianSync(options: RunObsidianSyncOptions = {}): RunObsidi
 					lh_folder: folderLabel,
 					lh_updated_at: chat.updatedAt,
 					lh_managed_hash: newManagedHash,
-					tags: [kindTag],
+					tags,
 				},
 				managedBody,
 				existing: null,
@@ -387,10 +406,10 @@ export function runObsidianSync(options: RunObsidianSyncOptions = {}): RunObsidi
 
 			fs.mkdirSync(path.dirname(targetAbsPath), { recursive: true });
 			writeFileAtomicSync(targetAbsPath, nextContent);
+			materializeAssets(validated.targetDir, rendered.assets);
 			vaultIndex.allDiskMdPaths.add(targetRelPath);
 			vaultIndex.diskLhIdByPath.set(targetRelPath, lhId);
 			vaultIndex.diskByLhId.set(lhId, targetRelPath);
-
 			manifest.entries[lhId] = {
 				lhId,
 				relativePath: targetRelPath,

@@ -1,0 +1,863 @@
+/**
+ * Pure, browser-safe Obsidian learning-record projection:
+ * - LaTeX delimiter normalization (\(...\), \[...\] -> $, $$) with code protection
+ * - Top navigation (tags, weak-point jump list, native Mermaid plan diagram)
+ * - Active-recall collapsed Callouts for quizzes/probes/explains/practice
+ * - Weak-point detection and explicit anchors (#lh/薄弱点 ^weak-N)
+ * - In-place sideChats Callout embedding
+ * - Deterministic teacher prose block IDs (^msg-...)
+ * - Deduplicated offline media descriptors (images, base-image-inlined SVGs, offline HTML demos)
+ */
+
+import { createHash } from "node:crypto";
+import type { ToolResultMessage } from "@earendil-works/pi-ai";
+import { citationsToReadableText } from "./citations.ts";
+import type { ChatKind, ChatRecord, ImageSnapshot, SideChatThread } from "./contracts/chat.ts";
+import type { DemoKitId, DemoResult, SteerDetails, VisualResult } from "./contracts/jobs.ts";
+import type { PlanTree } from "./contracts/plan.ts";
+import { embedLearnerImage, LEARNER_IMAGE_HREF } from "./learner-image-svg.ts";
+import {
+	failedOutputCallIds,
+	type LhMessage,
+	pluginQuestionResultMatches,
+	PRACTICE_CONCLUDE_TOOL,
+	PRACTICE_PROBLEM_TOOL,
+	problemInputForConclude,
+	SEND_TO_USER_TOOL,
+	userFacingTextOf,
+} from "./native-messages.ts";
+import { formatBilingualExcerptMarkdown, parseBilingualExcerptDetails } from "./paper-excerpt.ts";
+import { pluginProblemById, readPluginProblemSnapshot, readPluginProblemSubmission } from "./plugin-problems.ts";
+import {
+	readPluginQuestionAnswer,
+	readPluginQuestionCancellation,
+	readPluginQuestionMessageAnnotation,
+} from "./plugin-questions.ts";
+import { assembleDemoDocument, type DemoKitPayload } from "./visual-demo-assembler.ts";
+
+export interface ObsidianWeakPoint {
+	anchorId: string;
+	label: string;
+	reason: string;
+}
+
+export interface ObsidianAssetFile {
+	kind: "image" | "visual-svg" | "demo-html";
+	hash: string;
+	filename: string;
+	/** UTF-8 string for SVG/HTML, or base64 data for binary images. */
+	encoding: "utf8" | "base64";
+	content: string;
+}
+
+export interface RenderObsidianRecordOptions {
+	title?: string;
+	folderPath?: string;
+	resolveDemoKits?: (kits: readonly DemoKitId[]) => Partial<Record<DemoKitId, DemoKitPayload>>;
+	/** Optional subset of messages (e.g. for a paper section thread). Defaults to `chat.messages`. */
+	messages?: ReadonlyArray<LhMessage>;
+	/** Optional subset of sideChats. Defaults to `chat.sideChats`. */
+	sideChats?: ReadonlyArray<SideChatThread>;
+	/** Whether to include the top navigation zone (tags, weak points, plan). Defaults to true. */
+	includeHeader?: boolean;
+}
+
+export interface RenderObsidianRecordResult {
+	markdown: string;
+	tags: string[];
+	weakPoints: ObsidianWeakPoint[];
+	assets: ObsidianAssetFile[];
+}
+
+/** Normalize \(...\) and \[...\] to Obsidian native $...$ and $$...$$ while protecting fenced and inline code. */
+export function normalizeObsidianLatex(markdown: string): string {
+	const tokenPattern = /(^|\n)(`{3,}|~{3,})[^\n]*\n[\s\S]*?\n\2[ \t]*(?=\n|$)|(`+)([\s\S]*?)\3/g;
+	let result = "";
+	let lastIndex = 0;
+
+	const transformText = (segment: string): string =>
+		segment
+			.replace(/\\\[([\s\S]*?)\\\]/g, (_m, inner: string) => `$$${inner}$$`)
+			.replace(/\\\(([\s\S]*?)\\\)/g, (_m, inner: string) => `$${inner.trim()}$`);
+
+	for (const match of markdown.matchAll(tokenPattern)) {
+		const idx = match.index ?? 0;
+		if (idx > lastIndex) {
+			result += transformText(markdown.slice(lastIndex, idx));
+		}
+		result += match[0];
+		lastIndex = idx + match[0].length;
+	}
+	if (lastIndex < markdown.length) {
+		result += transformText(markdown.slice(lastIndex));
+	}
+	return result;
+}
+
+/** Produce a deterministic, Obsidian-safe block ID (alphanumeric and hyphens). */
+export function sanitizeObsidianBlockId(raw: string): string {
+	const cleaned = raw.replace(/[^A-Za-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
+	return cleaned || "block";
+}
+
+function sha256Hex(input: string | Buffer): string {
+	return createHash("sha256").update(input).digest("hex");
+}
+
+function toCalloutLines(body: string): string {
+	return body
+		.split("\n")
+		.map((line) => (line.trim() === "" ? ">" : `> ${line}`))
+		.join("\n");
+}
+
+function formatCollapsedCallout(type: string, title: string, sections: string[]): string {
+	const content = sections.filter((s) => s.trim().length > 0).join("\n\n");
+	if (!content) return "";
+	return `> [!${type}]- ${title}\n${toCalloutLines(content)}`;
+}
+
+function escapeMermaidLabel(label: string): string {
+	return label.replace(/"/g, "'").replace(/\r?\n/g, " ");
+}
+
+/** Render a PlanTree as a native Mermaid `graph TD` diagram. */
+export function renderPlanTreeMermaid(tree: PlanTree): string {
+	const lines: string[] = ["```mermaid", "graph TD"];
+	for (const node of tree.nodes) {
+		const safeId = sanitizeObsidianBlockId(node.id);
+		lines.push(`  ${safeId}["${escapeMermaidLabel(node.title)}"]`);
+	}
+	for (const edge of tree.edges) {
+		lines.push(`  ${sanitizeObsidianBlockId(edge.from)} --> ${sanitizeObsidianBlockId(edge.to)}`);
+	}
+	lines.push("```");
+	return lines.join("\n");
+}
+
+interface CallLookupEntry {
+	name: string;
+	args: Record<string, unknown> | undefined;
+}
+
+interface RecordContext {
+	messages: ReadonlyArray<LhMessage>;
+	calls: Map<string, CallLookupEntry>;
+	failedOutputCalls: ReadonlySet<string>;
+	deliveredSteerCalls: ReadonlySet<string>;
+	imageSnapshots: Record<string, ImageSnapshot>;
+	sideChatsByMessage: Map<string, SideChatThread[]>;
+	usedSideChatIds: Set<string>;
+	weakPoints: ObsidianWeakPoint[];
+	assetsByFilename: Map<string, ObsidianAssetFile>;
+	resolveDemoKits?: (kits: readonly DemoKitId[]) => Partial<Record<DemoKitId, DemoKitPayload>>;
+}
+
+function buildRecordContext(
+	chat: Pick<ChatRecord, "imageSnapshots">,
+	messages: ReadonlyArray<LhMessage>,
+	sideChats: ReadonlyArray<SideChatThread>,
+	resolveDemoKits?: RenderObsidianRecordOptions["resolveDemoKits"],
+): RecordContext {
+	const calls = new Map<string, CallLookupEntry>();
+	const deliveredSteerCalls = new Set<string>();
+	for (const message of messages) {
+		if (message.role === "custom" && message.customType === "subagent-steer") {
+			const details = message.details as Partial<SteerDetails> | undefined;
+			if ((details?.kind === "demo" || details?.kind === "visual") && typeof details.toolCallId === "string" && details.toolCallId) {
+				deliveredSteerCalls.add(details.toolCallId);
+			}
+			continue;
+		}
+		if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+		for (const part of message.content) {
+			const block = part as { type?: string; id?: string; name?: string; arguments?: unknown };
+			if (block.type === "toolCall" && typeof block.id === "string") {
+				calls.set(block.id, {
+					name: typeof block.name === "string" ? block.name : "",
+					args: (block.arguments ?? undefined) as Record<string, unknown> | undefined,
+				});
+			}
+		}
+	}
+
+	const sideChatsByMessage = new Map<string, SideChatThread[]>();
+	for (const thread of sideChats) {
+		if (!thread.messages || thread.messages.length === 0) continue;
+		const key = thread.anchor.messageId;
+		const list = sideChatsByMessage.get(key) ?? [];
+		list.push(thread);
+		sideChatsByMessage.set(key, list);
+	}
+
+	return {
+		messages,
+		calls,
+		failedOutputCalls: failedOutputCallIds(messages),
+		deliveredSteerCalls,
+		imageSnapshots: chat.imageSnapshots ?? {},
+		sideChatsByMessage,
+		usedSideChatIds: new Set(),
+		weakPoints: [],
+		assetsByFilename: new Map(),
+		resolveDemoKits,
+	};
+}
+
+function registerWeakPoint(ctx: RecordContext, label: string, reason: string): string {
+	const idx = ctx.weakPoints.length + 1;
+	const anchorId = `weak-${idx}`;
+	const cleanLabel = label.replace(/\s+/g, " ").trim().slice(0, 60);
+	ctx.weakPoints.push({
+		anchorId,
+		label: cleanLabel || reason,
+		reason,
+	});
+	return anchorId;
+}
+
+function formatWeakPointMarker(anchorId: string, reason: string): string {
+	return `**薄弱点（${reason}）** #lh/薄弱点 ^${anchorId}`;
+}
+
+function formatSideChatCallout(thread: SideChatThread): string {
+	const firstUser = thread.messages.find((m) => m.role === "user");
+	const rawSummary = firstUser?.text?.replace(/\s+/g, " ").trim() || "侧边追问";
+	const summary = rawSummary.length > 50 ? `${rawSummary.slice(0, 47).trimEnd()}...` : rawSummary;
+
+	const lines: string[] = [];
+	if (thread.anchor.blockText?.trim()) {
+		lines.push(`> **锚定段落：** ${normalizeObsidianLatex(thread.anchor.blockText.trim()).replace(/\n/g, "\n> ")}`);
+	}
+	for (const msg of thread.messages) {
+		if (msg.role === "user") {
+			if (Array.isArray(msg.quotes) && msg.quotes.length > 0) {
+				for (const q of msg.quotes) {
+					lines.push(`> **引用：** ${normalizeObsidianLatex(q.trim()).replace(/\n/g, "\n> ")}`);
+				}
+			}
+			lines.push(`**追问：** ${normalizeObsidianLatex(citationsToReadableText(msg.text).trim())}`);
+		} else {
+			lines.push(`**解答：** ${normalizeObsidianLatex(citationsToReadableText(msg.text).trim())}`);
+		}
+	}
+	return formatCollapsedCallout("note", `侧边追问：${summary}`, lines);
+}
+
+function attachBlockId(block: string, blockId: string): string {
+	const trimmed = block.trimEnd();
+	if (!trimmed) return `^${blockId}`;
+	const lastLine = trimmed.split("\n").at(-1) ?? "";
+	if (lastLine.startsWith("```") || lastLine.startsWith("~~~") || lastLine.startsWith(">")) {
+		return `${trimmed}\n\n^${blockId}`;
+	}
+	return `${trimmed} ^${blockId}`;
+}
+
+function resolveQuizCorrectLabel(callArgs: Record<string, unknown> | undefined): string | undefined {
+	if (!callArgs) return undefined;
+	const rawCorrect = callArgs.correctAnswer;
+	const options = Array.isArray(callArgs.options)
+		? (callArgs.options as Array<{ value?: unknown; label?: unknown }>)
+		: [];
+	const optionMap = new Map<string, string>();
+	for (const opt of options) {
+		if (typeof opt?.value === "string" && typeof opt?.label === "string") {
+			optionMap.set(opt.value, opt.label);
+		}
+	}
+	if (typeof rawCorrect === "string" && rawCorrect.trim()) {
+		const label = optionMap.get(rawCorrect);
+		return label ? `${label} (${rawCorrect})` : rawCorrect;
+	}
+	if (Array.isArray(rawCorrect) && rawCorrect.length > 0) {
+		return rawCorrect
+			.map((v) => {
+				const key = String(v);
+				const label = optionMap.get(key);
+				return label ? `${label} (${key})` : key;
+			})
+			.join("、");
+	}
+	return undefined;
+}
+
+function formatAnswerValues(
+	values: string[] | undefined,
+	other: string | undefined,
+	callArgs: Record<string, unknown> | undefined,
+): string | undefined {
+	const options = Array.isArray(callArgs?.options)
+		? (callArgs.options as Array<{ value?: unknown; label?: unknown }>)
+		: [];
+	const optionMap = new Map<string, string>();
+	for (const opt of options) {
+		if (typeof opt?.value === "string" && typeof opt?.label === "string") {
+			optionMap.set(opt.value, opt.label);
+		}
+	}
+	const parts: string[] = [];
+	if (Array.isArray(values)) {
+		for (const v of values) {
+			const label = optionMap.get(v);
+			parts.push(label ? `${label} (${v})` : v);
+		}
+	}
+	if (typeof other === "string" && other.trim()) {
+		parts.push(other.trim());
+	}
+	return parts.length > 0 ? parts.join("、") : undefined;
+}
+
+function outcomeLabelZh(outcome: string): string {
+	switch (outcome) {
+		case "solved":
+			return "独立解出";
+		case "solvedWithHints":
+			return "提示后解出";
+		case "movedOn":
+			return "跳过 / 转入下一题";
+		case "surrendered":
+			return "未能解出 / 放弃";
+		case "dismissed":
+			return "已跳过";
+		default:
+			return outcome;
+	}
+}
+
+function materializeImageAsset(ctx: RecordContext, snapshot: ImageSnapshot): ObsidianAssetFile {
+	const rawBytes = Buffer.from(snapshot.data, "base64");
+	const hash = sha256Hex(rawBytes).slice(0, 12);
+	const ext = snapshot.mimeType === "image/jpeg" ? "jpg" : "png";
+	const filename = `img-${hash}.${ext}`;
+	const existing = ctx.assetsByFilename.get(filename);
+	if (existing) return existing;
+	const asset: ObsidianAssetFile = {
+		kind: "image",
+		hash,
+		filename,
+		encoding: "base64",
+		content: snapshot.data,
+	};
+	ctx.assetsByFilename.set(filename, asset);
+	return asset;
+}
+
+function materializeSvgAsset(
+	ctx: RecordContext,
+	svg: string,
+	imageMeta?: VisualResult["image"],
+): ObsidianAssetFile {
+	let finalSvg = svg;
+	if (imageMeta?.snapshotId && finalSvg.includes(LEARNER_IMAGE_HREF)) {
+		const snapshot = ctx.imageSnapshots[imageMeta.snapshotId];
+		if (snapshot) {
+			finalSvg = embedLearnerImage(finalSvg, snapshot);
+		}
+	}
+	const hash = sha256Hex(finalSvg).slice(0, 12);
+	const filename = `fig-${hash}.svg`;
+	const existing = ctx.assetsByFilename.get(filename);
+	if (existing) return existing;
+	const asset: ObsidianAssetFile = {
+		kind: "visual-svg",
+		hash,
+		filename,
+		encoding: "utf8",
+		content: finalSvg,
+	};
+	ctx.assetsByFilename.set(filename, asset);
+	return asset;
+}
+
+function materializeDemoAsset(ctx: RecordContext, demo: Partial<DemoResult>): ObsidianAssetFile {
+	const rawHtml = typeof demo.html === "string" ? demo.html.trim() : "";
+	const kits = Array.isArray(demo.kits) ? demo.kits : [];
+	const kitBundles = ctx.resolveDemoKits ? ctx.resolveDemoKits(kits) : undefined;
+	const assembled = assembleDemoDocument({
+		html: rawHtml,
+		kits,
+		kitBundles,
+		includeCsp: true,
+	});
+	const hash = sha256Hex(assembled).slice(0, 12);
+	const filename = `demo-${hash}.html`;
+	const existing = ctx.assetsByFilename.get(filename);
+	if (existing) return existing;
+	const asset: ObsidianAssetFile = {
+		kind: "demo-html",
+		hash,
+		filename,
+		encoding: "utf8",
+		content: assembled,
+	};
+	ctx.assetsByFilename.set(filename, asset);
+	return asset;
+}
+
+function briefTitle(callArgs: Record<string, unknown> | undefined, fallback: string): string {
+	const title = typeof callArgs?.title === "string" ? callArgs.title.trim() : "";
+	if (title) return title;
+	const brief = typeof callArgs?.brief === "string" ? callArgs.brief.replace(/\s+/g, " ").trim() : "";
+	if (!brief) return fallback;
+	return brief.length > 80 ? `${brief.slice(0, 77).trimEnd()}...` : brief;
+}
+
+function renderVisualBlock(
+	ctx: RecordContext,
+	visual: Partial<VisualResult>,
+	callArgs?: Record<string, unknown>,
+): string {
+	const specTitle =
+		visual.spec && "title" in visual.spec && typeof visual.spec.title === "string" && visual.spec.title.trim()
+			? visual.spec.title.trim()
+			: "";
+	const title = specTitle || briefTitle(callArgs, "教学图解");
+	const svg = typeof visual.svg === "string" ? visual.svg.trim() : "";
+	if (!svg) {
+		return `### 教学图解：${title}\n\n${visual.notes?.trim() || "图解生成失败。"}`;
+	}
+	const asset = materializeSvgAsset(ctx, svg, visual.image);
+	const lines: string[] = [`### 教学图解：${title}`, `![[资源/${asset.filename}]]`];
+	if (typeof visual.notes === "string" && visual.notes.trim()) {
+		lines.push(normalizeObsidianLatex(visual.notes.trim()));
+	}
+	return lines.join("\n\n");
+}
+
+function renderDemoBlock(
+	ctx: RecordContext,
+	demo: Partial<DemoResult>,
+	callArgs?: Record<string, unknown>,
+): string {
+	const title = (typeof demo.title === "string" && demo.title.trim()) || briefTitle(callArgs, "交互图解");
+	const html = typeof demo.html === "string" ? demo.html.trim() : "";
+	if (!html) {
+		return `### 交互图解：${title}\n\n${demo.notes?.trim() || "交互图解生成失败。"}`;
+	}
+	const asset = materializeDemoAsset(ctx, demo);
+	const kits = Array.isArray(demo.kits) && demo.kits.length > 0 ? demo.kits.join(", ") : "纯原生脚本";
+	const cardLines: string[] = [];
+	if (typeof demo.notes === "string" && demo.notes.trim()) {
+		cardLines.push(`**说明：** ${normalizeObsidianLatex(demo.notes.trim())}`);
+	}
+	cardLines.push(`**离线套件：** ${kits}`);
+	cardLines.push(`**本地交互文件：** [打开交互图解：${title}](资源/${asset.filename})`);
+	return `### 交互图解：${title}\n\n> [!example] ${title}\n${toCalloutLines(cardLines.join("\n\n"))}`;
+}
+
+function renderToolResultBlock(ctx: RecordContext, result: ToolResultMessage): string | null {
+	const callArgs = ctx.calls.get(result.toolCallId)?.args;
+
+	const pluginAnswer = readPluginQuestionAnswer(result.details);
+	const cancellation = readPluginQuestionCancellation(result.details);
+	if (pluginAnswer || cancellation) {
+		let posedQuestion: string | undefined;
+		for (const message of ctx.messages) {
+			if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+			for (const [contentIndex, block] of message.content.entries()) {
+				if (block.type !== "toolCall") continue;
+				const annotation = readPluginQuestionMessageAnnotation(message, contentIndex);
+				if (
+					annotation.status !== "absent" &&
+					pluginQuestionResultMatches(
+						result as LhMessage,
+						{ messageId: message.id, contentIndex, toolCallId: block.id, toolName: block.name },
+						annotation,
+					)
+				) {
+					if (annotation.status === "posed") {
+						posedQuestion = annotation.snapshot.input.question;
+					}
+					break;
+				}
+			}
+			if (posedQuestion) break;
+		}
+		if (!posedQuestion && !cancellation) return null;
+		const lines: string[] = [`### 理解检验`];
+		if (posedQuestion) lines.push(normalizeObsidianLatex(posedQuestion.trim()));
+		if (cancellation) {
+			const weakId = registerWeakPoint(ctx, posedQuestion || "跳过理解检验", "跳过检验");
+			lines.push(formatWeakPointMarker(weakId, "跳过检验"));
+			lines.push(formatCollapsedCallout("tip", "作答记录", ["学习者取消/跳过了本题。"]));
+		} else if (pluginAnswer) {
+			const details: string[] = [
+				`**历史作答：** ${typeof pluginAnswer.answer === "string" ? pluginAnswer.answer : JSON.stringify(pluginAnswer.answer)}`,
+			];
+			if (pluginAnswer.thinking) details.push(`**思考过程：** ${normalizeObsidianLatex(pluginAnswer.thinking)}`);
+			if (pluginAnswer.readingThinking) details.push(`**阅读思考：** ${normalizeObsidianLatex(pluginAnswer.readingThinking)}`);
+			lines.push(formatCollapsedCallout("tip", "参考信息与历史作答", details));
+		}
+		return lines.join("\n\n");
+	}
+
+	const out = result.details as
+		| Partial<{
+				questionText: string;
+				correct: boolean;
+				dontKnow: boolean;
+				note: string;
+				text: string;
+				answers: string[];
+				other: string;
+				dismissed: boolean;
+		  }>
+		| undefined;
+
+	if (
+		result.toolName === "quiz" ||
+		result.toolName === "probe" ||
+		result.toolName === "explain" ||
+		result.toolName === "recall"
+	) {
+		const heading =
+			result.toolName === "quiz"
+				? "测验检验"
+				: result.toolName === "probe"
+					? "学前探测"
+					: result.toolName === "recall"
+						? "回忆检验"
+						: "理解检验";
+		const question =
+			typeof out?.questionText === "string" && out.questionText.trim()
+				? out.questionText.trim()
+				: typeof callArgs?.question === "string" && callArgs.question.trim()
+					? callArgs.question.trim()
+					: "(无题干)";
+
+		const lines: string[] = [`### ${heading}`, normalizeObsidianLatex(question)];
+
+		let weakReason: string | null = null;
+		if (out?.dismissed === true) weakReason = "跳过检验";
+		else if (out?.dontKnow === true) weakReason = "选择「不知道」";
+		else if (out?.correct === false) weakReason = "答错";
+
+		if (weakReason) {
+			const weakId = registerWeakPoint(ctx, question, weakReason);
+			lines.push(formatWeakPointMarker(weakId, weakReason));
+		}
+
+		const calloutSections: string[] = [];
+		const correctLabel =
+			result.toolName === "quiz" || result.toolName === "probe"
+				? resolveQuizCorrectLabel(callArgs)
+				: typeof callArgs?.correctAnswer === "string" && callArgs.correctAnswer.trim()
+					? callArgs.correctAnswer.trim()
+					: undefined;
+		if (correctLabel) {
+			calloutSections.push(`**参考答案：** ${normalizeObsidianLatex(correctLabel)}`);
+		}
+		if (typeof callArgs?.explanation === "string" && callArgs.explanation.trim()) {
+			calloutSections.push(`**评判解析：** ${normalizeObsidianLatex(callArgs.explanation.trim())}`);
+		}
+
+		if (out?.dismissed === true) {
+			calloutSections.push("**历史作答：** 学习者跳过了本题。");
+		} else if (out?.dontKnow === true) {
+			calloutSections.push("**历史作答：** 学习者选择了「不知道」。");
+		} else if (out?.correct === true) {
+			const chosen = formatAnswerValues(out.answers, out.other, callArgs);
+			calloutSections.push(`**历史作答：** 回答正确${chosen ? `（${normalizeObsidianLatex(chosen)}）` : ""}。`);
+		} else if (out?.correct === false) {
+			const chosen = formatAnswerValues(out.answers, out.other, callArgs);
+			calloutSections.push(`**历史作答：** 回答错误${chosen ? `（${normalizeObsidianLatex(chosen)}）` : ""}。`);
+		} else if (typeof out?.text === "string" && out.text.trim()) {
+			calloutSections.push(`**历史作答：** ${normalizeObsidianLatex(out.text.trim())}`);
+		}
+
+		if (typeof out?.note === "string" && out.note.trim()) {
+			calloutSections.push(`**历史思考：** ${normalizeObsidianLatex(out.note.trim())}`);
+		}
+
+		const callout = formatCollapsedCallout("tip", "参考答案、解析与历史作答", calloutSections);
+		if (callout) lines.push(callout);
+		return lines.join("\n\n");
+	}
+
+	const pluginProblem = readPluginProblemSnapshot((result.details as { pluginProblem?: unknown } | undefined)?.pluginProblem);
+	if (pluginProblem && pluginProblemById(ctx.messages, pluginProblem.problemId)) {
+		return `### 练习题\n\n${normalizeObsidianLatex(pluginProblem.input.statement.trim())}`;
+	}
+	if (result.toolName === PRACTICE_PROBLEM_TOOL) {
+		const statement = typeof callArgs?.statement === "string" && callArgs.statement.trim() ? callArgs.statement.trim() : "(无题干)";
+		return `### 练习题\n\n${normalizeObsidianLatex(statement)}`;
+	}
+
+	if (result.toolName === PRACTICE_CONCLUDE_TOOL) {
+		const outcome = typeof callArgs?.outcome === "string" && callArgs.outcome.trim() ? callArgs.outcome.trim() : "";
+		const verdict = typeof callArgs?.verdict === "string" && callArgs.verdict.trim() ? callArgs.verdict.trim() : undefined;
+		const input = problemInputForConclude(ctx.messages, result.toolCallId);
+		const problemTitle = typeof input?.statement === "string" ? input.statement : "练习题";
+
+		const lines: string[] = [];
+		const weakOutcome =
+			outcome === "dismissed"
+				? "跳过练习"
+				: outcome === "surrendered"
+					? "练习未能解出"
+					: outcome === "movedOn"
+						? "跳过未解练习"
+						: null;
+
+		if (weakOutcome) {
+			const weakId = registerWeakPoint(ctx, problemTitle, weakOutcome);
+			lines.push(formatWeakPointMarker(weakId, weakOutcome));
+		}
+
+		const calloutSections: string[] = [];
+		if (outcome) {
+			calloutSections.push(`**评判结论：** ${outcomeLabelZh(outcome)}${verdict ? ` — ${normalizeObsidianLatex(verdict)}` : ""}`);
+		} else if (verdict) {
+			calloutSections.push(`**评判结论：** ${normalizeObsidianLatex(verdict)}`);
+		}
+		if (outcome !== "dismissed") {
+			const solution = typeof input?.modelSolution === "string" && input.modelSolution.trim() ? input.modelSolution.trim() : undefined;
+			if (solution) {
+				calloutSections.push(`**参考解答：**\n\n${normalizeObsidianLatex(solution)}`);
+			}
+		} else {
+			calloutSections.push("已跳过本题，未展示参考解答。");
+		}
+		const callout = formatCollapsedCallout("tip", "参考解答与评判结论", calloutSections);
+		if (callout) lines.push(callout);
+		return lines.join("\n\n");
+	}
+
+	if (result.toolName === "ask_user_question") {
+		const question = typeof out?.questionText === "string" && out.questionText ? out.questionText : "(无问题文本)";
+		const chosen = [
+			...(Array.isArray(out?.answers) ? out!.answers! : []),
+			...(typeof out?.other === "string" && out.other.trim() ? [out.other.trim()] : []),
+		];
+		const lines = [`### 互动提问`, normalizeObsidianLatex(question)];
+		const details: string[] = [];
+		if (typeof out?.text === "string" && out.text.trim()) details.push(`**回答：** ${normalizeObsidianLatex(out.text.trim())}`);
+		else if (chosen.length > 0) details.push(`**选择：** ${chosen.join("、")}`);
+		else if (out?.dismissed === true) details.push("**回答：** 已跳过。");
+		if (typeof out?.note === "string" && out.note.trim()) details.push(`**思考：** ${normalizeObsidianLatex(out.note.trim())}`);
+		const callout = formatCollapsedCallout("note", "作答详情", details);
+		if (callout) lines.push(callout);
+		return lines.join("\n\n");
+	}
+
+	if (result.toolName === "paper_bilingual_excerpt") {
+		const excerpt = parseBilingualExcerptDetails(result.details);
+		if (excerpt) {
+			return `### ${excerpt.bilingual ? "双语摘录" : "原文摘录"}\n\n${normalizeObsidianLatex(formatBilingualExcerptMarkdown(excerpt))}`;
+		}
+	}
+
+	if (result.toolName === "show_image") {
+		const imgDetails = result.details as { snapshotId?: unknown; path?: unknown; caption?: unknown } | undefined;
+		const snapshotId = typeof imgDetails?.snapshotId === "string" ? imgDetails.snapshotId : "";
+		const caption =
+			typeof imgDetails?.caption === "string" && imgDetails.caption.trim()
+				? imgDetails.caption.trim()
+				: typeof callArgs?.caption === "string" && callArgs.caption.trim()
+					? callArgs.caption.trim()
+					: undefined;
+		const snapshot = snapshotId ? ctx.imageSnapshots[snapshotId] : undefined;
+		if (snapshot) {
+			const asset = materializeImageAsset(ctx, snapshot);
+			const lines = [`### 学习者图片`, `![[资源/${asset.filename}]]`];
+			if (caption) lines.push(`*${normalizeObsidianLatex(caption)}*`);
+			return lines.join("\n\n");
+		}
+		const imgPath =
+			typeof imgDetails?.path === "string" && imgDetails.path.trim()
+				? imgDetails.path.trim()
+				: typeof callArgs?.path === "string" && callArgs.path.trim()
+					? callArgs.path.trim()
+					: "";
+		if (imgPath) {
+			return `### 学习者图片\n\n![${caption ?? "图片"}](${imgPath})`;
+		}
+	}
+
+	if (result.toolName === "visual") {
+		return renderVisualBlock(ctx, (result.details ?? {}) as Partial<VisualResult>, callArgs);
+	}
+
+	if (result.toolName === "demo") {
+		const demo = result.details as Partial<DemoResult> | undefined;
+		if (demo && typeof demo.html === "string") {
+			return renderDemoBlock(ctx, demo, callArgs);
+		}
+		const title = briefTitle(callArgs, "交互图解");
+		return `### 交互图解：${title}\n\n已派发：**${title}**`;
+	}
+
+	return null;
+}
+
+function insertSideChatsInProse(
+	prose: string,
+	threads: SideChatThread[],
+	usedIds: Set<string>,
+): string {
+	if (threads.length === 0) return prose;
+	const blocks = prose.split(/\n{2,}/);
+	const byBlockIndex = new Map<number, SideChatThread[]>();
+	const unmatched: SideChatThread[] = [];
+
+	for (const thread of threads) {
+		if (usedIds.has(thread.id)) continue;
+		const idx = thread.anchor.blockIndex;
+		if (typeof idx === "number" && idx >= 0 && idx < blocks.length) {
+			const list = byBlockIndex.get(idx) ?? [];
+			list.push(thread);
+			byBlockIndex.set(idx, list);
+			usedIds.add(thread.id);
+		} else {
+			unmatched.push(thread);
+			usedIds.add(thread.id);
+		}
+	}
+
+	const out: string[] = [];
+	for (let i = 0; i < blocks.length; i++) {
+		out.push(blocks[i]!);
+		const anchored = byBlockIndex.get(i);
+		if (anchored) {
+			for (const thread of anchored) {
+				out.push(formatSideChatCallout(thread));
+			}
+		}
+	}
+	for (const thread of unmatched) {
+		out.push(formatSideChatCallout(thread));
+	}
+	return out.join("\n\n");
+}
+
+function renderMessageBlock(ctx: RecordContext, message: LhMessage): string | null {
+	if (message.role === "custom" && message.customType === "plugin-problem-submission") {
+		const submitted = readPluginProblemSubmission(message.details);
+		if (!submitted) return null;
+		const details: string[] = [
+			`**提交内容：**\n\`\`\`json\n${JSON.stringify(submitted.submission, null, 2)}\n\`\`\``,
+		];
+		if (submitted.thinking) details.push(`**思考过程：** ${normalizeObsidianLatex(submitted.thinking)}`);
+		return formatCollapsedCallout("note", "学习者提交记录", details);
+	}
+
+	if (message.role === "custom" && message.customType === "subagent-steer") {
+		const details = message.details as Partial<SteerDetails> | undefined;
+		if (!details?.aborted && details?.kind === "demo" && details.result) {
+			return renderDemoBlock(
+				ctx,
+				details.result as Partial<DemoResult>,
+				details.toolCallId ? ctx.calls.get(details.toolCallId)?.args : undefined,
+			);
+		}
+		if (!details?.aborted && details?.kind === "visual" && details.result) {
+			return renderVisualBlock(
+				ctx,
+				details.result as Partial<VisualResult>,
+				details.toolCallId ? ctx.calls.get(details.toolCallId)?.args : undefined,
+			);
+		}
+		return null;
+	}
+
+	if (message.role === "user") {
+		const parts: string[] = [];
+		for (const text of userFacingTextOf(message.content)) {
+			parts.push(`### 学习者\n\n${normalizeObsidianLatex(citationsToReadableText(text).trim())}`);
+		}
+		return parts.length > 0 ? parts.join("\n\n") : null;
+	}
+
+	if (message.role === "assistant") {
+		const parts: string[] = [];
+		const texts = userFacingTextOf(message.content, ctx.failedOutputCalls);
+		const threads = ctx.sideChatsByMessage.get(message.id) ?? [];
+
+		for (let i = 0; i < texts.length; i++) {
+			let body = normalizeObsidianLatex(texts[i]!.trim());
+			const hasRemediation = /支路补课/.test(body);
+			if (i === texts.length - 1 && threads.length > 0) {
+				body = insertSideChatsInProse(body, threads, ctx.usedSideChatIds);
+			}
+			if (i === 0) {
+				body = attachBlockId(body, `msg-${sanitizeObsidianBlockId(message.id)}`);
+			}
+			if (hasRemediation) {
+				const weakId = registerWeakPoint(ctx, body.slice(0, 50), "触发支路补课");
+				body = `${body}\n\n${formatWeakPointMarker(weakId, "触发支路补课")}`;
+			}
+			parts.push(`### 教师讲解\n\n${body}`);
+		}
+		return parts.length > 0 ? parts.join("\n\n") : null;
+	}
+
+	if (message.role === "toolResult") {
+		const result = message as ToolResultMessage;
+		if (result.isError || result.toolName === SEND_TO_USER_TOOL) return null;
+		if (result.toolName === "demo" && ctx.deliveredSteerCalls.has(result.toolCallId)) {
+			const details = result.details as Partial<DemoResult> | undefined;
+			if (!details || typeof details.html !== "string") return null;
+		}
+		return renderToolResultBlock(ctx, result);
+	}
+
+	return null;
+}
+
+export function renderObsidianLearningRecord(
+	chat: ChatRecord,
+	options: RenderObsidianRecordOptions = {},
+): RenderObsidianRecordResult {
+	const messages = options.messages ?? chat.messages;
+	const sideChats = options.sideChats ?? chat.sideChats ?? [];
+	const ctx = buildRecordContext(chat, messages, sideChats, options.resolveDemoKits);
+
+	const bodyBlocks: string[] = [];
+	for (const message of messages) {
+		const block = renderMessageBlock(ctx, message);
+		if (block) bodyBlocks.push(block);
+	}
+
+	const kind: ChatKind = chat.kind ?? "teach";
+	const kindTag = kind === "practice" ? "lh/练习" : kind === "paper" ? "lh/论文精读" : "lh/教学";
+	const tags = [kindTag];
+	if (options.folderPath?.trim()) {
+		tags.push(`lh/主题/${options.folderPath.trim()}`);
+	}
+	if (ctx.weakPoints.length > 0) {
+		tags.push("lh/薄弱点");
+	}
+
+	const sections: string[] = [];
+	const title = options.title ?? chat.title ?? chat.id;
+	if (options.includeHeader !== false) {
+		sections.push(`# ${title}`);
+		sections.push(tags.map((t) => `#${t}`).join(" "));
+
+		if (ctx.weakPoints.length > 0) {
+			const weakLines = ctx.weakPoints.map(
+				(w) => `- [[#^${w.anchorId}|${w.reason}：${w.label}]]`,
+			);
+			sections.push(`## 薄弱点汇总\n\n${weakLines.join("\n")}`);
+		}
+
+		if (kind === "teach" && chat.tree && chat.tree.nodes.length > 0) {
+			sections.push(`## 教学计划\n\n${renderPlanTreeMermaid(chat.tree)}`);
+		}
+	}
+
+	if (bodyBlocks.length > 0) {
+		sections.push(`## 学习记录\n\n${bodyBlocks.join("\n\n")}`);
+	} else {
+		sections.push(`## 学习记录\n\n（暂无学习记录）`);
+	}
+
+	return {
+		markdown: sections.join("\n\n"),
+		tags,
+		weakPoints: ctx.weakPoints,
+		assets: Array.from(ctx.assetsByFilename.values()),
+	};
+}
