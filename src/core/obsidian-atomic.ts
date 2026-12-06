@@ -15,7 +15,8 @@ import {
 	practiceProblemForCall,
 	type LhMessage,
 } from "./native-messages.ts";
-import { normalizeObsidianLatex, sanitizeObsidianBlockId } from "./obsidian-format.ts";
+import type { AtomicDeepeningRecord } from "./obsidian-deepening.ts";
+import { formatCollapsedCallout, normalizeObsidianLatex, sanitizeObsidianBlockId } from "./obsidian-format.ts";
 
 export interface AtomicNoteProvenanceSource {
 	kind: "teach" | "paper-overview" | "paper-section" | "paper-synthesis" | "paper-legacy" | "notes" | "archived";
@@ -69,7 +70,9 @@ export interface RenderObsidianAtomicNoteInput {
 	provenanceSources: readonly AtomicNoteProvenanceSource[];
 	practiceExamples?: readonly AtomicNotePracticeExample[];
 	weakPoints?: readonly AtomicNoteWeakPoint[];
-	/** Optional deepened marker for future Ticket 08 reuse; baseline is always `"basic"`. */
+	/** Optional persisted AI deepening content merged into `托管区` cleanly (zero-LLM at sync time). */
+	deepening?: AtomicDeepeningRecord | null;
+	/** Optional deepened marker; defaults to `"deepened"` when `deepening` is provided, else `"basic"`. */
 	deepenStatus?: "basic" | "deepened";
 }
 
@@ -149,8 +152,10 @@ export function renderObsidianAtomicNote(input: RenderObsidianAtomicNoteInput): 
 		provenanceSources,
 		practiceExamples = [],
 		weakPoints = [],
-		deepenStatus = "basic",
+		deepening = null,
+		deepenStatus: explicitDeepenStatus,
 	} = input;
+	const deepenStatus = explicitDeepenStatus ?? (deepening ? "deepened" : "basic");
 
 	const cleanFolders = Array.from(new Set(folders.map((f) => f.trim()).filter(Boolean)));
 	const cleanAliases = Array.from(
@@ -199,6 +204,11 @@ export function renderObsidianAtomicNote(input: RenderObsidianAtomicNoteInput): 
 	metaLines.push(
 		`- **深化状态：** ${deepenStatus === "deepened" ? "AI 深化版" : "基础版（离线零模型生成）"}`,
 	);
+	if (deepenStatus === "deepened" && deepening) {
+		metaLines.push(
+			`- **深化模型：** \`${deepening.model}\`（${deepening.deepenedAt.slice(0, 10)}）`,
+		);
+	}
 
 	// Reasoning chains: incoming (premises -> node) and outgoing (node + co-premises -> conclusion)
 	const incomingChains = chains
@@ -325,6 +335,30 @@ export function renderObsidianAtomicNote(input: RenderObsidianAtomicNoteInput): 
 		].join("\n\n"),
 		`## 来源与例证\n\n${provenanceAndExamples.join("\n\n")}`,
 	];
+
+	if (deepenStatus === "deepened" && deepening) {
+		const qaBlocks = deepening.selfCheckQuestions
+			.slice(0, 2)
+			.map((qa, idx) => {
+				const questionLine = `**自测 ${idx + 1}：** ${normalizeObsidianLatex(qa.question.trim())}`;
+				const answerCallout = formatCollapsedCallout("question", "查看参考答案与解析", [
+					normalizeObsidianLatex(qa.answer.trim()),
+				]);
+				return `${questionLine}\n\n${answerCallout}`;
+			})
+			.filter(Boolean);
+
+		const deepenedSubsections = [
+			"## AI 深化解析",
+			`### 核心直觉\n\n${normalizeObsidianLatex(deepening.intuition.trim())}`,
+			`### 公式与适用条件 / 边界\n\n${normalizeObsidianLatex(deepening.conditionsAndBoundaries.trim())}`,
+			`### 常见误区与反例\n\n${normalizeObsidianLatex(deepening.pitfallsAndCounterexamples.trim())}`,
+		];
+		if (qaBlocks.length > 0) {
+			deepenedSubsections.push(`### 离线自测问答\n\n${qaBlocks.join("\n\n")}`);
+		}
+		bodyParts.push(deepenedSubsections.join("\n\n"));
+	}
 
 	return {
 		lhId: `node:${node.id}`,

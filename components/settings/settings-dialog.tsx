@@ -551,6 +551,10 @@ export function SettingsDialogBody({
 										onSectionChange={(_section, next) =>
 											write("obsidian", next)
 										}
+										agent={record.agent}
+										onAgentChange={(next, confirms) =>
+											write("agent", next, confirms && (stored => confirms(stored.agent ?? {})))
+										}
 									/>
 								</SettingsSection>
 							)}

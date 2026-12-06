@@ -33,6 +33,7 @@ import { HostContentRootContext, HostRouteLifetimeProvider } from "@/components/
 import { isInteractionScopeEligible } from "@/components/plugin-input-focus";
 import { InteractionLayersProvider, useInteractionLayers, useOptionalInteractionLayers } from "@/components/interaction-layers";
 import { StartupMessage, type StartupMessageOffer } from "@/components/startup-message";
+import { ObsidianDeepenDialog, useObsidianDeepenController } from "@/components/obsidian-sync-control";
 
 /**
  * Toggleable sidebar — NOT a modal drawer: no backdrop, no focus theft. It
@@ -600,6 +601,7 @@ function SessionsSidebar() {
 	const [renamingId, setRenamingId] = useState<string | null>(null);
 	const [deleting, setDeleting] = useState<ChatListItem | null>(null);
 	const [obsidianSyncStatus, setObsidianSyncStatus] = useState<{ ok: boolean; text: string } | null>(null);
+	const obsidianDeepen = useObsidianDeepenController();
 
 	const runScopedObsidianSync = useCallback(async (scope: "folder" | "chat", targetId: string) => {
 		setObsidianSyncStatus({ ok: true, text: "正在同步到 Obsidian…" });
@@ -1192,6 +1194,19 @@ function SessionsSidebar() {
 						</button>
 						<button
 							type="button"
+							data-testid="ctx-deepen-obsidian"
+							onClick={() => {
+								const chatId = ctxChatId;
+								const chatTitle = chats?.find((c) => c.id === chatId)?.title;
+								setCtxChatId(null);
+								obsidianDeepen.openDeepen("chat", chatId, chatTitle);
+							}}
+							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+						>
+							AI 深化当前会话原子笔记
+						</button>
+						<button
+							type="button"
 							data-testid="ctx-delete"
 							onClick={() => {
 								const target = chats?.find((c) => c.id === ctxChatId);
@@ -1253,6 +1268,19 @@ function SessionsSidebar() {
 						</button>
 						<button
 							type="button"
+							data-testid="folder-ctx-deepen-obsidian"
+							onClick={() => {
+								const folderId = ctxFolderId;
+								const folderName = organization?.folders.find((f) => f.id === folderId)?.name;
+								setCtxFolderId(null);
+								obsidianDeepen.openDeepen("folder", folderId, folderName);
+							}}
+							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+						>
+							AI 深化该文件夹原子笔记
+						</button>
+						<button
+							type="button"
 							data-testid="folder-ctx-delete"
 							onClick={() => deleteFolder(ctxFolderId)}
 							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-muted-foreground/80 transition-colors hover:bg-accent hover:text-foreground"
@@ -1278,6 +1306,7 @@ function SessionsSidebar() {
 					}}
 					onDeleted={onFolderDeleted}
 				/>
+				<ObsidianDeepenDialog controller={obsidianDeepen} />
 			</aside>
 	);
 }

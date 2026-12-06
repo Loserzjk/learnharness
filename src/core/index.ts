@@ -102,6 +102,7 @@ export * from "./obsidian-sync.ts";
 export * from "./obsidian-record.ts";
 export * from "./obsidian-paper.ts";
 export * from "./obsidian-atomic.ts";
+export * from "./obsidian-deepening.ts";
 export * from "./obsidian-index.ts";
 export * from "./obsidian-canvas.ts";
 export * from "./session-navigation.ts";
