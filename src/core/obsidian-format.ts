@@ -91,6 +91,23 @@ export function sanitizeObsidianBlockId(raw: string): string {
 	return cleaned || "block";
 }
 
+export function outcomeLabelZh(outcome?: string, fallback = "练习记录"): string {
+	switch (outcome) {
+		case "solved":
+			return "独立解出";
+		case "solvedWithHints":
+			return "提示后解出";
+		case "movedOn":
+			return "跳过 / 转入下一题";
+		case "surrendered":
+			return "未能解出 / 放弃";
+		case "dismissed":
+			return "已跳过";
+		default:
+			return outcome || fallback;
+	}
+}
+
 export function toCalloutLines(body: string): string {
 	return body
 		.split("\n")

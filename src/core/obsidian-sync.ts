@@ -204,6 +204,7 @@ export interface ComposeObsidianNoteInput {
 	controlledFrontmatter: {
 		lh_id: string;
 		lh_type: ObsidianNoteType;
+		lh_source?: string;
 		lh_title: string;
 		lh_folder: string;
 		lh_updated_at: string;
@@ -228,6 +229,7 @@ export function composeObsidianNote(input: ComposeObsidianNoteInput): string {
 
 	merged.lh_id = controlledFrontmatter.lh_id;
 	merged.lh_type = controlledFrontmatter.lh_type;
+	merged.lh_source = controlledFrontmatter.lh_source ?? "LearnHarness";
 	merged.lh_title = controlledFrontmatter.lh_title;
 	merged.lh_folder = controlledFrontmatter.lh_folder;
 	merged.lh_updated_at = controlledFrontmatter.lh_updated_at;

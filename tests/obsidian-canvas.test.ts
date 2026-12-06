@@ -2,16 +2,16 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
 	renderObsidianFolderIndex,
-	renderObsidianLearningRecord,
 	renderObsidianPaperCanvas,
 	renderObsidianRootIndex,
 	renderObsidianTeachCanvas,
 	renderObsidianTopicGraphCanvas,
-	renderSectionedPaperBundle,
 	type JsonCanvasDocument,
 	type JsonCanvasGroupNode,
 	type JsonCanvasNode,
 } from "../src/core/index.ts";
+import { renderObsidianLearningRecord } from "../src/core/obsidian-record.ts";
+import { renderSectionedPaperBundle } from "../src/core/obsidian-paper.ts";
 import type { ChatRecord } from "../src/core/contracts/chat.ts";
 import type { GraphChain, GraphNode, Position } from "../src/core/contracts/graph.ts";
 import type { PlanTree } from "../src/core/contracts/plan.ts";

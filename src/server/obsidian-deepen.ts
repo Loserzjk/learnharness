@@ -7,7 +7,7 @@ import type { ChatRecord, ChatSummary } from "../core/contracts/chat.ts";
 import type { GraphChain, GraphNode, NotesSource } from "../core/contracts/graph.ts";
 import { getGraph, type DerivedGraph } from "../core/graph.ts";
 import { userFacingTextOf } from "../core/native-messages.ts";
-import { extractPracticeInsights, type PracticeChatInsights } from "../core/obsidian-atomic.ts";
+import { extractPracticeInsights, matchPracticeProblemToNode, type PracticeChatInsights } from "../core/obsidian-atomic.ts";
 import {
 	computeAtomicDeepeningFingerprints,
 	type AtomicDeepenPromptContext,
@@ -30,7 +30,7 @@ import {
 } from "../core/settings.ts";
 import { resolveRoleSpec, type EffectiveModelSpec } from "../core/settings-resolution.ts";
 import type { SourceOrganization } from "../core/source-organization.ts";
-import type { ObsidianDeepeningStore } from "../store/obsidian-deepening.ts";
+import type { ObsidianDeepeningStore } from "../core/ports.ts";
 import { providerKeyPresent } from "./keys.ts";
 import { resolveObsidianScopedTargets } from "./obsidian-sync.ts";
 import { refreshConnectionCatalog } from "./model-catalog.ts";
@@ -165,11 +165,13 @@ function extractExplanationText(pool: ChatRecord["messages"], messageId: string)
 
 function matchesWeakPointForNode(
 	node: GraphNode,
+	chatId: string,
 	w: ObsidianWeakPoint,
 	matchingTerms: readonly string[],
 	sectionId?: string,
 ): boolean {
 	for (const pt of node.provenance) {
+		if (pt.chatId !== chatId) continue;
 		if (w.sourceMessageId && pt.messageId && w.sourceMessageId === pt.messageId) return true;
 		if (sectionId && pt.sectionId && sectionId === pt.sectionId) return true;
 		if (!pt.messageId) return true;
@@ -269,7 +271,7 @@ function buildContextAndFingerprintsForNode(params: {
 
 		const chatWeakPoints = params.getWeakPointsCached(chat, pt.sectionId);
 		for (const w of chatWeakPoints) {
-			if (!matchesWeakPointForNode(node, w, matchingTerms, pt.sectionId)) continue;
+			if (!matchesWeakPointForNode(node, chat.id, w, matchingTerms, pt.sectionId)) continue;
 			const wkKey = `${chat.id}:${pt.sectionId ?? ""}:${w.anchorId}:${w.reason}`;
 			if (seenWeakKeys.has(wkKey)) continue;
 			seenWeakKeys.add(wkKey);
@@ -294,11 +296,15 @@ function buildContextAndFingerprintsForNode(params: {
 		const chatTitle = org.placements[pChat.id]?.name || pSum.title || pChat.title || pChat.id;
 
 		for (const prob of insights.problems) {
-			const isDirect =
-				prob.targetNodeIds.includes(node.id) ||
-				(prob.targetNodeIds.length === 0 && insights.contextNodeIds.includes(node.id));
-			const isTopic = !isDirect && pFid !== null && nodeFolderIds.has(pFid);
-			if (!isDirect && !isTopic) continue;
+			const match = matchPracticeProblemToNode({
+				nodeId: node.id,
+				problem: prob,
+				contextNodeIds: insights.contextNodeIds,
+				practiceFolderId: pFid,
+				nodeFolderIds,
+			});
+			if (!match.matched) continue;
+			const isDirect = match.isDirectTarget;
 			const key = `${pChat.id}:${prob.problemCallId}`;
 			if (seenPractice.has(key)) continue;
 			seenPractice.add(key);

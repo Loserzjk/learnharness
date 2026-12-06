@@ -99,10 +99,21 @@ export * from "./settings-resolution.ts";
 export * from "./search.ts"; // search port (search wave, 2026-09-20)
 export * from "./session-find.ts";
 export * from "./obsidian-sync.ts";
-export * from "./obsidian-record.ts";
-export * from "./obsidian-paper.ts";
 export * from "./obsidian-atomic.ts";
-export * from "./obsidian-deepening.ts";
+export type {
+	AtomicDeepeningContent,
+	AtomicDeepeningFingerprints,
+	AtomicDeepeningRecord,
+	AtomicDeepeningSelfCheck,
+	AtomicDeepenPromptContext,
+	ObsidianDeepenNodeFailure,
+	ObsidianDeepenNodeSkipped,
+	ObsidianDeepenNodeSuccess,
+	ObsidianDeepenPreflight,
+	ObsidianDeepenPreflightItem,
+	ObsidianDeepenRunReport,
+	ObsidianDeepenScope,
+} from "./obsidian-deepening.ts";
 export * from "./obsidian-index.ts";
 export * from "./obsidian-canvas.ts";
 export * from "./session-navigation.ts";

@@ -229,11 +229,10 @@ export async function handleOpenObsidianTarget(
 		return { status: 200, payload: { ok: true, target: dirToOpen } };
 	}
 
-	const vaultFileParts = [validated.rootFolder, relative].filter(Boolean);
+	const obsidianRelative = relative || "00-总览索引.md";
+	const vaultFileParts = [validated.rootFolder, obsidianRelative].filter(Boolean);
 	const vaultFile = vaultFileParts.join("/");
-	const uri = vaultFile
-		? `obsidian://open?vault=${encodeURIComponent(validated.vaultName)}&file=${encodeURIComponent(vaultFile)}`
-		: `obsidian://open?vault=${encodeURIComponent(validated.vaultName)}`;
+	const uri = `obsidian://open?vault=${encodeURIComponent(validated.vaultName)}&file=${encodeURIComponent(vaultFile)}`;
 	await spawnOsFolderOpener(uri);
 	return { status: 200, payload: { ok: true, target: uri } };
 }

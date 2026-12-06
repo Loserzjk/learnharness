@@ -24,7 +24,7 @@ export interface RootIndexStats {
 export interface RootIndexFolderEntry {
 	folderPath: string;
 	name: string;
-	indexPath: string;
+	indexPath?: string;
 	sessionCount: number;
 	atomicCount: number;
 	weakCount: number;
@@ -114,7 +114,10 @@ export function renderObsidianRootIndex(input: RenderObsidianRootIndexInput): Re
 					if (f.atomicCount > 0) meta.push(`${f.atomicCount} 篇原子笔记`);
 					if (f.weakCount > 0) meta.push(`${f.weakCount} 个薄弱点`);
 					const suffix = meta.length > 0 ? `（${meta.join(" · ")}）` : "";
-					return `- [[${f.indexPath}|${escapeObsidianLinkDisplay(f.name)}]]${suffix}`;
+					const label = f.indexPath
+						? `[[${f.indexPath}|${escapeObsidianLinkDisplay(f.name)}]]`
+						: escapeObsidianLinkDisplay(f.name);
+					return `- ${label}${suffix}`;
 				})
 			: ["（当前暂无已同步的主题文件夹）"];
 
@@ -182,7 +185,7 @@ export function renderObsidianRootIndex(input: RenderObsidianRootIndexInput): Re
 
 export interface FolderIndexSubfolderEntry {
 	name: string;
-	indexPath: string;
+	indexPath?: string;
 	sessionCount: number;
 	atomicCount: number;
 }
@@ -259,7 +262,10 @@ export function renderObsidianFolderIndex(input: RenderObsidianFolderIndexInput)
 					if (sf.sessionCount > 0) meta.push(`${sf.sessionCount} 个会话`);
 					if (sf.atomicCount > 0) meta.push(`${sf.atomicCount} 篇原子笔记`);
 					const suffix = meta.length > 0 ? `（${meta.join(" · ")}）` : "";
-					return `- [[${sf.indexPath}|${escapeObsidianLinkDisplay(sf.name)}]]${suffix}`;
+					const label = sf.indexPath
+						? `[[${sf.indexPath}|${escapeObsidianLinkDisplay(sf.name)}]]`
+						: escapeObsidianLinkDisplay(sf.name);
+					return `- ${label}${suffix}`;
 				})
 			: ["（无下属子文件夹）"];
 

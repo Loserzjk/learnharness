@@ -102,7 +102,7 @@ export function extractionMessagesForRecord(
 		if (!sections) return [];
 		const out: Array<{ message: LhMessage; sectionId?: string }> = [];
 		for (const entry of derivePaperDirectoryEntries(record.paper?.outline, record.paper)) {
-			if (!entry.clickable) continue;
+			if (!entry.clickable || entry.kind === "archived") continue;
 			const msgs = sections[entry.id]?.messages;
 			if (!msgs || msgs.length === 0) continue;
 			for (const message of msgs) out.push({ message, sectionId: entry.id });

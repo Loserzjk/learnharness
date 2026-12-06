@@ -22,6 +22,7 @@ import type { PlanTree } from "./contracts/plan.ts";
 import { embedLearnerImage, LEARNER_IMAGE_HREF } from "./learner-image-svg.ts";
 import {
 	failedOutputCallIds,
+	type LhMarkerMessage,
 	type LhMessage,
 	pluginQuestionResultMatches,
 	PRACTICE_CONCLUDE_TOOL,
@@ -36,6 +37,7 @@ import {
 	formatCollapsedCallout,
 	formatSideChatCallout,
 	normalizeObsidianLatex,
+	outcomeLabelZh,
 	renderPaperBilingualMarkdown,
 	resolvePaperAssetFilename,
 	sanitizeObsidianBlockId,
@@ -160,6 +162,9 @@ interface RecordContext {
 	calls: Map<string, CallLookupEntry>;
 	failedOutputCalls: ReadonlySet<string>;
 	deliveredSteerCalls: ReadonlySet<string>;
+	thinkingByProblemCall: Map<string, LhMarkerMessage[]>;
+	consumedThinkingMessageIds: Set<string>;
+	renderedThinkingProblemCalls: Set<string>;
 	imageSnapshots: Record<string, ImageSnapshot>;
 	sideChatsByMessage: Map<string, SideChatThread[]>;
 	transcriptSideChats: SideChatThread[];
@@ -183,11 +188,22 @@ function buildRecordContext(
 ): RecordContext {
 	const calls = new Map<string, CallLookupEntry>();
 	const deliveredSteerCalls = new Set<string>();
+	const thinkingByProblemCall = new Map<string, LhMarkerMessage[]>();
 	for (const message of messages) {
 		if (message.role === "custom" && message.customType === "subagent-steer") {
 			const details = message.details as Partial<SteerDetails> | undefined;
 			if ((details?.kind === "demo" || details?.kind === "visual") && typeof details.toolCallId === "string" && details.toolCallId) {
 				deliveredSteerCalls.add(details.toolCallId);
+			}
+			continue;
+		}
+		if (message.role === "custom" && message.customType === "practice-thinking") {
+			const details = message.details as { problemCallId?: unknown } | undefined;
+			const problemCallId = typeof details?.problemCallId === "string" ? details.problemCallId.trim() : "";
+			if (problemCallId) {
+				const list = thinkingByProblemCall.get(problemCallId) ?? [];
+				list.push(message);
+				thinkingByProblemCall.set(problemCallId, list);
 			}
 			continue;
 		}
@@ -201,6 +217,19 @@ function buildRecordContext(
 					messageId: message.id,
 				});
 			}
+		}
+	}
+
+	const consumedThinkingMessageIds = new Set<string>();
+	for (const message of messages) {
+		if (message.role !== "toolResult" || message.isError || message.toolName !== PRACTICE_CONCLUDE_TOOL) continue;
+		const details = message.details as { problemCallId?: unknown } | undefined;
+		const problemCallId =
+			findPosedProblemCallIdBeforeConclude(messages, message.toolCallId) ??
+			(typeof details?.problemCallId === "string" && details.problemCallId.trim() ? details.problemCallId.trim() : undefined);
+		if (!problemCallId) continue;
+		for (const tm of thinkingByProblemCall.get(problemCallId) ?? []) {
+			consumedThinkingMessageIds.add(tm.id);
 		}
 	}
 
@@ -221,6 +250,9 @@ function buildRecordContext(
 		calls,
 		failedOutputCalls: failedOutputCallIds(messages),
 		deliveredSteerCalls,
+		thinkingByProblemCall,
+		consumedThinkingMessageIds,
+		renderedThinkingProblemCalls: new Set(),
 		imageSnapshots: chat.imageSnapshots ?? {},
 		sideChatsByMessage,
 		transcriptSideChats,
@@ -355,27 +387,30 @@ function formatAnswerValues(
 	return parts.length > 0 ? parts.join("、") : undefined;
 }
 
-function outcomeLabelZh(outcome: string): string {
-	switch (outcome) {
-		case "solved":
-			return "独立解出";
-		case "solvedWithHints":
-			return "提示后解出";
-		case "movedOn":
-			return "跳过 / 转入下一题";
-		case "surrendered":
-			return "未能解出 / 放弃";
-		case "dismissed":
-			return "已跳过";
+function imageExtensionForMime(mimeType: string): string {
+	switch (mimeType.trim().toLowerCase()) {
+		case "image/jpeg":
+		case "image/jpg":
+			return "jpg";
+		case "image/webp":
+			return "webp";
+		case "image/gif":
+			return "gif";
 		default:
-			return outcome;
+			return "png";
 	}
 }
 
-function materializeImageAsset(ctx: RecordContext, snapshot: ImageSnapshot): ObsidianAssetFile {
-	const rawBytes = Buffer.from(snapshot.data, "base64");
+function materializeImageContentAsset(
+	ctx: RecordContext,
+	image: { data?: unknown; mimeType?: unknown },
+): ObsidianAssetFile | null {
+	if (typeof image.data !== "string" || !image.data.trim() || typeof image.mimeType !== "string" || !image.mimeType.trim()) {
+		return null;
+	}
+	const rawBytes = Buffer.from(image.data, "base64");
 	const hash = sha256Hex(rawBytes).slice(0, 12);
-	const ext = snapshot.mimeType === "image/jpeg" ? "jpg" : "png";
+	const ext = imageExtensionForMime(image.mimeType);
 	const filename = `img-${hash}.${ext}`;
 	const existing = ctx.assetsByFilename.get(filename);
 	if (existing) return existing;
@@ -384,10 +419,64 @@ function materializeImageAsset(ctx: RecordContext, snapshot: ImageSnapshot): Obs
 		hash,
 		filename,
 		encoding: "base64",
-		content: snapshot.data,
+		content: image.data,
 	};
 	ctx.assetsByFilename.set(filename, asset);
 	return asset;
+}
+
+function materializeImageEmbeds(ctx: RecordContext, images: unknown): string[] {
+	if (!Array.isArray(images)) return [];
+	const embeds: string[] = [];
+	for (const item of images) {
+		if (!item || typeof item !== "object") continue;
+		const img = item as { type?: unknown; data?: unknown; mimeType?: unknown };
+		if (img.type !== undefined && img.type !== "image") continue;
+		const asset = materializeImageContentAsset(ctx, img);
+		if (asset) {
+			embeds.push(`![[资源/${asset.filename}]]`);
+		}
+	}
+	return embeds;
+}
+
+function appendLabeledImageSection(
+	ctx: RecordContext,
+	sections: string[],
+	label: string,
+	images: unknown,
+): void {
+	const embeds = materializeImageEmbeds(ctx, images);
+	if (embeds.length === 0) return;
+	sections.push(`**${label}：**\n\n${embeds.join("\n\n")}`);
+}
+
+function formatPracticeThinkingEntries(ctx: RecordContext, thinkingMessages: readonly LhMarkerMessage[]): string[] {
+	const entries: string[] = [];
+	for (const msg of thinkingMessages) {
+		const details = msg.details as { text?: unknown; images?: unknown } | undefined;
+		const rawText = typeof details?.text === "string" ? details.text : "";
+		const formattedText = rawText.trim() ? normalizeObsidianLatex(citationsToReadableText(rawText).trim()) : "";
+		const embeds = materializeImageEmbeds(ctx, details?.images);
+		if (!formattedText && embeds.length === 0) continue;
+		entries.push(
+			[formattedText, ...embeds].filter(Boolean).join("\n\n"),
+		);
+	}
+	if (entries.length === 0) return [];
+	if (entries.length === 1) {
+		const only = entries[0]!;
+		const sep = only.startsWith("![[") || only.includes("\n") ? "\n\n" : " ";
+		return [`**学习者思路 / 作答：**${sep}${only}`];
+	}
+	return entries.map((entry, idx) => {
+		const sep = entry.startsWith("![[") || entry.includes("\n") ? "\n\n" : " ";
+		return `**学习者思路 / 作答（${idx + 1}）：**${sep}${entry}`;
+	});
+}
+
+function materializeImageAsset(ctx: RecordContext, snapshot: ImageSnapshot): ObsidianAssetFile {
+	return materializeImageContentAsset(ctx, snapshot)!;
 }
 
 function materializeSvgAsset(
@@ -537,8 +626,11 @@ function renderToolResultBlock(ctx: RecordContext, result: ToolResultMessage): s
 			const details: string[] = [
 				`**历史作答：** ${typeof pluginAnswer.answer === "string" ? pluginAnswer.answer : JSON.stringify(pluginAnswer.answer)}`,
 			];
+			appendLabeledImageSection(ctx, details, "作答附图", pluginAnswer.images?.answer);
 			if (pluginAnswer.thinking) details.push(`**思考过程：** ${normalizeObsidianLatex(pluginAnswer.thinking)}`);
+			appendLabeledImageSection(ctx, details, "思考附图", pluginAnswer.images?.thinking);
 			if (pluginAnswer.readingThinking) details.push(`**阅读思考：** ${normalizeObsidianLatex(pluginAnswer.readingThinking)}`);
+			appendLabeledImageSection(ctx, details, "阅读思考附图", pluginAnswer.images?.readingThinking);
 			lines.push(formatCollapsedCallout("tip", "参考信息与历史作答", details));
 		}
 		return lines.join("\n\n");
@@ -554,6 +646,7 @@ function renderToolResultBlock(ctx: RecordContext, result: ToolResultMessage): s
 				answers: string[];
 				other: string;
 				dismissed: boolean;
+				images: { answer?: unknown; thinking?: unknown; readingThinking?: unknown };
 		  }>
 		| undefined;
 
@@ -623,6 +716,9 @@ function renderToolResultBlock(ctx: RecordContext, result: ToolResultMessage): s
 		if (typeof out?.note === "string" && out.note.trim()) {
 			calloutSections.push(`**历史思考：** ${normalizeObsidianLatex(out.note.trim())}`);
 		}
+		appendLabeledImageSection(ctx, calloutSections, "作答附图", out?.images?.answer);
+		appendLabeledImageSection(ctx, calloutSections, "思考附图", out?.images?.thinking);
+		appendLabeledImageSection(ctx, calloutSections, "阅读思考附图", out?.images?.readingThinking);
 
 		const callout = formatCollapsedCallout("tip", "参考答案、解析与历史作答", calloutSections);
 		if (callout) lines.push(callout);
@@ -644,7 +740,12 @@ function renderToolResultBlock(ctx: RecordContext, result: ToolResultMessage): s
 		const outcome = typeof callArgs?.outcome === "string" && callArgs.outcome.trim() ? callArgs.outcome.trim() : "";
 		const verdict = typeof callArgs?.verdict === "string" && callArgs.verdict.trim() ? callArgs.verdict.trim() : undefined;
 		const input = problemInputForConclude(ctx.messages, result.toolCallId);
-		const problemCallId = findPosedProblemCallIdBeforeConclude(ctx.messages, result.toolCallId);
+		const resultDetails = result.details as { problemCallId?: unknown } | undefined;
+		const problemCallId =
+			findPosedProblemCallIdBeforeConclude(ctx.messages, result.toolCallId) ??
+			(typeof resultDetails?.problemCallId === "string" && resultDetails.problemCallId.trim()
+				? resultDetails.problemCallId.trim()
+				: undefined);
 		const problemTitle = typeof input?.statement === "string" ? input.statement : "练习题";
 
 		const lines: string[] = [];
@@ -666,8 +767,13 @@ function renderToolResultBlock(ctx: RecordContext, result: ToolResultMessage): s
 		}
 
 		const calloutSections: string[] = [];
+		if (problemCallId && !ctx.renderedThinkingProblemCalls.has(problemCallId)) {
+			ctx.renderedThinkingProblemCalls.add(problemCallId);
+			const thinkingMsgs = ctx.thinkingByProblemCall.get(problemCallId) ?? [];
+			calloutSections.push(...formatPracticeThinkingEntries(ctx, thinkingMsgs));
+		}
 		if (outcome) {
-			calloutSections.push(`**评判结论：** ${outcomeLabelZh(outcome)}${verdict ? ` — ${normalizeObsidianLatex(verdict)}` : ""}`);
+			calloutSections.push(`**评判结论：** ${outcomeLabelZh(outcome, outcome)}${verdict ? ` — ${normalizeObsidianLatex(verdict)}` : ""}`);
 		} else if (verdict) {
 			calloutSections.push(`**评判结论：** ${normalizeObsidianLatex(verdict)}`);
 		}
@@ -696,6 +802,8 @@ function renderToolResultBlock(ctx: RecordContext, result: ToolResultMessage): s
 		else if (chosen.length > 0) details.push(`**选择：** ${chosen.join("、")}`);
 		else if (out?.dismissed === true) details.push("**回答：** 已跳过。");
 		if (typeof out?.note === "string" && out.note.trim()) details.push(`**思考：** ${normalizeObsidianLatex(out.note.trim())}`);
+		appendLabeledImageSection(ctx, details, "作答附图", out?.images?.answer);
+		appendLabeledImageSection(ctx, details, "思考附图", out?.images?.thinking);
 		const callout = formatCollapsedCallout("note", "作答详情", details);
 		if (callout) lines.push(callout);
 		return lines.join("\n\n");
@@ -811,8 +919,16 @@ function renderMessageBlock(ctx: RecordContext, message: LhMessage): string | nu
 		const details: string[] = [
 			`**提交内容：**\n\`\`\`json\n${JSON.stringify(submitted.submission, null, 2)}\n\`\`\``,
 		];
+		appendLabeledImageSection(ctx, details, "提交附图", submitted.images?.submission);
 		if (submitted.thinking) details.push(`**思考过程：** ${normalizeObsidianLatex(submitted.thinking)}`);
+		appendLabeledImageSection(ctx, details, "思考附图", submitted.images?.thinking);
 		return formatCollapsedCallout("note", "学习者提交记录", details);
+	}
+
+	if (message.role === "custom" && message.customType === "practice-thinking") {
+		if (ctx.consumedThinkingMessageIds.has(message.id)) return null;
+		const entries = formatPracticeThinkingEntries(ctx, [message]);
+		return entries.length > 0 ? formatCollapsedCallout("tip", "学习者思路 / 作答", entries) : null;
 	}
 
 	if (message.role === "custom" && message.customType === "subagent-steer") {
@@ -835,11 +951,23 @@ function renderMessageBlock(ctx: RecordContext, message: LhMessage): string | nu
 	}
 
 	if (message.role === "user") {
-		const parts: string[] = [];
-		for (const text of userFacingTextOf(message.content)) {
-			parts.push(`### 学习者\n\n${normalizeObsidianLatex(citationsToReadableText(text).trim())}`);
+		const blocks: string[] = [];
+		if (typeof message.content === "string") {
+			const normalized = normalizeObsidianLatex(citationsToReadableText(message.content).trim());
+			if (normalized) blocks.push(normalized);
+		} else if (Array.isArray(message.content)) {
+			for (const part of message.content) {
+				if (!part || typeof part !== "object") continue;
+				const block = part as { type?: unknown; text?: unknown; data?: unknown; mimeType?: unknown };
+				if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+					blocks.push(normalizeObsidianLatex(citationsToReadableText(block.text).trim()));
+				} else if (block.type === "image") {
+					const asset = materializeImageContentAsset(ctx, block);
+					if (asset) blocks.push(`![[资源/${asset.filename}]]`);
+				}
+			}
 		}
-		return parts.length > 0 ? parts.join("\n\n") : null;
+		return blocks.length > 0 ? `### 学习者\n\n${blocks.join("\n\n")}` : null;
 	}
 
 	if (message.role === "assistant") {

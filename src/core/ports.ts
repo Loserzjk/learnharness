@@ -10,6 +10,8 @@
  */
 
 import type { LhMessage } from "./native-messages.ts";
+import type { AtomicDeepeningRecord } from "./obsidian-deepening.ts";
+import type { ObsidianNoteType } from "./obsidian-sync.ts";
 import type { PluginAgentRecord } from "./plugin-agents.ts";
 import type { PluginTaskRecord } from "./plugin-workers.ts";
 import type {
@@ -295,5 +297,71 @@ export interface AuthStore {
 	setAuthVar(name: string, value: string): void;
 	/** Remove one VAR if present (absent = no-op, still a silent success). */
 	deleteAuthVar(name: string): void;
+}
+
+// ─── Obsidian sync & deepening stores ────────────────────────────────────────
+
+export interface ObsidianManifestWeakPoint {
+	anchorId: string;
+	label: string;
+	reason: string;
+}
+
+export interface ObsidianManifestPracticeLink {
+	nodeId: string;
+	problemCallId: string;
+	problemAnchor: string;
+	statement: string;
+	mode?: string;
+	outcome?: string;
+	verdict?: string;
+	weakAnchor?: string;
+	isDirectTarget: boolean;
+}
+
+export interface ObsidianSyncManifestEntry {
+	lhId: string;
+	relativePath: string;
+	managedHash: string;
+	folderId: string | null;
+	updatedAt: string;
+	/** LearnHarness 侧上次同步推导出的镜像路径，用于区分双端移动意图。 */
+	lhMirrorPath?: string;
+	/** LearnHarness 侧删除后在 Vault 中标记归档的时间戳。 */
+	archivedAt?: string;
+	/** 笔记类型与轻量缓存元数据：供局部同步增量刷新索引与跨会话练习关联使用，避免重扫无关会话。 */
+	lhType?: ObsidianNoteType;
+	title?: string;
+	weakPoints?: ObsidianManifestWeakPoint[];
+	atomicNodeIds?: string[];
+	practiceLinks?: ObsidianManifestPracticeLink[];
+	sectionCount?: number;
+	hasWeakPoint?: boolean;
+}
+
+export interface ObsidianSyncCanvasManifestEntry {
+	lhId: string;
+	relativePath: string;
+	contentHash: string;
+	folderId: string | null;
+	lhMirrorPath?: string;
+}
+
+export interface ObsidianSyncManifest {
+	version: number;
+	entries: Record<string, ObsidianSyncManifestEntry>;
+	canvases?: Record<string, ObsidianSyncCanvasManifestEntry>;
+}
+
+export interface ObsidianManifestStore {
+	read(): ObsidianSyncManifest;
+	write(manifest: ObsidianSyncManifest): void;
+}
+
+export interface ObsidianDeepeningStore {
+	readAllDeepenings(): Record<string, AtomicDeepeningRecord>;
+	readDeepening(nodeId: string): AtomicDeepeningRecord | undefined;
+	upsertDeepening(record: AtomicDeepeningRecord): Promise<AtomicDeepeningRecord>;
+	removeDeepening(nodeId: string): Promise<boolean>;
 }
 

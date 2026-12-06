@@ -28,6 +28,7 @@ describe("composeObsidianNote — extended frontmatter & tag refresh (Ticket 06)
 		});
 
 		assert.ok(initial.includes('lh_id: "node:n_abc123"'));
+		assert.ok(initial.includes("lh_source: LearnHarness"));
 		assert.ok(initial.includes("lh_type: atomic"));
 		assert.ok(initial.includes("deepen_status: basic"));
 		assert.ok(initial.includes("aliases: []"));
@@ -67,6 +68,7 @@ describe("composeObsidianNote — extended frontmatter & tag refresh (Ticket 06)
 		});
 
 		const reparsed = parseObsidianMarkdown(updated);
+		assert.equal(reparsed.frontmatter.lh_source, "LearnHarness");
 		assert.equal(reparsed.frontmatter.mastery, "high");
 		assert.deepEqual(reparsed.frontmatter.folders, ["机器学习/注意力"]);
 		assert.deepEqual(reparsed.frontmatter.sources, ["Attention Is All You Need"]);
@@ -246,11 +248,13 @@ describe("renderObsidianAtomicNote — zero-LLM baseline projection (Ticket 06)"
 
 describe("Slice 2: associatedAtomicNotes in learning records & papers + practice insights (Ticket 06)", () => {
 	it("renders ## 关联原子笔记 at top of teach/practice learning records and 00-论文总览.md, and attaches ^prob- anchors & sourceMessageId", async () => {
-		const {
-			renderObsidianLearningRecord,
-			renderSectionedPaperBundle,
-			extractPracticeInsights,
-		} = await import("../src/core/index.ts");
+		const coreBarrel = await import("../src/core/index.ts");
+		assert.equal("renderObsidianLearningRecord" in coreBarrel, false);
+		assert.equal("renderSectionedPaperBundle" in coreBarrel, false);
+		assert.equal("computeAtomicDeepeningFingerprints" in coreBarrel, false);
+		const { extractPracticeInsights } = coreBarrel;
+		const { renderObsidianLearningRecord } = await import("../src/core/obsidian-record.ts");
+		const { renderSectionedPaperBundle } = await import("../src/core/obsidian-paper.ts");
 
 		const now = "2026-12-06T00:00:00.000Z";
 		const practiceChat = {
