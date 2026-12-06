@@ -116,6 +116,8 @@ export interface RenderObsidianRecordOptions {
 	paperContext?: LegacyPaperContext;
 	/** Associated atomic notes mounted in the top navigation section. */
 	associatedAtomicNotes?: readonly ObsidianAssociatedAtomicNote[];
+	/** Local `.canvas` graph board path (relative to sync root) linked at the top. */
+	canvasPath?: string | null;
 }
 
 export interface RenderObsidianRecordResult {
@@ -937,6 +939,9 @@ export function renderObsidianLearningRecord(
 	if (options.includeHeader !== false) {
 		sections.push(`# ${title}`);
 		sections.push(tags.map((t) => `#${t}`).join(" "));
+		if (options.canvasPath) {
+			sections.push(`- **图谱白板：** [[${options.canvasPath}|本会话知识图谱白板]]`);
+		}
 
 		if (kind === "paper" && chat.paper && paperCtx) {
 			const metaLines: string[] = [];
