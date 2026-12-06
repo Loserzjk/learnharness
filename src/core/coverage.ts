@@ -21,8 +21,10 @@
 
 import { createHash } from "node:crypto";
 
+import type { ChatRecord } from "./contracts/chat.ts";
 import type { CoverageEntry } from "./contracts/graph.ts";
 import { failedOutputCallIds, userFacingTextOf, type LhMessage } from "./native-messages.ts";
+import { derivePaperDirectoryEntries, isPaperSectionThreadsEnabled } from "./paper-outline.ts";
 
 export type { CoverageEntry };
 
@@ -85,17 +87,52 @@ export interface CoverageSlot {
 	message: LhMessage;
 	fp: string;
 	tokens: number;
+	/** Section thread id when derived from a sectioned paper session. */
+	sectionId?: string;
+}
+
+/** Ordered (message, sectionId?) pairs for extraction and coverage:
+ *  sectioned paper sessions walk non-empty threads in reading order;
+ *  all other sessions read top-level `record.messages`. */
+export function extractionMessagesForRecord(
+	record: Pick<ChatRecord, "kind" | "messages" | "paper">,
+): Array<{ message: LhMessage; sectionId?: string }> {
+	if (record.kind === "paper" && isPaperSectionThreadsEnabled(record.paper)) {
+		const sections = record.paper?.sections;
+		if (!sections) return [];
+		const out: Array<{ message: LhMessage; sectionId?: string }> = [];
+		for (const entry of derivePaperDirectoryEntries(record.paper?.outline, record.paper)) {
+			if (!entry.clickable) continue;
+			const msgs = sections[entry.id]?.messages;
+			if (!msgs || msgs.length === 0) continue;
+			for (const message of msgs) out.push({ message, sectionId: entry.id });
+		}
+		return out;
+	}
+	return record.messages.map((message) => ({ message }));
+}
+
+function slotsFromItems(items: ReadonlyArray<{ message: LhMessage; sectionId?: string }>): CoverageSlot[] {
+	const failedOutputCalls = failedOutputCallIds(items.map((item) => item.message));
+	return items.map(({ message, sectionId }) => ({
+		message,
+		fp: messageFingerprint(message, failedOutputCalls),
+		tokens: viewTokens(messageViewLines(message, message.id, failedOutputCalls)),
+		...(sectionId !== undefined ? { sectionId } : {}),
+	}));
 }
 
 /** Fingerprint a whole transcript, in order (used by the trigger, the run,
  *  and the coverage view — one derivation everywhere). */
 export function coverageSlots(messages: ReadonlyArray<LhMessage>): CoverageSlot[] {
-	const failedOutputCalls = failedOutputCallIds(messages);
-	return messages.map((message) => ({
-		message,
-		fp: messageFingerprint(message, failedOutputCalls),
-		tokens: viewTokens(messageViewLines(message, message.id, failedOutputCalls)),
-	}));
+	return slotsFromItems(messages.map((message) => ({ message })));
+}
+
+/** Fingerprint a session record, including sectioned paper threads in reading order. */
+export function recordCoverageSlots(
+	record: Pick<ChatRecord, "kind" | "messages" | "paper">,
+): CoverageSlot[] {
+	return slotsFromItems(extractionMessagesForRecord(record));
 }
 
 /** The covered-fingerprint set for one chat, from the ledger. */
@@ -112,8 +149,8 @@ export function coveredSet(entries: ReadonlyArray<CoverageEntry>, chatId: string
  *  markers, prose-less assistant turns — are invisible to coverage
  *  entirely: the extractor can never see them, so they are neither covered
  *  nor uncovered. */
-export function coverageOf(
-	messages: ReadonlyArray<LhMessage>,
+function computeCoverage(
+	slots: CoverageSlot[],
 	entries: ReadonlyArray<CoverageEntry>,
 	chatId: string,
 ): {
@@ -125,7 +162,6 @@ export function coverageOf(
 	uncoveredCount: number;
 } {
 	const covered = coveredSet(entries, chatId);
-	const slots = coverageSlots(messages);
 	const uncovered: number[] = [];
 	let coveredTokens = 0;
 	let uncoveredTokens = 0;
@@ -147,6 +183,22 @@ export function coverageOf(
 		coveredCount: visibleCount - uncovered.length,
 		uncoveredCount: uncovered.length,
 	};
+}
+
+export function coverageOf(
+	messages: ReadonlyArray<LhMessage>,
+	entries: ReadonlyArray<CoverageEntry>,
+	chatId: string,
+) {
+	return computeCoverage(coverageSlots(messages), entries, chatId);
+}
+
+export function coverageOfRecord(
+	record: Pick<ChatRecord, "kind" | "messages" | "paper">,
+	entries: ReadonlyArray<CoverageEntry>,
+	chatId: string,
+) {
+	return computeCoverage(recordCoverageSlots(record), entries, chatId);
 }
 
 /**

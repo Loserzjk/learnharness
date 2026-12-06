@@ -90,9 +90,9 @@ function readValid<T>(file: string, isValid: (v: unknown) => v is T): T[] {
 	return readRawLines(file).filter(isValid);
 }
 
-/** Provenance points are (chatId, messageId) pairs — message-granular. */
+/** Provenance points are (chatId, messageId, sectionId?) tuples. */
 const isProvenancePoint = (v: unknown): v is ProvenancePoint =>
-	isRecord(v) && isString(v.chatId) && isString(v.messageId);
+	isRecord(v) && isString(v.chatId) && isString(v.messageId) && (v.sectionId === undefined || isString(v.sectionId));
 
 
 const isGraphNode = (v: unknown): v is GraphNode =>

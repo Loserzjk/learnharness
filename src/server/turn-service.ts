@@ -21,7 +21,7 @@ import type { LhMessage } from "../core/native-messages.ts";
 import { newMessageId } from "../core/native-messages.ts";
 import { QUESTION_TOOLS } from "../core/pending.ts";
 import { planBlocksFor } from "../core/plan-blocks.ts";
-import { coverageOf } from "../core/coverage.ts";
+import { coverageOfRecord } from "../core/coverage.ts";
 import type { ChatStore, GraphStore } from "../core/ports.ts";
 import type { ExtractionPipeline } from "../agent/subagents/extraction.ts";
 import { ModelsNotConfiguredError, ProviderKeyMissingError } from "../core/settings.ts";
@@ -124,12 +124,13 @@ export function triggerExtraction(
 	extraction: ExtractionPipeline,
 	chatId: string,
 	chunkTokens: number,
+	options?: { allowInTest?: boolean },
 ): void {
-	if (process.env.NODE_ENV === "test") return;
+	if (process.env.NODE_ENV === "test" && !options?.allowInTest) return;
 	try {
 		const record = deps.chatStore.getChat(chatId);
-		if (!record) return;
-		const covered = coverageOf(record.messages, deps.graphStore.readCoverage(), chatId);
+		if (!record || record.kind === "practice") return;
+		const covered = coverageOfRecord(record, deps.graphStore.readCoverage(), chatId);
 		if (covered.uncoveredTokens < chunkTokens) return;
 		void extraction.runExtraction(chatId).catch((err) => {
 			// BYOK (owner, 2026-09-22) + key presence (provider-key interlude,

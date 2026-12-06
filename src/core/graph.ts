@@ -118,12 +118,12 @@ export interface MergeSource {
  *  message id — the extractor-copied messageId, validated at the submit
  *  seam against the current batch. Chains, notes imports, and
  *  legacy/core callers lacking an anchor keep "" (chat-level). */
-function pointOf(chatId: string, messageId?: string): ProvenancePoint[] {
-	return [{ chatId, messageId: messageId ?? "" }];
+function pointOf(chatId: string, messageId?: string, sectionId?: string): ProvenancePoint[] {
+	return [{ chatId, messageId: messageId ?? "", ...(sectionId ? { sectionId } : {}) }];
 }
 
 const samePoint = (a: ProvenancePoint, b: ProvenancePoint): boolean =>
-	a.chatId === b.chatId && a.messageId === b.messageId;
+	a.chatId === b.chatId && a.messageId === b.messageId && (a.sectionId ?? "") === (b.sectionId ?? "");
 
 // ─── the merger (extraction pipeline stage 3 — deterministic) ────────────────
 
@@ -176,7 +176,7 @@ export function mergeFindings(
 		// passage's messageId — it rides BOTH the create and the link-append
 		// line (each re-encounter anchors to ITS passage); absent (notes,
 		// legacy/core callers) → "", chat-level as before.
-		const points = pointOf(chatId, p.messageId);
+		const points = pointOf(chatId, p.messageId, p.sectionId);
 		const linkTo = linkOf.get(p.id);
 		let graphNodeId: string;
 		if (linkTo !== undefined && existingIds.has(linkTo)) {
