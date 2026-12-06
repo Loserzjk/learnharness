@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
+import zlib from "node:zlib";
 import { resolveMineruArchiveArtifacts } from "../agent/subagents/mineru.ts";
 import { readPaperFigureIndex } from "../agent/subagents/paper-figures.ts";
 import { comparisonPath, isWithin, realSourcePath } from "../agent/tools/file-access.ts";
@@ -79,6 +80,7 @@ import {
 } from "../core/paper-outline.ts";
 import { readPluginQuestionMessageAnnotation } from "../core/plugin-questions.ts";
 import { birthSessionOf } from "../core/session-clusters.ts";
+import { buildZipArchive, type ZipArchiveEntry } from "../core/obsidian-zip.ts";
 import { collectPaperWorkbenchArtifacts } from "../core/paper-workbench-projection.ts";
 import type { SourceFolder, SourceOrganization } from "../core/source-organization.ts";
 import { writeFileAtomicSync } from "../store/atomic-write.ts";
@@ -113,6 +115,103 @@ function toPosixRel(targetDir: string, absPath: string): string {
 
 function fromPosixRel(targetDir: string, relPath: string): string {
 	return path.join(targetDir, ...relPath.split("/"));
+}
+
+interface VaultTargetFS {
+	readonly isMemory: boolean;
+	readonly files?: Map<string, Uint8Array>;
+	exists(relPath: string): boolean;
+	hasNonDirConflict(relDir: string): boolean;
+	hasDir(relDir: string): boolean;
+	readUtf8(relPath: string): string;
+	writeUtf8(relPath: string, content: string): void;
+	writeBinary(relPath: string, bytes: Uint8Array): void;
+	unlink(relPath: string): void;
+	cleanupEmptyDirs(relDir: string): void;
+	scanMarkdownFiles(): VaultMarkdownIndex;
+}
+
+function createDiskVaultTargetFS(targetDir: string): VaultTargetFS {
+	return {
+		isMemory: false,
+		exists(relPath) {
+			return fs.existsSync(fromPosixRel(targetDir, relPath));
+		},
+		hasNonDirConflict(relDir) {
+			try {
+				return !fs.statSync(fromPosixRel(targetDir, relDir)).isDirectory();
+			} catch {
+				return false;
+			}
+		},
+		hasDir(relDir) {
+			try {
+				return fs.statSync(fromPosixRel(targetDir, relDir)).isDirectory();
+			} catch {
+				return false;
+			}
+		},
+		readUtf8(relPath) {
+			return fs.readFileSync(fromPosixRel(targetDir, relPath), "utf-8");
+		},
+		writeUtf8(relPath, content) {
+			const abs = fromPosixRel(targetDir, relPath);
+			fs.mkdirSync(path.dirname(abs), { recursive: true });
+			writeFileAtomicSync(abs, content);
+		},
+		writeBinary(relPath, bytes) {
+			const abs = fromPosixRel(targetDir, relPath);
+			fs.mkdirSync(path.dirname(abs), { recursive: true });
+			const tmp = `${abs}.tmp-${randomUUID()}`;
+			fs.writeFileSync(tmp, bytes);
+			fs.renameSync(tmp, abs);
+		},
+		unlink(relPath) {
+			fs.unlinkSync(fromPosixRel(targetDir, relPath));
+		},
+		cleanupEmptyDirs(relDir) {
+			cleanupEmptyDirs(fromPosixRel(targetDir, relDir), targetDir);
+		},
+		scanMarkdownFiles() {
+			return scanVaultMarkdownFiles(targetDir);
+		},
+	};
+}
+
+function createMemoryVaultTargetFS(): VaultTargetFS {
+	const files = new Map<string, Uint8Array>();
+	return {
+		isMemory: true,
+		files,
+		exists(relPath) {
+			return files.has(relPath);
+		},
+		hasNonDirConflict(relDir) {
+			return files.has(relDir);
+		},
+		hasDir() {
+			return false;
+		},
+		readUtf8(relPath) {
+			const buf = files.get(relPath);
+			return buf ? Buffer.from(buf).toString("utf-8") : "";
+		},
+		writeUtf8(relPath, content) {
+			files.set(relPath, Buffer.from(content, "utf-8"));
+		},
+		writeBinary(relPath, bytes) {
+			files.set(relPath, bytes);
+		},
+		unlink(relPath) {
+			files.delete(relPath);
+		},
+		cleanupEmptyDirs() {
+			// No-op in memory
+		},
+		scanMarkdownFiles() {
+			return { diskByLhId: new Map(), diskLhIdByPath: new Map(), allDiskMdPaths: new Set() };
+		},
+	};
 }
 
 function extractChatIdFromLhId(lhId: string): string | null {
@@ -212,17 +311,12 @@ function resolveDeterministicPaperDirRel(
 	chatId: string,
 	usedPaperDirs: Set<string>,
 	index: VaultMarkdownIndex,
-	targetDir: string,
+	vfs: VaultTargetFS,
 ): string {
 	const isDirAvailable = (dirRel: string): boolean => {
 		if (usedPaperDirs.has(dirRel)) return false;
-		const abs = fromPosixRel(targetDir, dirRel);
-		try {
-			const stat = fs.statSync(abs);
-			if (!stat.isDirectory()) return false;
-		} catch {
-			return true;
-		}
+		if (vfs.hasNonDirConflict(dirRel)) return false;
+		if (!vfs.hasDir(dirRel)) return true;
 		const prefix = `${dirRel}/`;
 		for (const mdRel of index.allDiskMdPaths) {
 			if (!mdRel.startsWith(prefix)) continue;
@@ -302,19 +396,15 @@ function resolveFolderSegments(org: SourceOrganization, chatId: string): { folde
 	return { folderId: placement.folderId, segments };
 }
 
-function materializeAssets(targetDir: string, assets: readonly ObsidianAssetFile[]): void {
+function materializeAssets(vfs: VaultTargetFS, assets: readonly ObsidianAssetFile[]): void {
 	if (assets.length === 0) return;
-	const assetsDir = path.join(targetDir, "资源");
-	fs.mkdirSync(assetsDir, { recursive: true });
 	for (const asset of assets) {
-		const dest = path.join(assetsDir, asset.filename);
-		if (fs.existsSync(dest)) continue;
+		const relPath = `资源/${asset.filename}`;
+		if (vfs.exists(relPath)) continue;
 		if (asset.encoding === "base64") {
-			const tmp = `${dest}.tmp-${randomUUID()}`;
-			fs.writeFileSync(tmp, Buffer.from(asset.content, "base64"));
-			fs.renameSync(tmp, dest);
+			vfs.writeBinary(relPath, Buffer.from(asset.content, "base64"));
 		} else {
-			writeFileAtomicSync(dest, asset.content);
+			vfs.writeUtf8(relPath, asset.content);
 		}
 	}
 }
@@ -567,14 +657,13 @@ function resolveNoteTarget(params: {
 	manifest: ObsidianSyncManifest;
 	vaultIndex: VaultMarkdownIndex;
 	usedPaths: Set<string>;
-	targetDir: string;
+	vfs: VaultTargetFS;
 }): SyncNoteTargetResolution {
-	const { lhId, folderId, desiredMirrorRelPath, manifest, vaultIndex, usedPaths, targetDir } = params;
+	const { lhId, folderId, desiredMirrorRelPath, manifest, vaultIndex, usedPaths, vfs } = params;
 	const manifestEntry = manifest.entries[lhId];
 	let actualRelPath = vaultIndex.diskByLhId.get(lhId);
 	if (!actualRelPath && manifestEntry) {
-		const candidateAbs = fromPosixRel(targetDir, manifestEntry.relativePath);
-		if (fs.existsSync(candidateAbs)) {
+		if (vfs.exists(manifestEntry.relativePath)) {
 			actualRelPath = manifestEntry.relativePath;
 		}
 	}
@@ -792,12 +881,11 @@ function resolveCanvasRelPath(
 	uniqueHint: string,
 	manifest: ObsidianSyncManifest,
 	usedCanvasPaths: Set<string>,
-	targetDir: string,
+	vfs: VaultTargetFS,
 ): string {
 	const isAvailable = (rel: string): boolean => {
 		if (usedCanvasPaths.has(rel)) return false;
-		const abs = fromPosixRel(targetDir, rel);
-		if (!fs.existsSync(abs)) return true;
+		if (!vfs.exists(rel)) return true;
 		return manifest.canvases?.[lhId]?.relativePath === rel;
 	};
 
@@ -830,7 +918,7 @@ function syncManagedCanvasFile(params: {
 	lhMirrorPath: string;
 	document: JsonCanvasDocument;
 	manifest: ObsidianSyncManifest;
-	targetDir: string;
+	vfs: VaultTargetFS;
 	vacatedDirs: Set<string>;
 	created: ObsidianSyncItem[];
 	updated: ObsidianSyncItem[];
@@ -844,7 +932,7 @@ function syncManagedCanvasFile(params: {
 		lhMirrorPath,
 		document,
 		manifest,
-		targetDir,
+		vfs,
 		vacatedDirs,
 		created,
 		updated,
@@ -854,12 +942,11 @@ function syncManagedCanvasFile(params: {
 	const prev = manifest.canvases[lhId];
 	const serialized = `${JSON.stringify(document, null, "\t")}\n`;
 	const newHash = sha256(serialized);
-	const targetAbs = fromPosixRel(targetDir, desiredRelPath);
 
-	if (fs.existsSync(targetAbs)) {
+	if (vfs.exists(desiredRelPath)) {
 		let diskHash: string | null = null;
 		try {
-			diskHash = sha256(fs.readFileSync(targetAbs, "utf-8"));
+			diskHash = sha256(vfs.readUtf8(desiredRelPath));
 		} catch {
 			diskHash = null;
 		}
@@ -876,14 +963,12 @@ function syncManagedCanvasFile(params: {
 		}
 	}
 
-	fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
-	writeFileAtomicSync(targetAbs, serialized);
+	vfs.writeUtf8(desiredRelPath, serialized);
 
 	if (prev && prev.relativePath !== desiredRelPath) {
-		const oldAbs = fromPosixRel(targetDir, prev.relativePath);
-		if (fs.existsSync(oldAbs)) {
-			fs.unlinkSync(oldAbs);
-			vacatedDirs.add(path.dirname(oldAbs));
+		if (vfs.exists(prev.relativePath)) {
+			vfs.unlink(prev.relativePath);
+			vacatedDirs.add(path.posix.dirname(prev.relativePath));
 		}
 	}
 
@@ -905,17 +990,16 @@ function syncManagedCanvasFile(params: {
 function removeManagedCanvasFile(params: {
 	lhId: string;
 	manifest: ObsidianSyncManifest;
-	targetDir: string;
+	vfs: VaultTargetFS;
 	vacatedDirs: Set<string>;
 }): boolean {
-	const { lhId, manifest, targetDir, vacatedDirs } = params;
+	const { lhId, manifest, vfs, vacatedDirs } = params;
 	const entry = manifest.canvases?.[lhId];
 	if (!entry) return false;
-	const abs = fromPosixRel(targetDir, entry.relativePath);
-	if (fs.existsSync(abs)) {
+	if (vfs.exists(entry.relativePath)) {
 		try {
-			fs.unlinkSync(abs);
-			vacatedDirs.add(path.dirname(abs));
+			vfs.unlink(entry.relativePath);
+			vacatedDirs.add(path.posix.dirname(entry.relativePath));
 		} catch {
 			// ignore
 		}
@@ -1002,7 +1086,7 @@ function syncManagedNoteFile(params: {
 	forceSet: ReadonlySet<string>;
 	manifest: ObsidianSyncManifest;
 	vaultIndex: VaultMarkdownIndex;
-	targetDir: string;
+	vfs: VaultTargetFS;
 	vacatedDirs: Set<string>;
 	created: ObsidianSyncItem[];
 	updated: ObsidianSyncItem[];
@@ -1027,7 +1111,7 @@ function syncManagedNoteFile(params: {
 		forceSet,
 		manifest,
 		vaultIndex,
-		targetDir,
+		vfs,
 		vacatedDirs,
 		created,
 		updated,
@@ -1043,13 +1127,11 @@ function syncManagedNoteFile(params: {
 		manifestEntry.folderId !== folderId ||
 		prevLhMirrorPath !== desiredMirrorRelPath;
 
-	const targetAbsPath = fromPosixRel(targetDir, targetRelPath);
 	const newManagedHash = sha256(managedBody);
-	const actualAbsPath = actualRelPath ? fromPosixRel(targetDir, actualRelPath) : null;
-	const existsOnDisk = Boolean(actualAbsPath && fs.existsSync(actualAbsPath));
+	const existsOnDisk = Boolean(actualRelPath && vfs.exists(actualRelPath));
 
-	if (existsOnDisk && actualAbsPath && actualRelPath) {
-		const rawDisk = fs.readFileSync(actualAbsPath, "utf-8");
+	if (existsOnDisk && actualRelPath) {
+		const rawDisk = vfs.readUtf8(actualRelPath);
 		const parsed = parseObsidianMarkdown(rawDisk);
 		const diskManagedHash = parsed.managedBody !== null ? sha256(parsed.managedBody) : null;
 
@@ -1061,10 +1143,9 @@ function syncManagedNoteFile(params: {
 		) {
 			let manifestUpdated = false;
 			if (lhSideChanged && actualRelPath !== targetRelPath) {
-				fs.mkdirSync(path.dirname(targetAbsPath), { recursive: true });
-				writeFileAtomicSync(targetAbsPath, rawDisk);
-				fs.unlinkSync(actualAbsPath);
-				vacatedDirs.add(path.dirname(actualAbsPath));
+				vfs.writeUtf8(targetRelPath, rawDisk);
+				vfs.unlink(actualRelPath);
+				vacatedDirs.add(path.posix.dirname(actualRelPath));
 				vaultIndex.allDiskMdPaths.delete(actualRelPath);
 				vaultIndex.allDiskMdPaths.add(targetRelPath);
 				vaultIndex.diskLhIdByPath.delete(actualRelPath);
@@ -1132,11 +1213,10 @@ function syncManagedNoteFile(params: {
 			existing: parsed,
 		});
 
-		fs.mkdirSync(path.dirname(targetAbsPath), { recursive: true });
-		writeFileAtomicSync(targetAbsPath, nextContent);
+		vfs.writeUtf8(targetRelPath, nextContent);
 		if (actualRelPath !== targetRelPath) {
-			fs.unlinkSync(actualAbsPath);
-			vacatedDirs.add(path.dirname(actualAbsPath));
+			vfs.unlink(actualRelPath);
+			vacatedDirs.add(path.posix.dirname(actualRelPath));
 			vaultIndex.allDiskMdPaths.delete(actualRelPath);
 			vaultIndex.diskLhIdByPath.delete(actualRelPath);
 		}
@@ -1176,8 +1256,7 @@ function syncManagedNoteFile(params: {
 		existing: null,
 	});
 
-	fs.mkdirSync(path.dirname(targetAbsPath), { recursive: true });
-	writeFileAtomicSync(targetAbsPath, nextContent);
+	vfs.writeUtf8(targetRelPath, nextContent);
 	vaultIndex.allDiskMdPaths.add(targetRelPath);
 	vaultIndex.diskLhIdByPath.set(targetRelPath, lhId);
 	vaultIndex.diskByLhId.set(lhId, targetRelPath);
@@ -1336,28 +1415,104 @@ export function resolveObsidianScopedTargets(params: {
 	};
 }
 
+export interface ExportObsidianZipOptions {
+	scope?: "all" | "folder" | "chat";
+	targetId?: string;
+	includePaperPdf?: boolean;
+}
+
+export type ExportObsidianZipResult =
+	| {
+			ok: true;
+			zipBytes: Uint8Array;
+			filename: string;
+			asciiFallbackFilename: string;
+			entryCount: number;
+	  }
+	| { ok: false; status: number; code: string; error: string };
+
+interface ExecuteObsidianExportOptions {
+	mode: "vault" | "memory";
+	scope?: "all" | "folder" | "chat";
+	targetId?: string;
+	forceRefreshIds?: string[];
+	includePaperPdf?: boolean;
+}
+
+type ExecuteObsidianExportResult =
+	| {
+			ok: true;
+			syncReport?: ObsidianSyncReport;
+			memoryFiles?: Map<string, Uint8Array>;
+			exportLabel?: string;
+	  }
+	| { ok: false; status: number; code: string; error: string };
+
 export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Promise<RunObsidianSyncResult> {
+	const res = await executeObsidianExport({ ...options, mode: "vault" });
+	if (!res.ok) return res;
+	return res.syncReport!;
+}
+
+export async function exportObsidianZip(options: ExportObsidianZipOptions = {}): Promise<ExportObsidianZipResult> {
+	const res = await executeObsidianExport({ ...options, mode: "memory" });
+	if (!res.ok) return res;
+	const entries: ZipArchiveEntry[] = [];
+	for (const [relPath, data] of res.memoryFiles!.entries()) {
+		entries.push({ path: relPath, data });
+	}
+	const zipBytes = buildZipArchive(entries, {
+		deflateRaw: (data) => new Uint8Array(zlib.deflateRawSync(data)),
+	});
+	const dateTag = new Date().toISOString().slice(0, 10);
 	const scope = options.scope ?? "all";
+	const cleanLabel = sanitizeObsidianSegment(res.exportLabel || "Obsidian知识库", "Obsidian");
+	const filename = `LearnHarness-${cleanLabel}-${dateTag}.zip`;
+	const asciiBase =
+		scope === "all"
+			? `LearnHarness-Obsidian-all-${dateTag}.zip`
+			: `LearnHarness-${scope}-${dateTag}.zip`;
+	return {
+		ok: true,
+		zipBytes,
+		filename,
+		asciiFallbackFilename: asciiBase,
+		entryCount: entries.length,
+	};
+}
+
+async function executeObsidianExport(options: ExecuteObsidianExportOptions): Promise<ExecuteObsidianExportResult> {
+	const scope = options.scope ?? "all";
+	const isMemory = options.mode === "memory";
 	const { obsidian } = effectiveSettings();
-	const validated = validateObsidianVaultPath(obsidian.vaultPath, obsidian.rootFolder);
-	if (!validated.ok) {
-		return { ok: false, status: validated.status, code: validated.code, error: validated.error };
+	const effectiveIncludePaperPdf = options.includePaperPdf ?? obsidian.includePaperPdf;
+
+	let validated: { targetDir: string; rootFolder: string; vaultName: string };
+	let vfs: VaultTargetFS;
+	if (isMemory) {
+		validated = { targetDir: "<memory>", rootFolder: "", vaultName: "LearnHarness" };
+		vfs = createMemoryVaultTargetFS();
+	} else {
+		const check = validateObsidianVaultPath(obsidian.vaultPath, obsidian.rootFolder);
+		if (!check.ok) {
+			return { ok: false, status: check.status, code: check.code, error: check.error };
+		}
+		validated = { targetDir: check.targetDir, rootFolder: check.rootFolder, vaultName: check.vaultName };
+		fs.mkdirSync(validated.targetDir, { recursive: true });
+		vfs = createDiskVaultTargetFS(validated.targetDir);
 	}
 
 	const org = stores.sourceOrganizationStore.read();
-	const allSummaries = stores.chatStore.listChats();
-	const summaryById = new Map<string, ChatSummary>(allSummaries.map((s) => [s.id, s]));
+	const rawSummaries = stores.chatStore.listChats();
 	const graph = getGraph(stores.graphStore);
-	const allSources = stores.graphStore.readSources();
-	const sourcesById = new Map<string, NotesSource>(allSources.map((s) => [s.id, s]));
-	const nodesById = new Map<string, GraphNode>(graph.nodes.map((n) => [n.id, n]));
+	const rawSources = stores.graphStore.readSources();
 
 	const scopedResolution = resolveObsidianScopedTargets({
 		scope,
 		targetId: options.targetId,
-		allSummaries,
+		allSummaries: rawSummaries,
 		org,
-		allSources,
+		allSources: rawSources,
 		graph,
 		getChat: (id) => stores.chatStore.getChat(id),
 	});
@@ -1376,8 +1531,19 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		nodeFolderIds,
 	} = scopedResolution;
 
+	// In self-contained memory/ZIP mode, scope the folder tree, sources, and indexes strictly to the target scope
+	// so no out-of-scope wikilinks or empty unrelated folders appear in the exported archive.
+	const allSummaries = isMemory && scope !== "all" ? targetSummaries : rawSummaries;
+	const allSources =
+		isMemory && scope !== "all"
+			? rawSources.filter((s) => targetNotesSourceIdSet.has(s.id))
+			: rawSources;
+	const summaryById = new Map<string, ChatSummary>(allSummaries.map((s) => [s.id, s]));
+	const sourcesById = new Map<string, NotesSource>(allSources.map((s) => [s.id, s]));
+	const nodesById = new Map<string, GraphNode>(graph.nodes.map((n) => [n.id, n]));
+
 	const forceSet = new Set(options.forceRefreshIds ?? []);
-	const manifest = readObsidianManifest();
+	const manifest: ObsidianSyncManifest = isMemory ? { version: 1, entries: {}, canvases: {} } : readObsidianManifest();
 
 	const created: ObsidianSyncItem[] = [];
 	const updated: ObsidianSyncItem[] = [];
@@ -1385,8 +1551,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 	const conflicts: ObsidianSyncConflict[] = [];
 	const archived: ObsidianSyncItem[] = [];
 
-	fs.mkdirSync(validated.targetDir, { recursive: true });
-	const vaultIndex = scanVaultMarkdownFiles(validated.targetDir);
+	const vaultIndex = vfs.scanMarkdownFiles();
 	const usedPaths = new Set<string>(["00-总览索引.md"]);
 	const usedCanvasPaths = new Set<string>(["00-全库知识图谱.canvas"]);
 	const usedAtomicMirrorPaths = new Set<string>();
@@ -1473,14 +1638,14 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		const baseName = sanitizeObsidianSegment(title, chat.id);
 
 		if (chat.kind === "paper" && chat.paper && isPaperSectionThreadsEnabled(chat.paper)) {
-			const paperData = await loadServerPaperExportData(chat, obsidian.includePaperPdf);
+			const paperData = await loadServerPaperExportData(chat, effectiveIncludePaperPdf);
 			const desiredPaperDirRel = resolveDeterministicPaperDirRel(
 				segments,
 				baseName,
 				chat.id,
 				usedPaperDirs,
 				vaultIndex,
-				validated.targetDir,
+				vfs,
 			);
 			usedPaperDirs.add(desiredPaperDirRel);
 			const desiredPaperSegments = desiredPaperDirRel.split("/");
@@ -1496,7 +1661,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 				manifest,
 				vaultIndex,
 				usedPaths,
-				targetDir: validated.targetDir,
+				vfs,
 			});
 			resolvedPathByLhId.set(overviewLhId, overviewRes.targetRelPath);
 
@@ -1518,7 +1683,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 					manifest,
 					vaultIndex,
 					usedPaths,
-					targetDir: validated.targetDir,
+					vfs,
 				});
 				sectionResolutions.set(sec.id, res);
 				sectionRelPaths.set(sec.id, res.targetRelPath);
@@ -1541,7 +1706,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 						manifest,
 						vaultIndex,
 						usedPaths,
-						targetDir: validated.targetDir,
+						vfs,
 					})
 				: null;
 			if (bilingualRes) {
@@ -1584,7 +1749,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			manifest,
 			vaultIndex,
 			usedPaths,
-			targetDir: validated.targetDir,
+			vfs,
 		});
 		resolvedPathByLhId.set(lhId, resolution.targetRelPath);
 		plannedChats.push({
@@ -1629,7 +1794,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			manifest,
 			vaultIndex,
 			usedPaths,
-			targetDir: validated.targetDir,
+			vfs,
 		});
 		atomicNoteResolutions.set(node.id, res);
 		atomicNotePathById.set(node.id, stripMdExt(res.targetRelPath));
@@ -1655,7 +1820,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 						planned.chat.id,
 						manifest,
 						usedCanvasPaths,
-						validated.targetDir,
+						vfs,
 					)
 				: null;
 		} else if (planned.chat.kind !== "practice") {
@@ -1671,7 +1836,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 					planned.chat.id,
 					manifest,
 					usedCanvasPaths,
-					validated.targetDir,
+					vfs,
 				);
 			} else {
 				planned.canvasRelPath = null;
@@ -1867,7 +2032,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 					forceSet,
 					manifest,
 					vaultIndex,
-					targetDir: validated.targetDir,
+					vfs,
 					vacatedDirs,
 					created,
 					updated,
@@ -1928,7 +2093,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 						forceSet,
 						manifest,
 						vaultIndex,
-						targetDir: validated.targetDir,
+						vfs,
 						vacatedDirs,
 						created,
 						updated,
@@ -1960,7 +2125,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 						forceSet,
 						manifest,
 						vaultIndex,
-						targetDir: validated.targetDir,
+						vfs,
 						vacatedDirs,
 						created,
 						updated,
@@ -1974,7 +2139,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			}
 
 			if (wroteAny || bundle.assets.length > 0 || paperData.assets.length > 0) {
-				materializeAssets(validated.targetDir, [...bundle.assets, ...paperData.assets]);
+				materializeAssets(vfs, [...bundle.assets, ...paperData.assets]);
 			}
 			continue;
 		}
@@ -1985,7 +2150,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		let legacyPaperCtx: LegacyPaperContext | undefined;
 		let legacyPaperAssets: ObsidianAssetFile[] = [];
 		if (chat.kind === "paper" && chat.paper) {
-			const paperData = await loadServerPaperExportData(chat, obsidian.includePaperPdf);
+			const paperData = await loadServerPaperExportData(chat, effectiveIncludePaperPdf);
 			legacyPaperAssets = paperData.assets;
 			legacyPaperCtx = {
 				paragraphs: paperData.paragraphs,
@@ -2103,7 +2268,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			forceSet,
 			manifest,
 			vaultIndex,
-			targetDir: validated.targetDir,
+			vfs,
 			vacatedDirs,
 			created,
 			updated,
@@ -2112,7 +2277,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		});
 		if (changed) {
 			manifestChanged = true;
-			materializeAssets(validated.targetDir, [...rendered.assets, ...legacyPaperAssets]);
+			materializeAssets(vfs, [...rendered.assets, ...legacyPaperAssets]);
 		}
 	}
 
@@ -2221,7 +2386,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 				manifest,
 				vaultIndex,
 				usedPaths,
-				targetDir: validated.targetDir,
+				vfs,
 			});
 			folderIndexResolutions.set(fp, res);
 			folderIndexPathByFolder.set(fp, stripMdExt(res.targetRelPath));
@@ -2245,7 +2410,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		let content = diskContentCache.get(relPathWithExt);
 		if (content === undefined) {
 			try {
-				content = fs.readFileSync(fromPosixRel(validated.targetDir, relPathWithExt), "utf-8");
+				content = vfs.exists(relPathWithExt) ? vfs.readUtf8(relPathWithExt) : "";
 			} catch {
 				content = "";
 			}
@@ -2520,7 +2685,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			forceSet,
 			manifest,
 			vaultIndex,
-			targetDir: validated.targetDir,
+			vfs,
 			vacatedDirs,
 			created,
 			updated,
@@ -2552,7 +2717,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 	for (const planned of plannedChats) {
 		const chatCanvasLhId = `canvas:chat:${planned.chat.id}`;
 		if (!planned.canvasRelPath) {
-			if (removeManagedCanvasFile({ lhId: chatCanvasLhId, manifest, targetDir: validated.targetDir, vacatedDirs })) {
+			if (removeManagedCanvasFile({ lhId: chatCanvasLhId, manifest, vfs, vacatedDirs })) {
 				manifestChanged = true;
 			}
 			continue;
@@ -2639,7 +2804,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 				lhMirrorPath: planned.canvasRelPath,
 				document: doc,
 				manifest,
-				targetDir: validated.targetDir,
+				vfs,
 				vacatedDirs,
 				created,
 				updated,
@@ -2652,7 +2817,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 
 	// Clean up truly empty vacated directories before refreshing indexes
 	for (const vacated of vacatedDirs) {
-		cleanupEmptyDirs(vacated, validated.targetDir);
+		vfs.cleanupEmptyDirs(vacated);
 	}
 
 	// ── Phase 3: Refresh Affected `_索引.md` & Root `00-总览索引.md` ───────────
@@ -2806,7 +2971,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			if (activeFolderCanvasLhIds.has(entry.lhId)) continue;
 			const entryFp = path.posix.dirname(entry.relativePath);
 			if (scope !== "all" && !affectedOldFolderIds.has(entry.folderId) && !affectedFolderPaths.has(entryFp)) continue;
-			if (removeManagedCanvasFile({ lhId: entry.lhId, manifest, targetDir: validated.targetDir, vacatedDirs })) {
+			if (removeManagedCanvasFile({ lhId: entry.lhId, manifest, vfs, vacatedDirs })) {
 				manifestChanged = true;
 			}
 		}
@@ -2897,7 +3062,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 				lhMirrorPath: desiredCanvasRel,
 				document: folderCanvasDoc,
 				manifest,
-				targetDir: validated.targetDir,
+				vfs,
 				vacatedDirs,
 				created,
 				updated,
@@ -3001,7 +3166,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			forceSet,
 			manifest,
 			vaultIndex,
-			targetDir: validated.targetDir,
+			vfs,
 			vacatedDirs,
 			created,
 			updated,
@@ -3013,7 +3178,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 
 	// Clean up any vacated directories from index and canvas migrations
 	for (const vacated of vacatedDirs) {
-		cleanupEmptyDirs(vacated, validated.targetDir);
+		vfs.cleanupEmptyDirs(vacated);
 	}
 
 	// ── Tier-1 Root `00-全库知识图谱.canvas` ──────────────────────────────────
@@ -3050,7 +3215,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			lhMirrorPath: "00-全库知识图谱.canvas",
 			document: rootCanvasDoc,
 			manifest,
-			targetDir: validated.targetDir,
+			vfs,
 			vacatedDirs,
 			created,
 			updated,
@@ -3072,7 +3237,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		manifest,
 		vaultIndex,
 		usedPaths,
-		targetDir: validated.targetDir,
+		vfs,
 	});
 
 	const topFolders: RootIndexFolderEntry[] = sortedSyncedFolders
@@ -3182,7 +3347,7 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 			forceSet,
 			manifest,
 			vaultIndex,
-			targetDir: validated.targetDir,
+			vfs,
 			vacatedDirs,
 			created,
 			updated,
@@ -3191,6 +3356,20 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 		})
 	) {
 		manifestChanged = true;
+	}
+
+	if (isMemory) {
+		const exportLabel =
+			scope === "folder"
+				? org.folders.find((f) => f.id === options.targetId)?.name || "folder"
+				: scope === "chat"
+					? (options.targetId ? (org.placements[options.targetId]?.name || targetChats.get(options.targetId)?.title || targetSummaries[0]?.title) : undefined) || "session"
+					: "Obsidian知识库";
+		return {
+			ok: true,
+			memoryFiles: vfs.files!,
+			exportLabel,
+		};
 	}
 
 	// ── Phase 4: Non-destructive archival for deleted chats & deleted propositions ──
@@ -3232,14 +3411,17 @@ export async function runObsidianSync(options: RunObsidianSyncOptions = {}): Pro
 
 	return {
 		ok: true,
-		targetDir: validated.targetDir,
-		vaultName: validated.vaultName,
-		created,
-		updated,
-		skipped,
-		conflicts,
-		archived,
-		syncedAt,
+		syncReport: {
+			ok: true,
+			targetDir: validated.targetDir,
+			vaultName: validated.vaultName,
+			created,
+			updated,
+			skipped,
+			conflicts,
+			archived,
+			syncedAt,
+		},
 	};
 }
 

@@ -33,7 +33,7 @@ import { HostContentRootContext, HostRouteLifetimeProvider } from "@/components/
 import { isInteractionScopeEligible } from "@/components/plugin-input-focus";
 import { InteractionLayersProvider, useInteractionLayers, useOptionalInteractionLayers } from "@/components/interaction-layers";
 import { StartupMessage, type StartupMessageOffer } from "@/components/startup-message";
-import { ObsidianDeepenDialog, useObsidianDeepenController } from "@/components/obsidian-sync-control";
+import { downloadObsidianZip, ObsidianDeepenDialog, useObsidianDeepenController } from "@/components/obsidian-sync-control";
 
 /**
  * Toggleable sidebar — NOT a modal drawer: no backdrop, no focus theft. It
@@ -639,6 +639,16 @@ function SessionsSidebar() {
 		}
 	}, []);
 
+	const runScopedObsidianZipExport = useCallback(async (scope: "folder" | "chat", targetId: string) => {
+		setObsidianSyncStatus({ ok: true, text: "正在打包离线 ZIP…" });
+		const res = await downloadObsidianZip(scope, targetId);
+		if (!res.ok) {
+			setObsidianSyncStatus({ ok: false, text: res.error });
+			return;
+		}
+		setObsidianSyncStatus({ ok: true, text: "已开始下载离线 ZIP 包。" });
+	}, []);
+
 	const openContext = (e: React.MouseEvent<HTMLButtonElement>, chat: ChatListItem) => {
 		e.preventDefault(); // suppress the native menu
 		ctxAnchorRef.current = e.currentTarget;
@@ -1194,6 +1204,18 @@ function SessionsSidebar() {
 						</button>
 						<button
 							type="button"
+							data-testid="ctx-export-zip"
+							onClick={() => {
+								const chatId = ctxChatId;
+								setCtxChatId(null);
+								void runScopedObsidianZipExport("chat", chatId);
+							}}
+							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+						>
+							导出离线 ZIP 包
+						</button>
+						<button
+							type="button"
 							data-testid="ctx-deepen-obsidian"
 							onClick={() => {
 								const chatId = ctxChatId;
@@ -1265,6 +1287,18 @@ function SessionsSidebar() {
 							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
 						>
 							同步该文件夹到 Obsidian
+						</button>
+						<button
+							type="button"
+							data-testid="folder-ctx-export-zip"
+							onClick={() => {
+								const folderId = ctxFolderId;
+								setCtxFolderId(null);
+								void runScopedObsidianZipExport("folder", folderId);
+							}}
+							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+						>
+							导出离线 ZIP 包
 						</button>
 						<button
 							type="button"

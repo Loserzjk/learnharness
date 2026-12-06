@@ -20,6 +20,75 @@ import type {
 	ObsidianSyncReport,
 } from "@/src/core";
 
+function parseContentDispositionFilename(header: string | null): string | null {
+	if (!header) return null;
+	const utf8Match = /filename\*\s*=\s*UTF-8''([^;\n]+)/i.exec(header);
+	if (utf8Match?.[1]) {
+		try {
+			return decodeURIComponent(utf8Match[1].trim());
+		} catch {
+			// fall through
+		}
+	}
+	const basicMatch = /filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)/i.exec(header);
+	const raw = basicMatch?.[1] || basicMatch?.[2];
+	return raw ? raw.trim() : null;
+}
+
+export async function downloadObsidianZip(
+	scope: "all" | "folder" | "chat",
+	targetId?: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+	try {
+		const res = await fetch("/api/obsidian/export", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ scope, ...(targetId ? { targetId } : {}) }),
+		});
+		if (!res.ok) {
+			const data = (await res.json().catch(() => ({}))) as { error?: string };
+			return { ok: false, error: data.error || "导出离线 ZIP 包失败。" };
+		}
+		const filename =
+			parseContentDispositionFilename(res.headers.get("content-disposition")) ||
+			`LearnHarness-Obsidian-${scope}.zip`;
+		const blob = await res.blob();
+		const url = URL.createObjectURL(blob);
+		const a = document.createElement("a");
+		a.href = url;
+		a.download = filename;
+		document.body.appendChild(a);
+		a.click();
+		a.remove();
+		URL.revokeObjectURL(url);
+		return { ok: true };
+	} catch {
+		return { ok: false, error: "导出离线 ZIP 包失败，请检查网络连接或服务状态。" };
+	}
+}
+
+function useObsidianZipExport(scope: "all" | "folder" | "chat", targetId?: string) {
+	const [exporting, setExporting] = useState(false);
+	const [exportError, setExportError] = useState<string | null>(null);
+
+	const runExport = useCallback(async () => {
+		setExporting(true);
+		setExportError(null);
+		const res = await downloadObsidianZip(scope, targetId);
+		if (!res.ok) {
+			setExportError(res.error);
+		}
+		setExporting(false);
+	}, [scope, targetId]);
+
+	return {
+		exporting,
+		exportError,
+		clearExportError: () => setExportError(null),
+		runExport,
+	};
+}
+
 function ObsidianSyncReportPopover({
 	report,
 	error,
@@ -656,6 +725,7 @@ export function ObsidianDeepenDialog({ controller }: { controller: ObsidianDeepe
 export function ObsidianSyncControl() {
 	const state = useObsidianSyncState("all");
 	const deepen = useObsidianDeepenController();
+	const zipExport = useObsidianZipExport("all");
 
 	return (
 		<div className="relative flex items-center gap-1.5">
@@ -672,6 +742,17 @@ export function ObsidianSyncControl() {
 
 			<button
 				type="button"
+				data-testid="obsidian-export-zip-all"
+				disabled={zipExport.exporting}
+				onClick={() => void zipExport.runExport()}
+				className="flex h-8 items-center gap-1.5 rounded-xl border bg-card/85 px-3 text-xs text-foreground shadow-lg backdrop-blur transition-colors hover:bg-accent disabled:opacity-50"
+			>
+				<DownloadIcon className="size-3.5" />
+				<span>{zipExport.exporting ? "打包中…" : "导出离线 ZIP 包"}</span>
+			</button>
+
+			<button
+				type="button"
 				data-testid="obsidian-deepen-all"
 				disabled={deepen.running}
 				onClick={() => deepen.openDeepen("all", undefined, "全库知识图谱")}
@@ -680,6 +761,24 @@ export function ObsidianSyncControl() {
 				<SparklesIcon className="size-3.5 text-primary" />
 				<span>{deepen.running ? "深化中…" : "AI 深化原子笔记"}</span>
 			</button>
+
+			{zipExport.exportError && (
+				<div
+					role="alert"
+					data-testid="obsidian-export-zip-error"
+					className="absolute right-0 top-full z-50 mt-2 flex w-80 max-w-[90vw] items-start justify-between gap-2 rounded-xl border border-destructive/40 bg-card p-3 text-xs text-destructive shadow-xl"
+				>
+					<span>{zipExport.exportError}</span>
+					<button
+						type="button"
+						aria-label="关闭导出错误提示"
+						onClick={zipExport.clearExportError}
+						className="rounded-sm p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+					>
+						<XIcon className="size-3.5" />
+					</button>
+				</div>
+			)}
 
 			<ObsidianDeepenDialog controller={deepen} />
 
@@ -710,18 +809,19 @@ export function SessionExportMenu({ chatId }: { chatId: string }) {
 	const [menuOpen, setMenuOpen] = useState(false);
 	const state = useObsidianSyncState("chat", chatId);
 	const deepen = useObsidianDeepenController();
+	const zipExport = useObsidianZipExport("chat", chatId);
 
 	return (
 		<div className="lh-no-drag relative flex items-center">
 			<button
 				type="button"
 				data-testid="session-export-menu-trigger"
-				disabled={state.syncing}
+				disabled={state.syncing || zipExport.exporting}
 				onClick={() => setMenuOpen((prev) => !prev)}
 				className="flex h-7 items-center gap-1 rounded-full border border-border/80 px-2.5 text-xs text-muted-foreground transition-colors hover:border-border hover:text-foreground disabled:opacity-50"
 			>
 				<BookMarkedIcon className="size-3" />
-				<span>{state.syncing ? "同步中…" : "导出"}</span>
+				<span>{state.syncing ? "同步中…" : zipExport.exporting ? "打包中…" : "导出"}</span>
 				<ChevronDownIcon className="size-3 opacity-70" />
 			</button>
 
@@ -741,6 +841,18 @@ export function SessionExportMenu({ chatId }: { chatId: string }) {
 					>
 						<BookMarkedIcon className="size-3.5 shrink-0" />
 						<span>同步当前会话到 Obsidian</span>
+					</button>
+					<button
+						type="button"
+						data-testid="session-export-zip"
+						onClick={() => {
+							setMenuOpen(false);
+							void zipExport.runExport();
+						}}
+						className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+					>
+						<DownloadIcon className="size-3.5 shrink-0" />
+						<span>导出离线 ZIP 包</span>
 					</button>
 					<button
 						type="button"
@@ -764,6 +876,24 @@ export function SessionExportMenu({ chatId }: { chatId: string }) {
 						<DownloadIcon className="size-3.5 shrink-0" />
 						<span>下载纯 Markdown</span>
 					</a>
+				</div>
+			)}
+
+			{zipExport.exportError && (
+				<div
+					role="alert"
+					data-testid="obsidian-export-zip-error"
+					className="absolute right-0 top-full z-50 mt-2 flex w-72 max-w-[90vw] items-start justify-between gap-2 rounded-xl border border-destructive/40 bg-card p-3 text-xs text-destructive shadow-xl"
+				>
+					<span>{zipExport.exportError}</span>
+					<button
+						type="button"
+						aria-label="关闭导出错误提示"
+						onClick={zipExport.clearExportError}
+						className="rounded-sm p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+					>
+						<XIcon className="size-3.5" />
+					</button>
 				</div>
 			)}
 
