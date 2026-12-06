@@ -19,6 +19,9 @@ export function ObsidianSection({
 	const [vaultPath, setVaultPath] = useState(obsidian?.vaultPath ?? "");
 	const [rootFolder, setRootFolder] = useState(obsidian?.rootFolder ?? FACTORY_SETTINGS.obsidian.rootFolder);
 	const [autoSync, setAutoSync] = useState(obsidian?.autoSync ?? FACTORY_SETTINGS.obsidian.autoSync);
+	const [includePaperPdf, setIncludePaperPdf] = useState(
+		obsidian?.includePaperPdf ?? FACTORY_SETTINGS.obsidian.includePaperPdf,
+	);
 	const [validation, setValidation] = useState<ValidationState>({ status: "idle" });
 	const [saving, setSaving] = useState(false);
 
@@ -26,7 +29,8 @@ export function ObsidianSection({
 		setVaultPath(obsidian?.vaultPath ?? "");
 		setRootFolder(obsidian?.rootFolder ?? FACTORY_SETTINGS.obsidian.rootFolder);
 		setAutoSync(obsidian?.autoSync ?? FACTORY_SETTINGS.obsidian.autoSync);
-	}, [obsidian?.vaultPath, obsidian?.rootFolder, obsidian?.autoSync]);
+		setIncludePaperPdf(obsidian?.includePaperPdf ?? FACTORY_SETTINGS.obsidian.includePaperPdf);
+	}, [obsidian?.vaultPath, obsidian?.rootFolder, obsidian?.autoSync, obsidian?.includePaperPdf]);
 
 	const hasDesktopPicker =
 		typeof window !== "undefined" &&
@@ -67,7 +71,12 @@ export function ObsidianSection({
 		if (ok) {
 			setSaving(true);
 			try {
-				await onSectionChange("obsidian", { vaultPath: picked, rootFolder, autoSync });
+				await onSectionChange("obsidian", {
+					vaultPath: picked,
+					rootFolder,
+					autoSync,
+					includePaperPdf,
+				});
 			} finally {
 				setSaving(false);
 			}
@@ -79,7 +88,12 @@ export function ObsidianSection({
 		if (!ok) return;
 		setSaving(true);
 		try {
-			await onSectionChange("obsidian", { vaultPath: vaultPath.trim(), rootFolder, autoSync });
+			await onSectionChange("obsidian", {
+				vaultPath: vaultPath.trim(),
+				rootFolder,
+				autoSync,
+				includePaperPdf,
+			});
 		} finally {
 			setSaving(false);
 		}
@@ -150,6 +164,28 @@ export function ObsidianSection({
 								vaultPath: vaultPath.trim(),
 								rootFolder,
 								autoSync: next,
+								includePaperPdf,
+							});
+						}
+					}}
+				/>
+			</SettingsRow>
+
+			<SettingsRow
+				label="附带论文归档原件 PDF"
+				hint="默认关闭（防止同步库体积过大）；开启后将论文归档原件 PDF 复制到「资源」目录并在总览页提供链接"
+			>
+				<Toggle
+					checked={includePaperPdf}
+					label="obsidian-include-paper-pdf"
+					onChange={(next) => {
+						setIncludePaperPdf(next);
+						if (vaultPath.trim()) {
+							void onSectionChange("obsidian", {
+								vaultPath: vaultPath.trim(),
+								rootFolder,
+								autoSync,
+								includePaperPdf: next,
 							});
 						}
 					}}

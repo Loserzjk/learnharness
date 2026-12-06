@@ -569,7 +569,7 @@ export function parseCustomModelOverridesBody(
 	return { ok: true, settings: out };
 }
 
-/** obsidian: { vaultPath?: string, rootFolder?: string, autoSync?: boolean } */
+/** obsidian: { vaultPath?: string, rootFolder?: string, autoSync?: boolean, includePaperPdf?: boolean } */
 export function parseObsidianSettingsBody(body: unknown): SettingsBodyResult<ObsidianSettings> {
 	const raw = asRecord(body);
 	if (!raw) return { ok: false, error: "Invalid JSON body" };
@@ -595,6 +595,12 @@ export function parseObsidianSettingsBody(body: unknown): SettingsBodyResult<Obs
 			return { ok: false, error: "autoSync must be a boolean" };
 		}
 		settings.autoSync = raw.autoSync;
+	}
+	if (raw.includePaperPdf !== undefined) {
+		if (typeof raw.includePaperPdf !== "boolean") {
+			return { ok: false, error: "includePaperPdf must be a boolean" };
+		}
+		settings.includePaperPdf = raw.includePaperPdf;
 	}
 	return { ok: true, settings };
 }

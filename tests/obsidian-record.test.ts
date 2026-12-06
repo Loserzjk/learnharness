@@ -384,3 +384,467 @@ describe("renderObsidianLearningRecord — sideChats, practice & offline media",
 		assert.ok(res.markdown.includes(`(资源/${demos[0]!.filename})`));
 	});
 });
+
+describe("convertPaperInlineAnchors (Ticket 05)", () => {
+	it("converts [¶N], [¶N–M], [Fig. X], [图 X], and [Table X] into Obsidian links while protecting code, math, existing links, and out-of-bounds anchors", async () => {
+		const { convertPaperInlineAnchors } = await import("../src/core/obsidian-paper.ts");
+
+		const input = [
+			"主线引用了 [¶3] 与范围 [¶4–6]，并对比了 [Fig. 1d]、[图 2] 和 [Table 1]。",
+			"未知或越界引用 [¶99] 与 [Fig. 9] 保持原样。",
+			"公式 `$[¶3]$`、`[¶3]` 以及 $$x_{[¶3]} + \\text{[Fig. 1d]}$$ 不被破坏。",
+			"已存在的 [[其他笔记#^p3|已有链接]] 与 [外链](https://example.com/[¶3]) 保持原样。",
+			"```ts",
+			"const x = '[¶3] [Fig. 1d]';",
+			"```",
+		].join("\n");
+
+		const out = convertPaperInlineAnchors(input, {
+			bilingualNotePath: "AI/Attention/原文与双语对照",
+			paragraphCount: 10,
+			figures: [
+				{ keys: ["fig:1d"], parentKey: "fig:1", filename: "paper-fig-111111111111.png", label: "Fig. 1d" },
+				{ keys: ["fig:2"], filename: "paper-fig-222222222222.png", label: "Fig. 2" },
+				{ keys: ["table:1"], filename: "paper-fig-333333333333.png", label: "Table 1" },
+			],
+		});
+
+		assert.ok(out.includes("[[AI/Attention/原文与双语对照#^p3|¶3]]"));
+		assert.ok(out.includes("[[AI/Attention/原文与双语对照#^p4|¶4–6]]"));
+		assert.ok(out.includes("[[资源/paper-fig-111111111111.png|Fig. 1d]]"));
+		assert.ok(out.includes("[[资源/paper-fig-222222222222.png|图 2]]"));
+		assert.ok(out.includes("[[资源/paper-fig-333333333333.png|Table 1]]"));
+
+		// Out of bounds / unknown unchanged
+		assert.ok(out.includes("[¶99]"));
+		assert.ok(out.includes("[Fig. 9]"));
+
+		// Protected regions unchanged
+		assert.ok(out.includes("`[¶3]`"));
+		assert.ok(out.includes("$$x_{[¶3]} + \\text{[Fig. 1d]}$$"));
+		assert.ok(out.includes("[[其他笔记#^p3|已有链接]]"));
+		assert.ok(out.includes("[外链](https://example.com/[¶3])"));
+		assert.ok(out.includes("const x = '[¶3] [Fig. 1d]';"));
+	});
+
+	it("supports same-file #^pN anchors for legacy single-stream paper and conservative unbracketed historical figure mentions", async () => {
+		const { convertPaperInlineAnchors } = await import("../src/core/obsidian-paper.ts");
+
+		const withParagraphAnchor = convertPaperInlineAnchors("参见 [¶2] 和 Fig. 1a。", {
+			bilingualNotePath: "",
+			paragraphCount: 5,
+			figures: [{ keys: ["fig:1a"], parentKey: "fig:1", filename: "paper-fig-aaa.png", label: "Fig. 1a" }],
+			shownFigureKeys: ["fig:1a"],
+		});
+		assert.ok(withParagraphAnchor.includes("[[#^p2|¶2]]"));
+		// Because [¶2] exists, unbracketed Fig. 1a is NOT rewritten conservatively
+		assert.ok(withParagraphAnchor.includes("Fig. 1a。"));
+
+		const historicalOnly = convertPaperInlineAnchors("回顾 Fig. 1a 的结果。", {
+			bilingualNotePath: "",
+			paragraphCount: 5,
+			figures: [{ keys: ["fig:1a"], parentKey: "fig:1", filename: "paper-fig-aaa.png", label: "Fig. 1a" }],
+			shownFigureKeys: ["fig:1a"],
+		});
+		assert.ok(historicalOnly.includes("[[资源/paper-fig-aaa.png|Fig. 1a]]"));
+	});
+});
+
+describe("renderPaperBilingualMarkdown (Ticket 05)", () => {
+	it("renders structured paragraphs with ^pN anchors, translations, local figure embeds, decorative omission, and in-place paper sideChats", async () => {
+		const { renderPaperBilingualMarkdown } = await import("../src/core/obsidian-paper.ts");
+
+		const res = renderPaperBilingualMarkdown({
+			title: "Attention Is All You Need",
+			bilingual: true,
+			overviewNotePath: "AI/Attention/00-论文总览",
+			folderPath: "AI",
+			paragraphs: [
+				{ index: 1, id: "p1", page: 1, sectionId: "sec-1", sectionTitle: "Introduction", text: "# 1 Introduction" },
+				{
+					index: 2,
+					id: "p2",
+					page: 1,
+					sectionId: "sec-1",
+					sectionTitle: "Introduction",
+					text: "Self-attention relates different positions with \\(O(1)\\) path length.",
+				},
+				{
+					index: 3,
+					id: "p3",
+					page: 2,
+					sectionId: "sec-1",
+					sectionTitle: "Introduction",
+					text: "![Figure 1](images/fig1.png)",
+				},
+				{
+					index: 4,
+					id: "p4",
+					page: 2,
+					sectionId: "sec-1",
+					sectionTitle: "Introduction",
+					text: "![](images/logo.png)",
+				},
+				{
+					index: 5,
+					id: "p5",
+					page: 3,
+					sectionId: "sec-1",
+					sectionTitle: "Introduction",
+					text: "\\[\n\\text{Attention}(Q,K,V) = \\text{softmax}(\\frac{QK^T}{\\sqrt{d_k}})V\n\\]",
+				},
+			],
+			translations: {
+				p2: "自注意力机制以 $O(1)$ 路径长度关联序列中的不同位置。",
+			},
+			figureFilenameByPath: new Map([["images/fig1.png", "paper-fig-abc123.png"]]),
+			decorativePaths: new Set(["images/logo.png"]),
+			sideChats: [
+				{
+					id: "sc-paper-p2",
+					open: false,
+					createdAt: "2026-12-06T00:00:00Z",
+					anchor: {
+						messageId: "paper_p2",
+						partId: "paper_p2-t0",
+						blockIndex: 0,
+						blockText: "Self-attention relates different positions with O(1) path length.",
+						sourceType: "paper",
+						paragraphId: "p2",
+						paragraphIndex: 2,
+						page: 1,
+					},
+					messages: [
+						{ id: "u1", role: "user", text: "为什么路径长度是 O(1)？", at: "2026-12-06T00:00:00Z" },
+						{ id: "a1", role: "assistant", text: "任意两个位置直接计算点积交互。", at: "2026-12-06T00:00:05Z" },
+					],
+				},
+				{
+					id: "sc-paper-page3",
+					open: false,
+					createdAt: "2026-12-06T00:01:00Z",
+					anchor: {
+						messageId: "paper_page_3",
+						partId: "paper_page_3-t0",
+						blockIndex: 0,
+						blockText: "Page 3 equation",
+						sourceType: "paper",
+						page: 3,
+					},
+					messages: [
+						{ id: "u2", role: "user", text: "为什么要除以根号 dk？", at: "2026-12-06T00:01:00Z" },
+						{ id: "a2", role: "assistant", text: "防止维度增大时点积方差过大导致 softmax 饱和。", at: "2026-12-06T00:01:05Z" },
+					],
+				},
+			],
+		});
+
+		assert.ok(res.markdown.includes("[[AI/Attention/00-论文总览|Attention Is All You Need]]"));
+		assert.ok(res.markdown.includes("## 1 Introduction ^p1"));
+		assert.ok(res.markdown.includes("Self-attention relates different positions with $O(1)$ path length. ^p2"));
+		assert.ok(res.markdown.includes("自注意力机制以 $O(1)$ 路径长度关联序列中的不同位置。"));
+		assert.ok(res.markdown.includes("![[资源/paper-fig-abc123.png]]"));
+		assert.ok(res.markdown.includes("^p3"));
+		assert.ok(!res.markdown.includes("images/logo.png"), "decorative image must not be referenced");
+		assert.ok(res.markdown.includes("^p4"), "paragraph numbering anchor ^p4 must remain stable");
+		assert.ok(res.markdown.includes("$$\n\\text{Attention}(Q,K,V)"));
+		assert.ok(res.markdown.includes("^p5"));
+
+		// Verify in-place ordering of sideChat on p2 before p3
+		const p2Pos = res.markdown.indexOf("^p2");
+		const scP2Pos = res.markdown.indexOf("> [!note]- 侧边追问：为什么路径长度是 O(1)？");
+		const p3Pos = res.markdown.indexOf("^p3");
+		assert.ok(p2Pos !== -1 && scP2Pos !== -1 && p3Pos !== -1);
+		assert.ok(p2Pos < scP2Pos && scP2Pos < p3Pos, "paper sideChat must be embedded directly below p2");
+
+		// Page-level sideChat embedded after p5 (page 3)
+		const p5Pos = res.markdown.indexOf("^p5");
+		const scPage3Pos = res.markdown.indexOf("> [!note]- 侧边追问：为什么要除以根号 dk？");
+		assert.ok(p5Pos !== -1 && scPage3Pos !== -1 && p5Pos < scPage3Pos);
+	});
+});
+
+describe("Sectioned & Legacy Paper Export Projection (Ticket 05)", () => {
+	it("splits sectioned paper into 00-论文总览.md and numbered non-empty section notes (skipping empty, keeping appendix & archived), aggregating weak points and converting 定位锚点", async () => {
+		const { planSectionedPaperExport, renderSectionedPaperBundle } = await import("../src/core/obsidian-paper.ts");
+
+		const now = "2026-12-06T00:00:00.000Z";
+		const assistantBase = {
+			role: "assistant" as const,
+			api: "openai-responses" as const,
+			provider: "openai",
+			model: "gpt-4o",
+			usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop" as const,
+			timestamp: 1000,
+		};
+
+		const chat: ChatRecord = {
+			id: "chat_paper_sec",
+			kind: "paper",
+			title: "Attention Is All You Need",
+			createdAt: now,
+			updatedAt: now,
+			messages: [],
+			sideChats: [
+				{
+					id: "sc-sec-intro",
+					sectionId: "sec-intro",
+					open: false,
+					createdAt: now,
+					anchor: {
+						messageId: "m_intro",
+						partId: "m_intro-t0",
+						blockIndex: 0,
+						blockText: "循环网络难以并行 [¶2]。",
+					},
+					messages: [
+						{ id: "su1", role: "user", text: "为什么 RNN 难并行？", at: now },
+						{ id: "sa1", role: "assistant", text: "时间步 $t$ 依赖 $t-1$ 的隐藏状态。", at: now },
+					],
+				},
+				{
+					id: "sc-paper-p1",
+					open: false,
+					createdAt: now,
+					anchor: {
+						messageId: "paper_p1",
+						partId: "paper_p1-t0",
+						blockIndex: 0,
+						blockText: "The dominant sequence transduction models...",
+						sourceType: "paper",
+						paragraphId: "p1",
+						paragraphIndex: 1,
+						page: 1,
+					},
+					messages: [
+						{ id: "pu1", role: "user", text: "transduction 是什么意思？", at: now },
+						{ id: "pa1", role: "assistant", text: "序列到序列的转换任务。", at: now },
+					],
+				},
+			],
+			paper: {
+				source: { kind: "mineru-cache", cacheKey: "k1", label: "attention.pdf" },
+				status: "ready",
+				sectionMode: "threads",
+				activeSectionId: "sec-intro",
+				outline: {
+					version: 1,
+					sections: [
+						{ id: "sec-intro", title: "1 Introduction", depth: 1, pageStart: 1, pageEnd: 2, source: "body" },
+						{ id: "sec-arch", title: "2 Model Architecture", depth: 1, pageStart: 2, pageEnd: 4, source: "body" },
+						{ id: "sec-attn", title: "2.1 Attention", depth: 2, parentId: "sec-arch", pageStart: 3, pageEnd: 4, source: "body" },
+						{ id: "sec-empty", title: "3 Training", depth: 1, pageStart: 5, pageEnd: 6, source: "body" },
+						{ id: "app-a", title: "A Matrix Identities", depth: 1, pageStart: 10, pageEnd: 11, source: "appendix" },
+					],
+				},
+				translations: {
+					p1: "主流序列转导模型基于循环或卷积神经网络。",
+				},
+				sections: {
+					overview: {
+						sectionId: "overview",
+						updatedAt: now,
+						messages: [
+							{ ...assistantBase, id: "m_ov", content: [{ type: "text", text: "本文提出 Transformer [¶1]，见架构图 [Fig. 1]。" }] },
+						],
+					},
+					"sec-intro": {
+						sectionId: "sec-intro",
+						updatedAt: now,
+						messages: [
+							{
+								...assistantBase,
+								id: "m_intro",
+								content: [
+									{ type: "text", text: "循环网络难以并行 [¶2]。" },
+									{
+										type: "toolCall",
+										id: "q_intro",
+										name: "quiz",
+										arguments: {
+											type: "check",
+											sectionId: "sec-intro",
+											question: "自注意力的路径长度复杂度是多少？",
+											options: [
+												{ value: "a", label: "\\(O(1)\\)" },
+												{ value: "b", label: "\\(O(n)\\)" },
+											],
+											correctAnswer: "a",
+										},
+									},
+								],
+							},
+							{
+								id: "r_intro",
+								role: "toolResult",
+								toolCallId: "q_intro",
+								toolName: "quiz",
+								isError: false,
+								timestamp: 1001,
+								content: [{ type: "text", text: "Incorrect" }],
+								details: { questionText: "自注意力的路径长度复杂度是多少？", correct: false, answers: ["b"] },
+							},
+						],
+					},
+					"sec-attn": {
+						sectionId: "sec-attn",
+						updatedAt: now,
+						messages: [
+							{ ...assistantBase, id: "m_attn", content: [{ type: "text", text: "缩放点积注意力见 [¶2] 与 [Fig. 1]。" }] },
+						],
+					},
+					"sec-empty": {
+						sectionId: "sec-empty",
+						updatedAt: now,
+						messages: [],
+					},
+					"app-a": {
+						sectionId: "app-a",
+						updatedAt: now,
+						messages: [
+							{ ...assistantBase, id: "m_app", content: [{ type: "text", text: "附录推导矩阵求导恒等式。" }] },
+						],
+					},
+					"sec-arch-old": {
+						sectionId: "sec-arch-old",
+						title: "2 Old Draft",
+						archived: true,
+						updatedAt: now,
+						messages: [
+							{ ...assistantBase, id: "m_arch_old", content: [{ type: "text", text: "旧版分节保留的笔记。" }] },
+						],
+					},
+					"sec-arch-empty-old": {
+						sectionId: "sec-arch-empty-old",
+						title: "Empty Archived",
+						archived: true,
+						updatedAt: now,
+						messages: [],
+					},
+					synthesis: {
+						sectionId: "synthesis",
+						updatedAt: now,
+						messages: [
+							{ ...assistantBase, id: "m_syn", content: [{ type: "text", text: "全篇以注意力机制完全替代循环结构。" }] },
+						],
+					},
+				},
+			},
+		};
+
+		const plan = planSectionedPaperExport(chat.paper!, chat.title);
+		assert.deepEqual(
+			plan.exportableSections.map((s) => ({ id: s.id, fileBaseName: s.fileBaseName, archived: s.archived })),
+			[
+				{ id: "sec-intro", fileBaseName: "01-1 Introduction", archived: false },
+				{ id: "sec-attn", fileBaseName: "02-2.1 Attention", archived: false },
+				{ id: "app-a", fileBaseName: "03-A Matrix Identities", archived: false },
+				{ id: "sec-arch-old", fileBaseName: "04-已归档-2 Old Draft", archived: true },
+			],
+		);
+
+		const paperDirRel = "AI/Attention Is All You Need";
+		const bundle = renderSectionedPaperBundle({
+			chat,
+			title: chat.title,
+			folderPath: "AI",
+			paperDirRel,
+			overviewRelPath: `${paperDirRel}/00-论文总览.md`,
+			bilingualRelPath: `${paperDirRel}/原文与双语对照.md`,
+			sectionRelPaths: new Map([
+				["sec-intro", `${paperDirRel}/01-1 Introduction.md`],
+				["sec-attn", `${paperDirRel}/02-2.1 Attention.md`],
+				["app-a", `${paperDirRel}/03-A Matrix Identities.md`],
+				["sec-arch-old", `${paperDirRel}/04-已归档-2 Old Draft.md`],
+			]),
+			paragraphs: [
+				{ index: 1, id: "p1", page: 1, sectionId: "sec-1", sectionTitle: "Introduction", text: "The dominant sequence transduction models..." },
+				{ index: 2, id: "p2", page: 2, sectionId: "sec-1", sectionTitle: "Introduction", text: "Recurrent models typically factor computation..." },
+			],
+			translations: { p1: "主流序列转导模型基于循环或卷积神经网络。" },
+			bilingual: true,
+			figures: [{ keys: ["fig:1"], filename: "paper-fig-111.png", label: "Fig. 1" }],
+			figureFilenameByPath: new Map([["images/fig1.png", "paper-fig-111.png"]]),
+			pdfAssetFilename: "paper-pdf-deadbeef.pdf",
+			pdfDisplayName: "attention.pdf",
+		});
+
+		// Overview assertions
+		assert.ok(bundle.overview.tags.includes("lh/论文精读"));
+		assert.ok(bundle.overview.tags.includes("lh/薄弱点"));
+		assert.ok(bundle.overview.markdown.includes("[[AI/Attention Is All You Need/01-1 Introduction|1 Introduction]]"));
+		assert.ok(bundle.overview.markdown.includes("[[AI/Attention Is All You Need/02-2.1 Attention|2.1 Attention]]"));
+		assert.ok(bundle.overview.markdown.includes("3 Training（未展开）"));
+		assert.ok(!bundle.overview.markdown.includes("[[AI/Attention Is All You Need/03-3 Training"));
+		assert.ok(bundle.overview.markdown.includes("[[AI/Attention Is All You Need/03-A Matrix Identities|A Matrix Identities]]"));
+		assert.ok(bundle.overview.markdown.includes("[[AI/Attention Is All You Need/04-已归档-2 Old Draft|2 Old Draft]]"));
+		assert.ok(bundle.overview.markdown.includes("## 全篇鸟瞰"));
+		assert.ok(bundle.overview.markdown.includes("本文提出 Transformer [[AI/Attention Is All You Need/原文与双语对照#^p1|¶1]]"));
+		assert.ok(bundle.overview.markdown.includes("[[资源/paper-fig-111.png|Fig. 1]]"));
+		assert.ok(bundle.overview.markdown.includes("## 收尾复盘"));
+		assert.ok(bundle.overview.markdown.includes("全篇以注意力机制完全替代循环结构。"));
+		assert.ok(bundle.overview.markdown.includes("[[AI/Attention Is All You Need/01-1 Introduction#^weak-1|"));
+		assert.ok(bundle.overview.markdown.includes("[[资源/paper-pdf-deadbeef.pdf|attention.pdf]]"));
+
+		// Section note assertions
+		const introNote = bundle.sections.find((s) => s.sectionId === "sec-intro")!;
+		assert.ok(introNote.markdown.includes("[[AI/Attention Is All You Need/原文与双语对照#^p2|¶2]]"));
+		assert.ok(introNote.markdown.includes("> [!note]- 侧边追问：为什么 RNN 难并行？"));
+		assert.ok(!introNote.markdown.includes("transduction 是什么意思"), "paper-anchored sideChat must NOT appear in section note");
+		assert.ok(introNote.markdown.includes("^msg-m-intro"));
+		assert.ok(introNote.markdown.includes("> [!tip]- 参考答案、解析与历史作答"));
+
+		// Bilingual note assertions
+		assert.ok(bundle.bilingual?.markdown.includes("^p1"));
+		assert.ok(bundle.bilingual?.markdown.includes("主流序列转导模型基于循环或卷积神经网络。"));
+		assert.ok(bundle.bilingual?.markdown.includes("> [!note]- 侧边追问：transduction 是什么意思？"));
+	});
+
+	it("preserves legacy single-stream paper sessions with bilingual section, ^pN links, and figure links", async () => {
+		const now = "2026-12-06T00:00:00.000Z";
+		const legacyChat: ChatRecord = {
+			id: "chat_paper_legacy_1",
+			kind: "paper",
+			title: "Legacy Paper Note",
+			createdAt: now,
+			updatedAt: now,
+			messages: [
+				{
+					id: "m_leg_1",
+					role: "assistant",
+					api: "openai-responses",
+					provider: "openai",
+					model: "gpt-4o",
+					usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+					stopReason: "stop",
+					timestamp: 1000,
+					content: [{ type: "text", text: "旧版单流精读讲解了 [¶1] 与图表 [Fig. 2]。" }],
+				},
+			],
+			paper: {
+				source: { kind: "mineru-cache", cacheKey: "k_leg", label: "legacy.pdf" },
+				status: "ready",
+				translations: { p1: "第一段中文译文。" },
+			},
+		};
+
+		const res = renderObsidianLearningRecord(legacyChat, {
+			folderPath: "经典论文",
+			paperContext: {
+				paragraphs: [{ index: 1, id: "p1", page: 1, sectionId: null, sectionTitle: null, text: "Legacy paragraph one." }],
+				translations: { p1: "第一段中文译文。" },
+				bilingual: true,
+				figures: [{ keys: ["fig:2"], filename: "paper-fig-222.png", label: "Fig. 2" }],
+				figureFilenameByPath: new Map([["images/fig2.png", "paper-fig-222.png"]]),
+			},
+		});
+
+		assert.ok(res.tags.includes("lh/论文精读"));
+		assert.ok(res.markdown.includes("[[#^p1|¶1]]"));
+		assert.ok(res.markdown.includes("[[资源/paper-fig-222.png|Fig. 2]]"));
+		assert.ok(res.markdown.includes("## 原文与双语对照"));
+		assert.ok(res.markdown.includes("Legacy paragraph one. ^p1"));
+		assert.ok(res.markdown.includes("第一段中文译文。"));
+	});
+});

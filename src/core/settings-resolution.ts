@@ -270,6 +270,7 @@ export function resolveSettings(record: UserSettings | null): EffectiveSettings 
 			vaultPath: record?.obsidian?.vaultPath ?? FACTORY_SETTINGS.obsidian.vaultPath,
 			rootFolder: record?.obsidian?.rootFolder ?? FACTORY_SETTINGS.obsidian.rootFolder,
 			autoSync: record?.obsidian?.autoSync ?? FACTORY_SETTINGS.obsidian.autoSync,
+			includePaperPdf: record?.obsidian?.includePaperPdf ?? FACTORY_SETTINGS.obsidian.includePaperPdf,
 		},
 		customProvider: {
 			baseUrl: record?.customProvider?.baseUrl ?? "",
